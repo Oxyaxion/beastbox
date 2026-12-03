@@ -50,7 +50,7 @@ pub(crate) async fn writable_tenant(app: &App, tenant: &TenantCtx) -> Result<(),
                 return Err(unavailable());
             }
             Err(e) => {
-                tracing::error!("espace disque illisible : {e}");
+                tracing::error!("disk space read failed: {e}");
                 return Err(unavailable());
             }
         }

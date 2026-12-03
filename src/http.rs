@@ -308,7 +308,7 @@ pub async fn require_user(app: &Arc<App>, t: &TenantCtx, ip: ClientIp, h: &Heade
             Err(unauthorized())
         }
         Err(e) => {
-            tracing::error!(tenant = t.name(), "authentification impossible : {e}");
+            tracing::error!(tenant = t.name(), "authentication failed: {e}");
             Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
         }
     }

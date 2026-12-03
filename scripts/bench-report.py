@@ -110,7 +110,8 @@ MODULE_NAMES = {
     "http.rs": "HTTP server and routes", "i18n.rs": "Translations", "index/mod.rs": "Search index",
     "lib.rs": "Core", "main.rs": "CLI entry point", "nc/mod.rs": "Nextcloud protocol (login, thumbnails)",
     "nc/share.rs": "Sharing from the clients", "nc/thumb.rs": "Thumbnails", "tenant/mod.rs": "Tenant separation",
-    "web/activate.rs": "Activation links", "web/mod.rs": "Web interface", "web/oidc.rs": "OIDC sign-in routes",
+    "web/activate.rs": "Activation links", "web/guard.rs": "Web sessions, CSRF and re-authentication",
+    "web/mod.rs": "Web interface", "web/oidc.rs": "OIDC sign-in routes",
     "web/render.rs": "Web interface: rendering", "web/share.rs": "Public links and drops",
     "web/zip.rs": "ZIP downloads",
 }
@@ -139,7 +140,7 @@ MODEL_NAMES = {
 SECURITY_MODULES = {
     "auth/mod.rs", "auth/oidc.rs", "auth/oidc_net.rs", "auth/totp.rs", "tenant/mod.rs",
     "fs/casper.rs", "fs/safepath.rs", "fs/write.rs", "fs/mod.rs", "fs/trash.rs",
-    "web/activate.rs", "web/oidc.rs", "web/share.rs", "nc/share.rs", "db/mod.rs",
+    "web/activate.rs", "web/guard.rs", "web/oidc.rs", "web/share.rs", "nc/share.rs", "db/mod.rs",
 }
 
 

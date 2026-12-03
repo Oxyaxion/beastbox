@@ -617,11 +617,7 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
             match cleaned {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(tenant = t.name(), user = u.user_id, n, "orphan temporaries removed"),
-                Err(e) => tracing::error!(
-                    tenant = t.name(),
-                    user = u.user_id,
-                    "racine utilisateur inutilisable : {e}"
-                ),
+                Err(e) => tracing::error!(tenant = t.name(), user = u.user_id, "user root unusable: {e}"),
             }
         }
     }
