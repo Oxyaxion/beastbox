@@ -2,7 +2,6 @@
 {% block title %}{{ lang.t("Two-step verification") }} — Beastbox{% endblock %}
 {% block content %}
 <section class="carte connexion">
-  <p class="logo"><span class="marque" aria-hidden="true"></span>Beastbox</p>
   <h1>{{ lang.t("Two-step verification") }}</h1>
   <p>{{ lang.t("This space requires two-step verification. To set it up, ask your administrator for an activation link: your password alone cannot.") }}</p>
   <form method="post" action="/logout" class="pile"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit" class="discret">{{ lang.t("Sign out") }}</button></form>

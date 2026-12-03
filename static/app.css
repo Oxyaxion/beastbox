@@ -360,7 +360,6 @@ h1 .compteur { font-size: .6em; vertical-align: middle; }
 /* Stacked form (login, protected link) */
 .pile { display: grid; gap: 1rem; margin-top: 1rem; }
 .pile button { justify-self: start; }
-.connexion .logo { margin: 0 0 1rem; display: block; }
 .connexion h1 { margin-top: 0; }
 .connexion .sso { margin: 1rem 0 0; text-align: center; }
 .connexion .sso .bouton { display: inline-block; }

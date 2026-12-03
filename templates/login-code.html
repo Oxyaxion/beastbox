@@ -2,7 +2,6 @@
 {% block title %}{{ lang.t("Two-step verification") }} — Beastbox{% endblock %}
 {% block content %}
 <section class="carte connexion">
-  <p class="logo"><span class="marque" aria-hidden="true"></span>Beastbox</p>
   <h1>{{ lang.t("Two-step verification") }}</h1>
   <p>{{ lang.t("Enter the 6-digit code shown by the authenticator app on your phone.") }}</p>
   {% if !message.is_empty() %}<p class="alerte" role="alert">{{ message }}</p>{% endif %}

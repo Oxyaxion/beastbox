@@ -2,7 +2,6 @@
 {% block title %}{{ lang.t("Activate your account") }} — Beastbox{% endblock %}
 {% block content %}
 <section class="carte connexion{% if phone %} large{% endif %}">
-  <p class="logo"><span class="marque" aria-hidden="true"></span>Beastbox</p>
   <h1>{{ lang.t("Activate your account") }}</h1>
   {% if recovery.is_empty() %}
   <p>{{ lang.t("Welcome") }} {{ user }}. {{ lang.t("This link works once, within 24 hours of being sent.") }}</p>
