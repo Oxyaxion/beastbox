@@ -31,9 +31,25 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Lowercase hexadecimal encoding in a single allocation (no per-byte `format!`).
+pub fn hex(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(TABLE.get(usize::from(b >> 4)).copied().unwrap_or(b'0')));
+        out.push(char::from(TABLE.get(usize::from(b & 0x0f)).copied().unwrap_or(b'0')));
+    }
+    out
+}
+
 /// CI rule (§4.1): no global state outside an allow list.
 #[cfg(test)]
 mod global_state_audit {
+    #[test]
+    fn hex_encodes_bytes() {
+        assert_eq!(crate::hex(&[]), "");
+        assert_eq!(crate::hex(&[0x00, 0x0a, 0x5f, 0xff]), "000a5fff");
+    }
     #[test]
     fn no_global_state() {
         let forbidden = ["static ", "lazy_static", "OnceCell", "OnceLock", "thread_local"];

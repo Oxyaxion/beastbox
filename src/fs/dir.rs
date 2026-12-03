@@ -109,6 +109,7 @@ impl DirReader {
                 return None;
             }
             // SAFETY: `ent` is valid until the next readdir; d_name is NUL-terminated.
+            let dtype = unsafe { (*ent).d_type };
             let cname = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_owned();
             let Ok(name) = cname.to_str() else {
                 self.skipped += 1;
@@ -117,14 +118,24 @@ impl DirReader {
             if name == "." || name == ".." || (self.hide_reserved && RESERVED.contains(&name)) {
                 continue;
             }
-            let kind = match kind_at(self.fd, &cname) {
-                Ok(k) => k,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue, // deleted in the meantime
-                Err(e) => return Some(Err(e)),
-            };
-            if kind != libc::S_IFREG && kind != libc::S_IFDIR {
-                self.skipped += 1;
-                continue;
+            // ZFS and UFS populate `d_type`; fall back to `fstatat` only when `DT_UNKNOWN`.
+            match dtype {
+                libc::DT_REG | libc::DT_DIR => {}
+                libc::DT_UNKNOWN => {
+                    let kind = match kind_at(self.fd, &cname) {
+                        Ok(k) => k,
+                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if kind != libc::S_IFREG && kind != libc::S_IFDIR {
+                        self.skipped += 1;
+                        continue;
+                    }
+                }
+                _ => {
+                    self.skipped += 1;
+                    continue;
+                }
             }
             let r = openat(self.fd, &cname, libc::O_RDONLY | libc::O_NONBLOCK, 0).and_then(|f| {
                 let m = meta_of(f.as_fd())?;
@@ -314,8 +325,10 @@ impl Root {
                 if m.is_dir {
                     stack.push(Some(child));
                 } else {
-                    let f = self.open_any(Some(&child))?;
-                    fix(f.as_fd(), &m, &mut seen, &mut rep)?;
+                    if !matches!(m.id, Some(id) if seen.insert(id.0)) {
+                        let f = self.open_any(Some(&child))?;
+                        fix(f.as_fd(), &m, &mut seen, &mut rep)?;
+                    }
                     rep.files += 1;
                 }
             }

@@ -103,11 +103,7 @@ pub(crate) fn journaled<T>(
 /// change: ETags renewed and index kept up to date.
 pub(crate) fn restore(u: &UserCtx, slot: &str) -> io::Result<SafePath> {
     let root = u.root()?;
-    let origin = root
-        .trash_list()?
-        .into_iter()
-        .find(|x| x.slot == slot)
-        .and_then(|x| x.origin);
+    let origin = root.trash_slot_info(slot).ok().and_then(|x| x.origin);
     let parent = origin.as_ref().and_then(|o| o.split_parent().0);
     journaled(u, &root, &[parent.as_ref(), None], || root.trash_restore(slot))
 }
@@ -339,12 +335,13 @@ pub(crate) async fn stream_into(mut w: AtomicWriter, body: Body) -> Result<Atomi
             None => {}
         }
         if buf.len() >= WRITE_BATCH || (end && !buf.is_empty()) {
-            let data = std::mem::take(&mut buf);
-            w = match blocking(move || w.write(&data).map(|()| w)).await? {
-                Ok(w) => w,
+            let (nw, mut returned) = match blocking(move || w.write(&buf).map(|()| (w, buf))).await? {
+                Ok(x) => x,
                 Err(e) => return Err(write_status(&e).into_response()),
             };
-            buf.reserve(WRITE_BATCH);
+            w = nw;
+            returned.clear();
+            buf = returned;
         }
         if end {
             return Ok(w);

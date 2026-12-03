@@ -154,7 +154,7 @@ async fn chunk(d: &Dav, id: SafePath, n: u32, h: &HeaderMap, body: axum::body::B
         Err(r) => return r,
     };
     let mut s = body.into_data_stream();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(256 * 1024);
     loop {
         let next = s.next().await;
         let end = next.is_none();
@@ -164,12 +164,14 @@ async fn chunk(d: &Dav, id: SafePath, n: u32, h: &HeaderMap, body: axum::body::B
             None => {}
         }
         if buf.len() >= 256 * 1024 || (end && !buf.is_empty()) {
-            let data = std::mem::take(&mut buf);
-            file = match blocking(move || file.write_all(&data).map(|()| file)).await {
-                Ok(Ok(f)) => f,
+            let (f, mut returned) = match blocking(move || file.write_all(&buf).map(|()| (file, buf))).await {
+                Ok(Ok(x)) => x,
                 Ok(Err(e)) => return write_status(&e).into_response(),
                 Err(r) => return r,
             };
+            file = f;
+            returned.clear();
+            buf = returned;
         }
         if end {
             return StatusCode::CREATED.into_response();
@@ -221,9 +223,10 @@ async fn assemble(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
             return Ok(Err(StatusCode::BAD_REQUEST));
         }
         let mut w = root.writer(&to)?;
+        let up_dir = up.open_subdir(&id)?;
         let mut buf = vec![0u8; 256 * 1024];
         for (n, _) in &chunks {
-            let mut f = up.open_chunk(&id, *n)?;
+            let mut f = up_dir.open_chunk_in(*n)?;
             loop {
                 let k = f.read(&mut buf)?;
                 if k == 0 {

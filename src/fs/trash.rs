@@ -130,40 +130,48 @@ impl Root {
         Ok((d, n))
     }
 
+    fn read_slot(&self, trash: &Root, slot: String) -> io::Result<Trashed> {
+        let (d, n) = self.slot(trash, &slot)?;
+        let meta = openat(d.fd.as_fd(), &n, libc::O_RDONLY | libc::O_NONBLOCK, 0).and_then(|f| meta_of(f.as_fd()))?;
+        let fd = d.fd.as_fd();
+        // Date lost (restore without xattrs): dated from its discovery, otherwise the next purge would take it (1970).
+        let deleted = text(fd, XATTR_TRASH_TIME)
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_else(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                if let Err(e) = xattr_set(fd, XATTR_TRASH_TIME, now.to_string().as_bytes()) {
+                    tracing::warn!("trash: date of {slot} not written: {e}");
+                }
+                now
+            });
+        Ok(Trashed {
+            origin: text(fd, XATTR_TRASH_PATH).and_then(|p| SafePath::new(&p).ok()),
+            deleted,
+            by: text(fd, XATTR_TRASH_BY).unwrap_or_default(),
+            name: n.to_string_lossy().into_owned(),
+            is_dir: meta.is_dir,
+            size: meta.size,
+            slot,
+        })
+    }
+
+    /// Reads one trash slot directly in O(1) without scanning the whole `.trash/` directory.
+    pub fn trash_slot_info(&self, slot: &str) -> io::Result<Trashed> {
+        let trash = self.trash_dir()?;
+        self.read_slot(&trash, slot.to_owned())
+    }
+
     /// Trash items, newest first (at most `TRASH_LIST_MAX`).
     pub fn trash_list(&self) -> io::Result<Vec<Trashed>> {
         let trash = self.trash_dir()?;
         let mut out = Vec::new();
         for s in read_dir_names(trash.fd.as_fd(), TRASH_LIST_MAX)? {
             let Ok(slot) = s.into_string() else { continue };
-            let Ok((d, n)) = self.slot(&trash, &slot) else { continue };
-            let Ok(meta) =
-                openat(d.fd.as_fd(), &n, libc::O_RDONLY | libc::O_NONBLOCK, 0).and_then(|f| meta_of(f.as_fd()))
-            else {
-                continue;
-            };
-            let fd = d.fd.as_fd();
-            // Date lost (restore without xattrs): dated from its discovery, otherwise the next purge would take it (1970).
-            let deleted = text(fd, XATTR_TRASH_TIME)
-                .and_then(|t| t.parse().ok())
-                .unwrap_or_else(|| {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs() as i64);
-                    if let Err(e) = xattr_set(fd, XATTR_TRASH_TIME, now.to_string().as_bytes()) {
-                        tracing::warn!("trash: date of {slot} not written: {e}");
-                    }
-                    now
-                });
-            out.push(Trashed {
-                origin: text(fd, XATTR_TRASH_PATH).and_then(|p| SafePath::new(&p).ok()),
-                deleted,
-                by: text(fd, XATTR_TRASH_BY).unwrap_or_default(),
-                name: n.to_string_lossy().into_owned(),
-                is_dir: meta.is_dir,
-                size: meta.size,
-                slot,
-            });
+            if let Ok(item) = self.read_slot(&trash, slot) {
+                out.push(item);
+            }
         }
         out.sort_by_key(|t| std::cmp::Reverse(t.deleted));
         Ok(out)

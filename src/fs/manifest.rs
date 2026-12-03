@@ -163,7 +163,7 @@ fn dec(s: &str) -> Option<String> {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    crate::hex(b)
 }
 
 fn unhex(s: &str) -> Option<[u8; 16]> {
@@ -329,7 +329,6 @@ impl Root {
     /// `.beastbox-tmp/`, `fsync`, then `rename`). Run it right before a backup by file copy.
     pub fn write_manifest(&self) -> io::Result<ManifestReport> {
         let mut rep = ManifestReport::default();
-        let mut out = format!("{HEADER}\n");
         let entry = |fd: BorrowedFd<'_>, m: &super::Meta| -> io::Result<Entry> {
             let tags = text(fd, XATTR_TAGS)?;
             Ok(Entry {
@@ -344,39 +343,7 @@ impl Root {
                 trash: Default::default(),
             })
         };
-        for (p, m) in walk(self)? {
-            if !m.is_dir && !m.is_file {
-                continue;
-            }
-            let fd = self.open_any(p.as_ref())?;
-            out.push_str(&line(Zone::Main, &key(&p), &entry(fd.as_fd(), &m)?));
-            if m.is_dir { rep.dirs += 1 } else { rep.files += 1 }
-        }
-        let trash = self.trash_root()?;
-        for (p, m) in walk(&trash)?.into_iter().skip(1) {
-            if !m.is_dir && !m.is_file {
-                continue;
-            }
-            let fd = trash.open_any(p.as_ref())?;
-            let k = key(&p);
-            if !k.contains('/') {
-                // Trash slot: only its three xattrs.
-                let e = Entry {
-                    sort: Some(Sort::Slot),
-                    trash: [
-                        text(fd.as_fd(), XATTR_TRASH_PATH)?,
-                        text(fd.as_fd(), XATTR_TRASH_TIME)?,
-                        text(fd.as_fd(), XATTR_TRASH_BY)?,
-                    ],
-                    ..Entry::default()
-                };
-                out.push_str(&line(Zone::Trash, &k, &e));
-                continue;
-            }
-            out.push_str(&line(Zone::Trash, &k, &entry(fd.as_fd(), &m)?));
-            rep.trashed += 1;
-        }
-        // Atomic write: never a half-written manifest in place of the previous one.
+        // Atomic streamed write: never buffer the entire manifest in RAM or leave a half-written manifest in place.
         let tmp = self.open_dir_raw(&cstr(TMP_DIR)?)?;
         let name = cstr(&format!("manifest.{}", hex(&FileId::random()?.0)))?;
         let fd = openat(
@@ -385,9 +352,50 @@ impl Root {
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             0o600,
         )?;
-        let mut f = std::fs::File::from(fd);
-        f.write_all(out.as_bytes())?;
-        f.sync_all()?;
+        let mut out = io::BufWriter::with_capacity(64 * 1024, std::fs::File::from(fd));
+        let write_result = (|| -> io::Result<()> {
+            writeln!(out, "{HEADER}")?;
+            for (p, m) in walk(self)? {
+                if !m.is_dir && !m.is_file {
+                    continue;
+                }
+                let fd = self.open_any(p.as_ref())?;
+                out.write_all(line(Zone::Main, &key(&p), &entry(fd.as_fd(), &m)?).as_bytes())?;
+                if m.is_dir { rep.dirs += 1 } else { rep.files += 1 }
+            }
+            let trash = self.trash_root()?;
+            for (p, m) in walk(&trash)?.into_iter().skip(1) {
+                if !m.is_dir && !m.is_file {
+                    continue;
+                }
+                let fd = trash.open_any(p.as_ref())?;
+                let k = key(&p);
+                if !k.contains('/') {
+                    // Trash slot: only its three xattrs.
+                    let e = Entry {
+                        sort: Some(Sort::Slot),
+                        trash: [
+                            text(fd.as_fd(), XATTR_TRASH_PATH)?,
+                            text(fd.as_fd(), XATTR_TRASH_TIME)?,
+                            text(fd.as_fd(), XATTR_TRASH_BY)?,
+                        ],
+                        ..Entry::default()
+                    };
+                    out.write_all(line(Zone::Trash, &k, &e).as_bytes())?;
+                    continue;
+                }
+                out.write_all(line(Zone::Trash, &k, &entry(fd.as_fd(), &m)?).as_bytes())?;
+                rep.trashed += 1;
+            }
+            out.flush()?;
+            out.get_ref().sync_all()
+        })();
+        if let Err(e) = write_result {
+            drop(out);
+            let _ = super::unlinkat(tmp.fd.as_fd(), &name, 0);
+            return Err(e);
+        }
+        drop(out);
         renameat(tmp.fd.as_fd(), &name, self.fd.as_fd(), &cstr(MANIFEST)?)?;
         fsync(self.fd.as_fd())?;
         Ok(rep)

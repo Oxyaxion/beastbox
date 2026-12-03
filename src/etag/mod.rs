@@ -18,7 +18,7 @@ fn hash16(parts: &[&[u8]]) -> [u8; 16] {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    crate::hex(b)
 }
 
 /// ETag (without quotes), recomputed on every read. Opaque to clients: they compare it, without decoding it.

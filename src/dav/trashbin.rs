@@ -208,11 +208,7 @@ async fn propfind(d: Dav, at: At, h: &HeaderMap, body: &[u8]) -> Response {
             }
             At::Item { slot, rest } => {
                 let root = u.root()?;
-                let t = root
-                    .trash_list()?
-                    .into_iter()
-                    .find(|t| t.slot == slot)
-                    .ok_or_else(enoent)?;
+                let t = root.trash_slot_info(&slot).map_err(|_| enoent())?;
                 let (sr, name) = root.trash_item(&slot)?;
                 let top = t.origin.as_ref().map_or(t.name.clone(), |o| o.as_str().to_owned());
                 let (inner, loc, hpath, filename) = match &rest {

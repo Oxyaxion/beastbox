@@ -56,7 +56,7 @@ pub fn is(e: &io::Error, r: Refused) -> bool {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    crate::hex(b)
 }
 
 /// Result of a committed write.
@@ -250,8 +250,9 @@ pub fn recorded_sha1(fd: BorrowedFd<'_>, m: &Meta) -> io::Result<Option<String>>
     let s = String::from_utf8_lossy(&v);
     let mut it = s.split(' ');
     let (sum, size, mt, ns) = (it.next(), it.next(), it.next(), it.next());
-    let fresh =
-        size == Some(&m.size.to_string()) && mt == Some(&m.mtime.to_string()) && ns == Some(&m.mtime_nsec.to_string());
+    let fresh = size.and_then(|x| x.parse::<u64>().ok()) == Some(m.size)
+        && mt.and_then(|x| x.parse::<i64>().ok()) == Some(m.mtime)
+        && ns.and_then(|x| x.parse::<i64>().ok()) == Some(m.mtime_nsec);
     Ok(fresh.then(|| sum.unwrap_or_default().to_owned()))
 }
 
@@ -686,14 +687,18 @@ impl Root {
         Ok(v)
     }
 
-    pub fn open_chunk(&self, id: &SafePath, n: u32) -> io::Result<File> {
-        let dir = self.open_subdir(id)?;
+    /// Opens chunk `n` of an already-opened upload folder (avoids re-opening the folder per chunk during assembly).
+    pub fn open_chunk_in(&self, n: u32) -> io::Result<File> {
         Ok(File::from(openat(
-            dir.fd.as_fd(),
+            self.fd.as_fd(),
             &cstr(&format!("{n:05}"))?,
             libc::O_RDONLY,
             0,
         )?))
+    }
+
+    pub fn open_chunk(&self, id: &SafePath, n: u32) -> io::Result<File> {
+        self.open_subdir(id)?.open_chunk_in(n)
     }
 
     /// Deletes an upload (temporary data, never user files): its chunks then its folder.

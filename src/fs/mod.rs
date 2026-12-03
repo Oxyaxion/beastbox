@@ -145,6 +145,33 @@ fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
 // ---------- xattr (user namespace), by descriptor only: Capsicum-compatible ----------
 
 fn xattr_get(fd: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+    // Fast path: 1 syscall for attributes < 256 B (id, etag, favorite, sha1, short tags/trash).
+    // On FreeBSD `extattr_get_fd` truncates when full, so `n == STACK` falls back to the exact-size query.
+    const STACK: usize = 256;
+    let mut stack = [0u8; STACK];
+    // SAFETY: `stack` has `STACK` writable bytes; valid descriptor and NUL-terminated name.
+    let n = unsafe {
+        libc::extattr_get_fd(
+            fd.as_raw_fd(),
+            libc::EXTATTR_NAMESPACE_USER,
+            name.as_ptr(),
+            stack.as_mut_ptr().cast(),
+            STACK,
+        )
+    };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        return if e.raw_os_error() == Some(libc::ENOATTR) {
+            Ok(None)
+        } else {
+            Err(e)
+        };
+    }
+    let n = usize::try_from(n).map_err(io::Error::other)?;
+    if n < STACK {
+        return Ok(Some(stack.get(..n).unwrap_or_default().to_vec()));
+    }
+    // Slow path for values >= 256 B: query exact length then read.
     // SAFETY: null pointer + size 0: the kernel only returns the attribute's size.
     let len = unsafe {
         libc::extattr_get_fd(
@@ -762,5 +789,17 @@ mod tests {
         let mut buf = [0u8; 2];
         srv.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"hi");
+    }
+
+    /// `xattr_get`: stack fast path (< 256 B) and exact-length fallback (>= 256 B) agree at every boundary.
+    #[test]
+    fn xattr_get_boundaries() {
+        let d = tempfile::tempdir().unwrap();
+        let f = std::fs::File::create(d.path().join("x")).unwrap();
+        for len in [0usize, 1, 16, 255, 256, 257, 1024] {
+            let val: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            xattr_set(f.as_fd(), c"beastbox.test", &val).unwrap();
+            assert_eq!(xattr_get(f.as_fd(), c"beastbox.test").unwrap(), Some(val), "len={len}");
+        }
     }
 }

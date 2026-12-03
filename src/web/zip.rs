@@ -181,13 +181,18 @@ impl Zip {
         let mut out = Vec::with_capacity(STEP + 512);
         while out.len() < STEP {
             if let Some(cur) = self.current.as_mut() {
-                let mut buf = vec![0u8; STEP - out.len().min(STEP - 4096)];
-                let n = cur.file.read(&mut buf)?;
+                let want = STEP - out.len().min(STEP - 4096);
+                let before = out.len();
+                out.resize(before + want, 0);
+                let n = match out.get_mut(before..) {
+                    Some(slot) => cur.file.read(slot)?,
+                    None => 0,
+                };
+                out.truncate(before + n);
                 if n > 0 {
-                    let data = buf.get(..n).unwrap_or_default();
+                    let data = out.get(before..before + n).unwrap_or_default();
                     cur.crc.update(data);
                     cur.size += n as u64;
-                    out.extend_from_slice(data);
                     self.offset += n as u64;
                     continue;
                 }
