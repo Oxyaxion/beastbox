@@ -1,14 +1,20 @@
-# Attack surface — J3 state (in progress)
+# Attack surface — v0.16.3+
 
 A security review starts here (§0.3). Update at every milestone; reread the diff.
 
 ## Process and privileges
 - Dedicated unprivileged user `beastbox` (uid 873 in the test jail), never root. Supervisor `daemon(8)` (root) restarts the child.
 - `umask 077` at startup: folders 0700, files 0600.
-- Capsicum: `serve` enters **capability mode** (`cap_enter`) once the roots, database, journals and socket are open:
-  no path, outgoing connection or new process afterwards (`ECAPMODE`). Every access is a relative `openat`
-  (`O_RESOLVE_BENEATH | O_NOFOLLOW`) and descriptor-based xattr (`extattr_*_fd`). Test: `http::serves_in_capability_mode`.
-  **Not yet**: `cap_rights_limit` per descriptor (J5, second step).
+- Capsicum: `serve` forks the optional Casper `system.net` service **before** loading tenant keys, client secrets, SQLite, or
+  journals (so the helper never inherits their descriptors or secrets), then narrows each retained descriptor with
+  `cap_rights_limit(2)` (`Root`: directory/file read-write + `extattr` + `fstatfs` without `symlinkat`/`linkat`/`mknodat`/`ioctl`;
+  `Journal`: append/read/fsync/flock/ftruncate only; `TcpListener`: accept + inherited socket read/write/peername/sockopt/shutdown
+  rights without `connect`/`bind`/`ioctl`) and enters **capability mode** (`cap_enter`). SQLite runs with
+  `PRAGMA temp_store = MEMORY` so temp tables never need filesystem creation in capability mode. Afterwards no global path,
+  outgoing connection, or new process is allowed (`ECAPMODE`). Every filesystem access is a relative `openat`
+  (`O_RESOLVE_BENEATH | O_NOFOLLOW`) and descriptor-based xattr (`extattr_*_fd`), with directory depth capped at 64 (`SafePath::MAX_DEPTH`)
+  and iterative traversal/removal (`remove_tree` uses a bounded FD cache of 32). Tests: `http::tests::serves_in_capability_mode`,
+  `fs::tests::cap_rights_limit_enforces_root_and_listener`.
 - No `std::process` outside tests. `unsafe` restricted to `src/fs/` (each block has a `// SAFETY:`).
 - No ZFS operation by the application.
 
@@ -34,7 +40,7 @@ before any routing) → explicit route, otherwise 404; unlisted method 405.
 | (b) authenticated | GET | `/ocs/v{1,2}.php/cloud/user` | app password |
 | (b) authenticated | POST | `/web/account/qr` (connect the mobile app) | web session + CSRF + **reproof** (as the Login Flow); creates an app password **waiting for its first use**: gone after 10 minutes if unused, kept once used, a new QR code cancels the previous one not used yet; shown once in the page (`no-store`), never again; QR content `nc://login/user:…&password:…&server:…` (property-tested) |
 | (b) authenticated | GET | `/index.php/f/<fileid>` (clients' "open in the browser") | web session, otherwise to `/login?next=`; the identifier is looked up in the user's own index only, then checked on disk; redirect to the item's web page. The login's return address only accepts `/index.php/f/<digits>` (never another site: **property-tested**) |
-| (b) authenticated | GET | `/index.php/core/preview?fileId=&x=&y=` (client thumbnails) | app password; `fileId` looked up in the user's own index only; `.jpg`/`.jpeg` only; thumbnail decoded on request, never stored: side capped at 1,280 px, ≤ 64 MiB read, ≤ 100 Mpx (progressive ≤ 12 Mpx) checked **before** decoding, 2 decodings at once (10 s wait, then 503); decoder and our code **fuzzed** (`fuzz/fuzz_targets/thumb.rs`) |
+| (b) authenticated | GET | `/index.php/core/preview?fileId=&x=&y=` (client thumbnails) | app password; `fileId` looked up in the user's own index only; `.jpg`/`.jpeg` only; supports `If-None-Match` (`304 Not Modified`); thumbnail decoded on request, never stored: side capped at 1,280 px, ≤ 64 MiB read, ≤ 100 Mpx (progressive ≤ 12 Mpx) and decoded buffer ≤ 32 MiB checked **before** decoding, 2 decodings at once (10 s wait, then 503); decoder and our code **fuzzed** (`fuzz/fuzz_targets/thumb.rs`) |
 | (b) authenticated | OPTIONS, PROPFIND (Depth 0/1), PROPPATCH (`oc:favorite` only, all or nothing), GET, HEAD, PUT, MKCOL, MOVE, COPY, DELETE | `/remote.php/dav/files/{user}/…`, `/remote.php/webdav/…` | app password; `{user}` = the authenticated one, otherwise 404; PROPPATCH body ≤ 64 KiB, **fuzzed** (`fuzz/fuzz_targets/proppatch.rs`) |
 | (b) authenticated | MKCOL, PUT, MOVE (`.file`), DELETE, PROPFIND | `/remote.php/dav/uploads/{user}/{id}/…` (upload v2) | same; `id` = `[A-Za-z0-9_.-]{1,128}`; chunks 1 to 10,000 |
 | (b) authenticated | GET, POST | `/ocs/v{1,2}.php/apps/files_sharing/api/v1/shares` (client links) | app password; only public links (type 3); permissions mapped to the closest access **never above what is asked and never refused** (a refusal leaves the desktop client stuck): read+create → read and upload (folders; a file gets read only), create → drop (folders), read without create → read only; same rules as the web page (`web::share::create_link`): password ≥ 8 (argon2id, bounded), future expiry, label ≤ 100 and note ≤ 1,000 characters without control characters (shown escaped), persistent identity; listing limited to the user's own live links whose target is still in place; answer in JSON (`format=json` or `Accept`, desktop client) or XML (default, Android app), every value escaped; **fuzzed** (`http` target), **model-based test** (`nc::share_model`). PROPFIND: `oc:share-types` (the user's own live links, read only when asked) and `ocs:share-permissions` (17 file, 21 folder) |
@@ -44,13 +50,13 @@ before any routing) → explicit route, otherwise 404; unlisted method 405.
 | (b) authenticated | OPTIONS, SEARCH (`basicsearch`, RFC 5323) | `/remote.php/dav` (Favorites, Recent, Photos, client search) | same; body ≤ 64 KiB, parsed by quick-xml and **fuzzed** (`fuzz/fuzz_targets/search.rs`); scope limited to `/files/{user}`; at most 200 results, served by the index; unknown criterion → empty list |
 | — | all | other `/remote.php/*` | app password, then 404 |
 
-**Web interface and links (J3)**
+**Web interface and links**
 
 | Group | Method | Route | Auth |
 |---|---|---|---|
-| (a) public | GET | `/`, `/login` (no password form on a tenant with `[tenant.oidc]` unless `password_login = true`; its POST is then 403); `/static/app.css`, `/static/app.js`, `/static/theme.js`, `/static/icons/{name}.svg` (closed list, compiled into the binary) | none |
-| (a) public | POST | `/login` | refused (403) on a tenant that signs in through its provider, unless `password_login = true`. Otherwise: human password (bounded argon2id, 10 failures / IP / 5 min — an IPv6 address counted by its /64, `auth::ip_key` —, 10 / account / 15 min all addresses, mirrored for unknown valid-syntax names in a separate bounded evicting table of 4,096 entries — known theoretical limit: filling all 4,096 slots with blocked ghosts could evict an unknown name — so 429 vs 401 is not an existence oracle and fake names cannot lock real accounts, except on a device that already signed in to it: the `__Host-bbknown` mark, an HMAC of the account; no tenant-wide limit); refused (403) when posted from another site (`Sec-Fetch-Site`, `Origin`: `web::from_another_site`, also on `/activate`, Login Flow and a link's password); two-step verification on: opens only a waiting session (5 min) → `/login/code` |
-| (a) public | GET | `/login/oidc?next=…`, `/login/oidc/callback?code&state` | none; only when the tenant has `[tenant.oidc]` (otherwise 404). Start: a MAC'd stateless flow cookie (600 s) + 303 to the provider's authorization endpoint (`redirect_uri` built from the configured host, never the `Host` header). Start on another host of the tenant: 303 to the same route on the base host first (the `__Host-` flow cookie must live where the provider returns). Callback: inherits `/login`'s rate limit (429, refusals recorded per IP and per tenant; a missing or forged flow cookie or `state` per IP only); a failed discovery answers 503 for 30 s without a new fetch, flow cookie + `state` (constant time) + `iss` when advertised, **each flow once** (`oidc::UsedFlows`: a replayed cookie is refused before any back-channel call), code exchanged over the back channel (Casper `system.net`, allowlisted; ADR-5/ADR-6), `id_token` checks, `required_amr` when `second_factor = "provider"`, account by `(issuer, sub)`, session as the password login; refusals → 303 `/login` without detail. Design: `oidc-proposal.md`; tests: `web/tests_oidc.rs` |
+| (a) public | GET | `/`, `/login` (no password form on a tenant with `[tenant.oidc]` unless `password_login = true`; its POST is then 403); `/static/app.css`, `/static/app.js`, `/static/text.js`, `/static/theme.js`, `/static/icons/{name}.svg` (closed list, compiled into the binary, compile-time FNV-1a ETags) | none |
+| (a) public | POST | `/login` | refused (403) on a tenant that signs in through its provider, unless `password_login = true`. Otherwise: human password (bounded argon2id, 10 failures / IP / 5 min — an IPv6 address counted by its /64, `auth::ip_key` —, 10 / account / 15 min all addresses, mirrored for unknown valid-syntax names in a separate bounded evicting table of 4,096 entries — known theoretical limit: filling all 4,096 slots with blocked ghosts could evict an unknown name — so 429 vs 401 is not an existence oracle and fake names cannot lock real accounts, except on a device that already signed in to it: the `__Host-bbknown` mark, an HMAC of `(account, password_hash)` rotated on password change and set only after full sign-in / 2FA; no tenant-wide limit); refused (403) when posted from another site (`Sec-Fetch-Site`, `Origin`: `web::from_another_site`, also on `/activate`, Login Flow and a link's password); two-step verification on: opens only a waiting session (5 min) → `/login/code` |
+| (a) public | GET | `/login/oidc?next=…`, `/login/oidc/callback?code&state` | none; only when the tenant has `[tenant.oidc]` (otherwise 404). Start: refuses blocked IPs (429), sets a MAC'd stateless flow cookie (600 s) + 303 to the provider's authorization endpoint (`redirect_uri` built from the configured host, never the `Host` header). Start on another host of the tenant: 303 to the same route on the base host first (the `__Host-` flow cookie must live where the provider returns). Callback: inherits `/login`'s per-IP rate limit (429); discovery fetches are coalesced under a mutex and a failed discovery answers 503 for 30 s without a new fetch; checks flow cookie + `state` (constant time) + `iss` when advertised; **each flow signs in once** (`oidc::UsedFlows`: checked before any back-channel call and recorded only after `exchange_code` and `id_token` verification succeed so failed callbacks cannot burn slots), code exchanged over the back channel (Casper `system.net`, allowlisted; ADR-5/ADR-6), `id_token` checks, `required_amr` when `second_factor = "provider"`, account by `(issuer, sub)`, session as the password login; refusals → 303 `/login` without detail. Design: `oidc-proposal.md`; tests: `web/tests_oidc.rs` |
 | (b) waiting session | GET, POST | `/login/code` | waiting session **and** `csrf`; TOTP code (±1 step of 30 s, each step once: atomic `totp_last`) or recovery code (single use, digest); failures: 10 / IP / 5 min and **5 / account / 15 min, all IPs** (then 429 even for the right code); success replaces the waiting session with a new one; `next` limited to a client link like `/login`. A waiting session opens nothing else (303 `/login/code`, `/web/dav` → 401) |
 | (a) public | GET, POST | `/s/{token}` | 128-bit token; owner account active (disabled: 404); link password by POST (attempts limited per IP and per link) |
 | (a) public | GET | `/s/{token}/f/…`, `/dl[/…]`, `/zip[/…]` | token (+ password cookie); read-only; confined to the subtree; atomic download limit |
@@ -76,12 +82,14 @@ before any routing) → explicit route, otherwise 404; unlisted method 405.
   only (`rename_target`: no `/` or `\`, a text name, `SafePath`; checked **before** anything is saved), by the WebDAV
   `MOVE` with `Overwrite: F`. `static/text.js` colours with text nodes only, own-key lookups, and bounded or
   total regular expressions (linear: a guest's dropped file cannot freeze the owner's page).
-- **Bulk actions** (`/web/bulk`, J3b): at most 1,000 items, each a **name** in the current folder (a `/` → 404); reserved names
+- **Bulk actions** (`/web/bulk`): at most 1,000 items (deduplicated), each a **name** in the current folder (a `/` → 404); reserved names
   refused at the root; delete to the trash; move without overwrite, destination required (no default root), never into the
   folder the selection is in; copy (destination required) and duplicate (this folder): never over anything (first free
-  name, `name (2).ext` up to 99, taken by the copy itself), new identities, a folder never into itself, a copy failing
-  midway sent whole to the trash (`Root::copy`, also WebDAV `COPY`); ZIP within the same limits as `/web/zip`. A large
-  folder copy runs in the request (no background job): bounded by the quota, like a WebDAV `COPY`.
+  name, `name (2).ext` up to 99, taken by the copy itself), new identities, a folder never into itself, depth ≤ 64, a copy failing
+  midway sent whole to the trash (`Root::copy`, also WebDAV `COPY`); ZIP within the same limits as `/web/zip`. Write actions
+  enforce `read_only` and `min_free_bytes` (503, as do tags, favorites, trash mutations, and upload deletes). Heavy I/O
+  operations (WebDAV `COPY`, bulk copy/duplicate, chunked upload `assemble`, and streamed ZIPs) share a bounded concurrency
+  semaphore (`heavy_io`, 2 permits) so they cannot starve short requests on the blocking pool (default 16 threads).
 - **CSRF**: token derived from the session secret (HMAC), required on every POST and on `/web/dav`.
 - **Pages**: `Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; media-src 'self';
   frame-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, `Cache-Control: no-store`,
@@ -92,24 +100,29 @@ before any routing) → explicit route, otherwise 404; unlisted method 405.
   loaded.
 - **Links**: token = HMAC(tenant key, link identifier), not stored (digest in the database); identical 404 for a nonexistent,
   expired, revoked, exhausted, other-tenant link, or a moved or deleted target; `X-Robots-Tag: noindex, nofollow`, `no-store`.
-  shortcut: a moved target gives 404 (lookup by `fileid` with the J4 index).
-- **Limits**: HTML lists in pages of 500 (folder read up to 10,000 entries); ZIP ≤ 4 GiB and 65,535 entries (413 beyond).
+- **Limits**: web file lists default to 50 entries per page (selectable: 20, 50, 100, 500, 1,000; folder read up to 10,000 entries);
+  public folder shares paginate by 500; ZIP ≤ 4 GiB and 65,535 entries (413 beyond); GET downloads stream in 256 KiB chunks
+  and support `If-None-Match` (`304 Not Modified`).
 
 Writes: never an overwrite or a permanent delete. DELETE and any replaced destination (MOVE/COPY with `Overwrite: T`) go to
 `.trash/<id>/` (original path, date, author in xattr). `If-Match`/`If-None-Match` → 412. `OC-Checksum: SHA1:…` checked
 against the received content (400 otherwise, nothing is replaced). Quota: 507 as soon as announced
 (`OC-Total-Length`/`Content-Length`) or on `EDQUOT`/`ENOSPC` (temporary deleted). `Destination`: same host (502 otherwise),
 same root, same checks as a URL path (reserved names refused). Read-only (`read_only`) or tenant space reserve reached
-(`min_free_bytes`): 503, drop links included. LOCK, UNLOCK, PROPPATCH: 405.
+(`min_free_bytes`): 503 across WebDAV, web writes, upload deletes, and drop links. `LOCK`, `UNLOCK`: 405 (`PROPPATCH` accepts
+`oc:favorite` only).
 
 **Authentication**: WebDAV and OCS accept only app passwords (256 bits, HMAC-SHA-256 digest with the tenant key and the tenant
-name, never stored in clear). The human password is refused there without any argon2 computation. The Login Flow form is the
-only place where argon2id runs (nonexistent accounts: same cost, dummy digest).
+name, never stored in clear). The human password is refused there without any argon2 computation. Argon2id runs (under a
+bounded semaphore, 2 permits) only on human-password verification and hashing paths: `/login`, `/web/welcome`, `/activate`,
+re-authentication (`web::guard::reproof` for Login Flow, QR, app passwords, 2FA changes), password change, and password-protected
+share links (nonexistent accounts use the same cost via a dummy digest).
 Login page: `Content-Security-Policy: default-src 'none'; form-action 'self'; frame-ancestors 'none'`, `Cache-Control: no-store`.
 Content served by GET: `application/octet-stream`, `Content-Security-Policy: sandbox`, `nosniff`.
 
 Headers set everywhere: `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Vary: Host`.
-`X-Forwarded-Host` is read (the peer is necessarily a trusted proxy); if it contradicts `Host` → 400.
+`X-Forwarded-Host` is read (the peer is necessarily a trusted proxy); if it contradicts `Host` → 400. Duplicate or unparseable
+`X-Real-IP` headers are also refused with 400.
 
 **End of a link**: the link list shows only those still serving. Revoked, expired or exhausted: same response as an unknown
 link, including its landing page. The target is checked by its persistent identity at every opening and when the list is
@@ -169,14 +182,17 @@ it, every request counts against the proxy's IP).
   `jpeg-encoder` writes the thumbnail (`forbid(unsafe_code)` without `simd`, no dependency). EXIF orientation read by
   Beastbox (`orientation`). All fuzzed (`fuzz/fuzz_targets/thumb.rs`).
 
-## Known limits (J1)
+## Known limits
 - Header timeout (20 s) and connection count bounded; a request body that stops arriving is cut after 60 s of silence
-  (`http::BODY_IDLE`, test `stalled_upload_is_cut`). **No** limit yet on concurrent requests per user.
+  (`http::BODY_IDLE`, test `stalled_upload_is_cut`). **No** limit yet on concurrent requests per user (heavy I/O operations
+  share a 2-permit global semaphore).
 - Authentication failures: 10 per address per 5 min (app passwords and form), 10 per existing account per 15 min for the
   form (not on a device known to the account). Beyond that: form gets 429 **before** argon2; a **wrong** app password gets
   429, but a **valid** app password goes through (256 random bits, HMAC in microseconds: nothing to guess; a device with
-  a revoked token no longer locks out the other devices on the same IP). A table of addresses full of live ones lets an
-  unknown address through (the per-account, per-link and per-code limits still bound it). In memory: reset on restart.
+  a revoked token no longer locks out the other devices on the same IP). When the bounded IP table (4,096 entries) is full,
+  expired entries are purged first and then the lowest-count/oldest **unblocked** IP is evicted so blocked IPs cannot be
+  evicted by flooding fresh source addresses; if every slot is actively blocked, new unknown addresses are still bounded by
+  the per-account, per-link, and per-code limits. In memory: reset on restart.
 - Pending Login Flow flows are in memory: a restart cancels them (the client starts over). At most 4 pending per address
   (429 beyond) and 256 per tenant, the oldest pending one dropped when full: no crowd of abandoned flows keeps a client out.
 - The "registrable domain" wildcard is approximated by ≥ 2 labels: `*.co.uk` would be accepted (no Public Suffix List).
@@ -207,8 +223,10 @@ Suggested reading order, from most to least exposed:
    `src/index/mod.rs` (`Query::parse`, `fold`), `src/web/render.rs` (`marks`, `period_start`) and `src/nc/thumb.rs`
    (`make`, `orientation`).
 5. **Writes** — `src/fs/write.rs` (atomic writer, trash, ETag journal), `src/dav/write.rs`, `src/fs/trash.rs`.
-6. **Web interface** — `src/web/mod.rs` (`session`, `need_form`, `login`, `web_dav_at`, `raw`, `edit_save`, `editable`); `static/text.js` (`RULES`); `src/web/render.rs`
+6. **Web interface** — `src/web/guard.rs` (`session`, `need_form`, `reproof`, `from_another_site`, `csrf_ok`), `src/web/mod.rs`
+   (`login`, `web_dav_at`, `raw`, `edit_save`, `editable`), `static/text.js` (`RULES`), `src/web/render.rs`
    (`markdown` and `safe_url`, `kind` and `inline_mime` as a closed list); `templates/`: no unescaped output except
-   `{{ h|safe }}` (sanitized Markdown) in `view.html`.
+   `{{ h|safe }}` (sanitized Markdown) in `view.html` and `edit.html`, and `{{ qr|safe }}` / `{{ twofa.qr|safe }}`
+   (server-generated QR SVGs) in `account.html`, `twofa-qr.html`, and `activate.html`.
 7. **Isolation** — every SQL query filters by `tenant_id` (test `db::every_query_filters_by_tenant`); no global state
    (`global_state_audit`).

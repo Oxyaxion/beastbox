@@ -14,13 +14,11 @@ rules.
 **[Releases](https://github.com/Oxyaxion/beastbox/releases)**: FreeBSD 15 amd64 builds with their SHA-256, and the
 release notes.
 
-Developed with security and testing in mind.
-
 ## What it does
 - **Sync with the official clients** — tested for real: desktop client on **Linux** and **Windows**, **Android** app,
   `rclone`. Two-way sync, large files uploaded in chunks, search, favorites, tags, share links. iOS not tested.
-- **Web interface** — browse, upload, search, trash, share links; server-rendered, framework-free (55 KB of JS and CSS,
-  15 KB compressed).
+- **Web interface** — browse, upload, search, trash, share links; server-rendered, framework-free (~105 KB of JS and CSS,
+  ~28 KB compressed).
 - **Multi-tenant** — one domain per tenant, several families or associations on the same server.
 
 ## Strengths
@@ -54,7 +52,7 @@ Developed with security and testing in mind.
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
-cargo +nightly fuzz run <target>             # propfind, headers, search, proppatch, manifest, query
+cargo +nightly fuzz run <target>             # http, propfind, proppatch, search, headers, query, manifest, thumb, restore, oidc_url, oidc_provider
 cargo build --release --locked
 ```
 Testing policy, local CI and release: `docs/dev/TESTING.md`. Working rules: `CLAUDE.md`.

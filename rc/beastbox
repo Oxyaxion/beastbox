@@ -8,6 +8,7 @@
 # beastbox_runas (str)  : unprivileged user (default: beastbox).
 #                         Not "beastbox_user": rc.subr would take it for a su -m.
 # beastbox_config (str) : configuration file.
+# beastbox_logfile (str): log file path (default: /var/log/beastbox/beastbox.log).
 
 . /etc/rc.subr
 

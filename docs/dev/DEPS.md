@@ -82,7 +82,7 @@ directly from the token endpoint over verified TLS (OIDC Core §3.1.3.7). Choice
 fails `cargo deny`), `jsonwebtoken` 11 (fails `cargo deny`), `jsonwebtoken` 12 (+29 on top of TLS, very recent). Design:
 `oidc-proposal.md`. Measured at implementation (2026-11-18, `cargo tree -e normal,no-proc-macro --target x86_64-unknown-freebsd`):
 **99 runtime crates**, `cargo deny check` green (advisories, bans, licences, sources); only new duplicate entry: `getrandom` 0.2
-(through `ring`) beside 0.4, warned by `multiple-versions = "warn"`. One deliberate deviation from OIDC Core: `iat` is
+(through `ring`) beside 0.4, explicitly skipped under `multiple-versions = "deny"` in `deny.toml`. One deliberate deviation from OIDC Core: `iat` is
 **optional** in the `id_token` (the core makes it required); a token without it is accepted, `exp` still bounds its life.
 Recorded here (audit 2026-11-18, gap 6) so the choice is explicit, not an oversight.
 
@@ -113,7 +113,8 @@ version. 12 crates with no release in over 12 months: small, stable and complete
 and `crc32fast`: **83 runtime crates**, under the cap of 85. Owner's choice.
 
 ## Milestone checks
-`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: green. `cargo audit`: no advisory (RustSec
-database, 1,509 advisories, 2026-11-14). `cargo deny check`: advisories, bans, licenses and sources OK (`deny.toml`: FreeBSD
-target, MIT/Apache-2.0/BSD-3-Clause/Unicode-3.0/Unlicense/Zlib licenses); only warning: `syn` 2 and 3 duplicated
-(proc-macros, build time only).
+`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: green. `cargo deny check`: advisories
+(RustSec database), bans (`multiple-versions = "deny"` with explicit `skip` entries for unavoidable transitive pairs),
+licenses (`deny.toml`: FreeBSD target, MIT/Apache-2.0/BSD-3-Clause/Unicode-3.0/Unlicense/Zlib + ISC for `ring`,
+`rustls-webpki`, `untrusted`) and sources OK. `cargo machete`, `cargo vet --locked`, and `cargo geiger` (checked against
+`docs/dev/unsafe-crates.txt`) run on every CI pass.

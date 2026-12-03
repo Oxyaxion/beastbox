@@ -32,12 +32,18 @@ says what is required and how to run it.
 ```sh
 cargo test                                         # everything, 48 model sequences each (a few minutes)
 PROPTEST_CASES=3000 cargo test --lib -- _the_model alpha_never_touches_beta login_return qr_login \
-  identity_and_etag_follow_the_content restore_never_touches_the_current_tree   # long property runs, before a release
+  identity_and_etag_follow_the_content restore_never_touches_the_current_tree \
+  restored_name_is_legal_and_keeps_the_extension glob_is_the_recursive_definition the_page_chosen_holds_the_item \
+  copy_names_are_new_and_legal alice_never_touches_bob weakness_is_monotonic must_change_follows_who_set_the_password \
+  second_step_model a_code_is_accepted_once ip_key_is_the_64 constant_time_eq_is_equality \
+  unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
+  accounts_model hiding_removes_exactly_the_hidden type_order_is_total looks_text_holds \
+  move_takes_the_first_free_name other_site_rule   # long property runs, before a release
 cargo +nightly fuzz run http -- -timeout=10 -max_total_time=600 -jobs=3 -workers=3
 cargo +nightly fuzz cmin http                      # then put back the regress-* inputs cmin dropped
 cargo llvm-cov --lib --html                        # coverage, report in target/llvm-cov/html/index.html
 cargo llvm-cov --lib --summary-only                # coverage per file, in the terminal
-# Floors and report count the product only: --ignore-filename-regex 'src/(main|.*/(audit|model|isolation|tests(_[a-z]+)?))\.rs$'
+# Floors and report count the product only: --ignore-filename-regex 'src/(main|.*/(audit|.*model|isolation|tests(_[a-z]+)?))\.rs$'
 cargo mutants --in-place -f src/fs/write.rs        # mutation testing of one file (long: one test run per mutant)
 node --test 'tests/js/*.test.mjs'                  # rules of static/app.js without a browser (optional: needs node)
 ```
@@ -52,7 +58,7 @@ always `-timeout=10` (the default of 20 minutes per input hides a hang).
 | When | What | Time |
 |---|---|---|
 | Every commit | `scripts/check.sh`: format, lint, `cargo deny` (licenses, advisories, sources, no new duplicate), `cargo machete` (unused dependencies), `cargo vet --locked` (supply chain), `cargo geiger` (crates using `unsafe` ⊆ `unsafe-crates.txt`), every test (32 to 48 property scenarios per model), coverage floors | 3–5 min |
-| Every release | `scripts/vm.sh ci --long` in the throwaway VM (nothing is compiled or measured on the bench host, it hosts the bench): + long property runs, fuzz 60 s per target, `litmus` against a server of the code started inside the VM, mutation testing of the **core** changed since the last tag (not page rendering: `web/mod.rs`, `web/render.rs`, held by end to end tests and the audit), and the release binary the bench then runs | a few hours |
+| Every release | `scripts/vm.sh ci --long` in the throwaway VM (nothing is compiled or measured on the bench host, it hosts the bench): + long property runs (27 proptests × 3,000 cases), fuzz (`http` 10 min on 3 workers, the other 10 targets 60 s each), `litmus` against a server of the code started inside the VM, mutation testing of the **core** changed since the last tag (not page rendering: `web/mod.rs`, `web/render.rs`, held by end to end tests and the audit; `web/guard.rs` IS mutated), and the release binary the bench then runs | a few hours |
 | Now and then, overnight | long fuzz of every target, mutation testing of whole modules; then `scripts/bench-report.py record-…` | idle machine |
 
 The test report is versioned: at each tag, after `scripts/vm.sh ci --long` (results and run records copied back from the VM):
@@ -68,7 +74,8 @@ a previous run left behind.
 
 - **Golden image**, built once by `scripts/vm.sh create` (~20-30 min): the official FreeBSD 15.1 cloud-init image
   (checked against `CHECKSUM.SHA256`), configured at its first boot (user `dev`, its own SSH key, `doas`), Rust stable
-  and nightly, the tool versions of the bench host (cargo-mutants, cargo-llvm-cov, cargo-deny, cargo-fuzz), `litmus`, the
+  and nightly, the tool versions pinned in `scripts/vm.sh` (`cargo-mutants`, `cargo-llvm-cov`, `cargo-deny`, `cargo-machete`,
+  `cargo-vet`, `cargo-geiger`, `cargo-fuzz`), `litmus`, the
   dependencies already fetched, a ZFS pool `ztest` on a second disk with the CLI test datasets. Then frozen, read-only.
   Rebuilt only for a new FreeBSD, Rust or tool version (`scripts/vm.sh rebuild`); the downloaded image is then deleted.
 - **One run = one throwaway VM**: two qcow2 overlays on the golden disks (created in a fraction of a second), boot
@@ -118,37 +125,35 @@ Cross build: copy `target/x86_64-unknown-freebsd/debug/beastbox` to the same pat
 CHANGELOG entry must be written first; a surviving mutant stops it unless it sits in a fuzz harness or is listed, with
 its reason, in `docs/dev/mutants-accepted.txt`. Without `--publish` it prints the push and upload commands. The steps:
 
-1. `cargo fmt`, `cargo clippy --all-targets` (and `--features fuzzing`), `cargo deny check`, `cargo test`.
-2. Long property runs (3,000 sequences each).
-3. `http` fuzz, 10 minutes, on the release code; any crash → fixed, input kept, rerun.
-4. Coverage of the files changed: every new branch run by a test, or the reason written down.
+1. `cargo fmt`, `cargo clippy --all-targets` (and `--features fuzzing`), `cargo deny check`, `cargo machete`, `cargo vet --locked`, `cargo geiger`, `cargo test`, `node --test`.
+2. Long property runs (27 proptests, 3,000 sequences each).
+3. Fuzzing (`http` 10 min on 3 workers, the other 10 targets 60 s each) on the release code; any crash → fixed, input kept, rerun.
+4. Coverage floors per module (product files only, enforced in `scripts/check.sh`).
 5. Numbers in `VALIDATION.md` and `CHANGELOG.md`.
 
-## Paranoid program (in progress)
+## Paranoid program (status)
 
-Ordered; each step lands with its numbers in `VALIDATION.md`.
-1. `http` fuzz oracle "never access without credentials": no 2xx on a protected route without valid credentials for that
+Ordered; each completed step's numbers live in `VALIDATION.md` and `docs/bench/`.
+1. Done: `http` fuzz oracle "never access without credentials": no 2xx on a protected route without valid credentials for that
    surface (app password for WebDAV/OCS/previews, session for `/web/` and `/index.php/f/`), nor with the other tenant's
    `Host`. Public: `/s/`, `/login`, `/status.php`, capabilities, Login Flow.
-2. Coverage baseline per module; then 100 % of the branches of `fs/`, `auth/`, `tenant/`, links, or the reason.
-3. Mutation testing baseline (`cargo mutants`), starting with `fs/`, `auth/`, `tenant/`, `web/share.rs`; every surviving
-   mutant gets a test or a written reason. Done: `auth/`, `tenant/`, and the diff of manifest format 2 and `restore`.
-   **Next**: why the modules under 90 % are there (regions, 2026-11-17: `dav/upload.rs` 79.6, `admin/mod.rs` 82.5,
-   `config.rs` 83.3, `dav/trashbin.rs` 84.0, `dav/search.rs` 88.8, `db/mod.rs` 89.4): `cargo llvm-cov --lib --text` on
-   these files, each uncovered region sorted into to test, unreachable, or system error hard to cause; then a mutation
-   score per module (covered is not checked), and tests that kill no mutant of their own merged or removed.
+2. Done: coverage floors enforced per module in `scripts/check.sh` (~95 % regions, ~97 % lines across the whole product;
+   all 33 product modules tracked individually).
+3. Done / ongoing per release: mutation testing (`cargo mutants`) run on every diff since the last tag, with `web/guard.rs`
+   split out of `web/mod.rs` so session/CSRF/reproof/same-site logic is also mutated; surviving mutants must be killed or
+   justified in `docs/dev/mutants-accepted.txt`.
    **Which test kills what**: run whole modules, not a diff (a test of an unmutated module would seem useless), with
    `--no-fail-fast` passed to `cargo test` (every failing test seen, not only the first binary), and keep the run's
    `mutants.out/log/`. Then `bench-report.py record-mutants` reads the failed test names in each caught mutant's log and
    records test → mutants killed; the report lists each test as killing nothing, only mutants others kill too
    (redundant), or some no other test kills (needed). Audit and isolation tests guard code not written yet (a new route,
    query or page): no mutant models it, so "kills nothing" is judged by hand there, never removed on that alone.
-4. Model tests: tenant isolation (A's random operations change no byte, xattr or row of B), trash (delete, restore,
-   restore onto a taken name).
-5. Disk fault injection in `fs/` (test builds only): fail the Nth system call of each operation (full disk, I/O error,
+4. Done: model and isolation proptests (`dav::model`, `nc::share_model`, `alpha_never_touches_beta`, `alice_never_touches_bob`,
+   `accounts_model`, `second_step_model`, `restore_never_touches_the_current_tree`, etc.).
+5. Remaining: disk fault injection in `fs/` (test builds only): fail the Nth system call of each operation (full disk, I/O error,
    failed `fsync`) and check the old content, identities, ETags and trash.
-6. Internal invariants (`debug_assert!`) after a write, an ETag propagation, a restore.
-7. Front end audit (`web::audit`): every page rendered and checked (well-formed HTML, unique ids, labels, `alt`, button
+6. Remaining: internal invariants (`debug_assert!`) after a write, an ETag propagation, a restore.
+7. Done: front end audit (`web::audit`, 28 rendered pages checked for well-formed HTML, unique ids, labels, `alt`, button
    types, CSRF on every POST form, no inline script, style or handler, `rel="noopener"`, no class missing from the CSS and
-   no CSS class unused, no `innerHTML`/`eval`/`document.write` in the scripts); ESLint if approved.
-8. Overnight fuzz campaigns; later, differential tests against a reference Nextcloud.
+   no CSS class unused, no `innerHTML`/`eval`/`document.write` in the scripts) + `tests/js/*.test.mjs`.
+8. Ongoing: overnight fuzz campaigns; later, differential tests against a reference Nextcloud.

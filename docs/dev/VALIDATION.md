@@ -4,21 +4,23 @@ Goal: keep track of **everything** that has been tested, to justify the product'
 **is not yet**. Kept up to date at every release (`CHANGELOG.md`): this file and `CHANGELOG.md` serve as milestone reports
 (plan, §12). Details are in the documents cited.
 
-State as of **2026-11-17**, version 0.12.0 plus the manifest's format 2 (not released yet): J4 coded, the demonstrations
-with the devices remain (Android app). Bench: N100 host (FreeBSD 15.1-RELEASE-p6, amd64), jail `beastbox`, local ZFS
-datasets (`xattr=sa`), test nginx in front of the server. **168 automated tests**, 9 fuzzing targets.
+State as of **2026-12-03**, post-0.16.3 hardening and performance pass (OIDC/Casper, activation links, per-descriptor
+`cap_rights_limit`, iterative `remove_tree` / `fill`, `SafePath` depth cap, `heavy_io` semaphore, `web::guard` extraction,
+and I/O optimizations): **411 automated Rust tests** (396 library, 2 binary, 13 CLI on real ZFS datasets), **16 JavaScript
+unit tests**, **11 fuzzing targets**, **28 audited web pages**. Bench: N100 host (FreeBSD 15.1-RELEASE, amd64), jail
+`beastbox`, local ZFS datasets (`xattr=sa`), test nginx in front of the server.
 
 ## 1. Overview
 
 | Area | Means | Result | Detail |
 |---|---|---|---|
-| Automated tests | `cargo test` (179 tests: 177 in the library, 2 in the binary, including real HTTP requests on the whole router and a real `kill -9`), `node --test` (13 JavaScript rules) | 179/179, 13/13 (2026-11-17) | §2 below |
-| Quality and dependencies | `cargo fmt`, `clippy -D warnings`, `cargo audit`, `cargo deny` | all green | `DEPS.md` |
-| Fuzzing | cargo-fuzz (libFuzzer + AddressSanitizer), 9 targets | **4 defects found and fixed**, then no crash (last campaign 2026-11-17) | §3 |
-| WebDAV compliance | `litmus` 0.13 | 47/50 (run of 2026-11-14, before PROPPATCH) | §4 |
+| Automated tests | `cargo test` (411 tests: 396 in the library, 2 in the binary, 13 CLI tests on real datasets, including real HTTP requests on the whole router, Capsicum capability mode, and a real `kill -9`), `node --test` (16 JavaScript rules) | 411/411, 16/16 | §2 below |
+| Quality and dependencies | `cargo fmt`, `clippy -D warnings` (with and without `--features fuzzing`), `cargo deny`, `cargo machete`, `cargo vet --locked`, `cargo geiger` | all green | `DEPS.md` |
+| Fuzzing | cargo-fuzz (libFuzzer + AddressSanitizer), 11 targets (incl. `oidc_url`, `oidc_provider`) | **4 defects found and fixed**, then no crash | §3 |
+| WebDAV compliance | `litmus` 0.13 (automated gate in `check.sh --long`) | 47/50 (`props` 11/14 by design, all else complete) | §4 |
 | Hard kills | real `kill -9` mid-upload and mid-assembly | no loss or corruption | §5 |
 | Backup and restore | restic (local and pCloud), `zfs rollback`, total loss of the instance | everything came back (identities, tags, links, sessions) | §5b, `../admin/backup.md` |
-| Real clients | desktop client 34/35, Android app 35.0.2, `rclone` | sync, search, favorites | §6, `CLIENTS.md` |
+| Real clients | desktop client 34/35, Android app 35.0.2, `rclone` | sync, search, favorites, shares | §6, `CLIENTS.md` |
 | Performance and memory | measurements on 1,000, 10,000 and 100,000 files | within the §0.4 budgets | §7 |
 
 ## 2. Automated tests (`cargo test`)
@@ -88,9 +90,10 @@ Grouped by the plan's categories (§10). Each test checks a behavior, not just t
   cut (slowloris).
 - `http::auth_failures_are_rate_limited`, `auth::failures_are_limited_per_ip_and_bounded`: 10 failures per IP → **wrong**
   passwords get 429, a **valid** app password from the same IP goes through, the form (human password) stays blocked before
-  argon2; other IP not penalized, bounded table (fails closed when full).
+  argon2; other IP not penalized, bounded table (4,096 entries: evicts lowest-count/oldest unblocked IP when full so blocked
+  IPs are never evicted).
 - `http::login_flows_limited_per_ip`: at most 4 pending Login Flows per IP (429), another IP unaffected, a confirmed flow frees
-  its slot, cap of 64 per tenant (503).
+  its slot, cap of 256 per tenant (evicts the oldest pending flow when full; confirmed flows are never evicted).
 - `http::security_headers_present`, `auth::human_password` (equal cost for a nonexistent account),
   `config::defaults_and_refusals` (listening on `0.0.0.0` refused), `admin::*` (distinct dataset required, password ≥ 10
   characters, user names).
@@ -223,7 +226,7 @@ unreachable by construction: an HMAC key of any length). Lowest: `admin/` 78.7 %
 | `auth::app_password_of_another_user_is_refused` | bob's app password with alice's name refused; hostile user name, malformed `Authorization` headers, malformed link cookie | — |
 | `tenant::roots_must_be_distinct_datasets` (extended) | a missing data root refuses startup and names the tenant and folder | — |
 
-| `web::audit::every_page_passes_the_audit` | 21 real pages (files, details, editor, links, account, QR, trash, search, favorites, login, every guest page, an unknown link): well-formed HTML, unique ids, labels, `alt`, button types, CSRF on every POST form, no inline script, style or handler, no `javascript:` URL, `rel="noopener"`; no CSS class unused, no page class without style or script; no `innerHTML`, `eval`, `document.write` in the scripts | `the_audit_catches_what_it_should`: 12 faulty samples, each caught. First run: 5 dead classes and an unused CSS rule removed, dialog buttons given their implicit `type="submit"` |
+| `web::audit::every_page_passes_the_audit` | 28 real pages (files, details, editor, links, account, QR, 2FA setup/gate, Login Flow consent, activation links, trash, search, favorites, login, every guest page, an unknown link): well-formed HTML, unique ids, labels, `alt`, button types, CSRF on every POST form, no inline script, style or handler, no `javascript:` URL, `rel="noopener"`; no CSS class unused, no page class without style or script; no `innerHTML`, `eval`, `document.write` in the scripts | `the_audit_catches_what_it_should`: 12 faulty samples, each caught. First run: 5 dead classes and an unused CSS rule removed, dialog buttons given their implicit `type="submit"` |
 
 **Mutation testing** (`cargo mutants`, `auth/` and `tenant/`, 169 mutants): `tenant/` 40/40 caught; `auth/` 106 caught,
 4 timeouts (caught), 2 survivors, both equivalent (kept on purpose: a session cookie of the wrong format is refused by the
@@ -333,6 +336,18 @@ policy values, 4 distinct characters in a password, the account list's state col
 test crossing a 30-second step) and a test frozen in `zil_commit` in the VM, fixed by `sync=disabled` on the test dataset
 and a run timeout. The workstation's SSD received 14 GiB during the run, everything else on it included.
 
+**Versions 0.14–0.16.3 and post-0.16.3 hardening pass (2026-11-18 – 2026-12-03)**. Added OIDC SSO through Casper
+`system.net` (ADR-5/ADR-6, `oidc_url` and `oidc_provider` fuzz targets, `web/tests_oidc.rs`), activation links
+(`web/activate.rs`), per-descriptor `cap_rights_limit(2)` (Root, Journal, TcpListener), early Casper init before keys/DB/journals,
+SQLite `PRAGMA temp_store = MEMORY`, user indexes and `prepare_cached`, iterative `remove_tree` / `UserIndex::fill` and
+`SafePath::MAX_DEPTH = 64`, `sweep`/`search` ABBA deadlock fix (`RwLock`), `UsedFlows` slot preservation on failed OIDC
+callbacks + discovery coalescing, unblocked-IP eviction in `Failures`, `read_only`/`min_free_bytes` enforcement across web
+and upload writes, `heavy_io` concurrency cap (2 permits) with `blocking_threads` default 16, `X-Real-IP` strict validation,
+`__Host-bbknown` rotation on password change, 32 MiB decoded thumbnail cap, `If-None-Match` (`304`) on GET and preview,
+256 KiB GET chunks, stack fast paths (`xattr_get`, `d_type`, `render::kind`/`icon`, compile-time asset ETags), and
+`web::guard` extraction. All 33 product modules now have individual coverage floors in `scripts/check.sh` and 27 proptests
+run in `check.sh --long`.
+
 ## 3. Fuzzing
 
 cargo-fuzz 0.13.2, libFuzzer with AddressSanitizer, on FreeBSD 15.1. Targets in `fuzz/fuzz_targets/`, corpus committed in
@@ -350,6 +365,8 @@ corpus). Rerun: `cargo +nightly fuzz run <target> -- -max_total_time=300`.
 | `query` | arbitrary web search text: no crash, words folded and non-empty, folding stable, highlighting gives back exactly the name | 1 defect found and fixed (§8: `ǣ` folded to `æ`, not `ae`); then 682,000 in 180 s, no crash |
 | `thumb` | arbitrary file through `jpeg-decoder` and Beastbox's code (EXIF orientation, shrink, rotation, encoding): no crash, RSS ≤ 1 GiB, a result is always a readable JPEG no bigger than asked | 193,307 executions in 1,200 s on 3 workers (≈ 55/s: real decoding under ASan), no crash; corpus minimized to 662 files |
 | `http` | arbitrary requests on the real router (method, route among WebDAV, chunked uploads, trash, SEARCH, drop and read links, previews, Login Flow, OCS, web; optional app password, session, CSRF, `Destination`/`Range`/`If-Match`/`Depth`/`X-OC-Mtime`/`OC-Checksum`/`Content-Type`, `Content-Length`; another tenant's host): no panic, never a 500, nothing written outside the data roots; the bench keeps its state between inputs | 280,990 requests in 1,200 s on 3 workers, no crash; corpus minimized to 1,656 requests |
+| `oidc_url` | arbitrary OIDC issuer, back-channel hosts, and destination URLs: no panic, strict HTTPS / host / allowlist grammar | run in `check.sh --long`, no crash |
+| `oidc_provider` | arbitrary bytes as OIDC discovery document, token response, and `id_token` payload: no panic, size bounds and claim validation hold | run in `check.sh --long`, no crash |
 
 ## 4. WebDAV compliance (litmus 0.13, `litmus -k`)
 
@@ -521,13 +538,15 @@ Raw 6.4 KB, gzip 2.8 KB, loaded only by the pages that show or edit a text file 
 Markdown links on lines of `[` (≤ 208 ms, bounded lengths). The first version was quadratic (`"\"\"…` in JSON did not finish
 in 2 minutes): see §8.
 
-### J3b — interface weight (2026-11-15)
+### Current interface weight (2026-12-03)
 | Resource | Raw | gzip -9 |
 |---|---|---|
-| `app.js` (native JavaScript, no library) | 16.5 KB | 5.4 KB |
-| `app.css` | 16.0 KB | 4.5 KB |
-| 18 SVG icons | 5.0 KB | — |
-| **Total** | **37.5 KB** | **~13 KB** |
+| `app.css` | 59.4 KB | 14.0 KB |
+| `app.js` (native JavaScript, no library) | 35.3 KB | 11.2 KB |
+| `text.js` (editor/viewer only) | 9.0 KB | 3.7 KB |
+| `theme.js` | 1.3 KB | 0.7 KB |
+| 31 SVG icons | 10.1 KB | — |
+| **Total JS + CSS** | **105.0 KB** | **~28 KB (combined)** |
 
 Tree (rendered by the server around the current folder, subfolders of the current folder taken from the listing): page of a
 folder of 10,000 entries p50 77 ms (60 ms without); `/web/tree/` fragment of such a folder 62 ms; small folder 0.6 ms.
@@ -672,22 +691,23 @@ of the capability-mode test (it cannot write its profile). A real full disk in t
 
 Decisions, not oversights: each has its reason, and most a `shortcut:` comment in the code (list: `grep -rn 'shortcut:'
 src`). To revisit if a measurement or usage justifies it.
-- **Writes**: streamed reads in 64 KiB chunks (no `sendfile`); `If-Match` checked right before the `rename`, without a
-  per-path lock (two simultaneous PUTs: the last one wins); upload assembly: one blocking thread during the copy, peak space =
-  2 × the size; byte-by-byte copy (no ZFS clone), tags not copied by COPY; one `fsync` per journal intent; a single SQLite
-  connection behind a lock.
+- **Writes**: streamed GETs in 256 KiB chunks (no `sendfile`; PROPFIND streams in 64 KiB chunks); `If-Match` checked right before the `rename`, without a
+  per-path lock (two simultaneous PUTs: the last one wins); upload assembly: one blocking thread during the copy (gated by
+  `heavy_io`, 2 permits), peak space = 2 × the size; byte-by-byte copy (no ZFS clone), tags not copied by COPY; one `fsync`
+  per journal intent; a single SQLite connection behind a lock (with `PRAGMA temp_store = MEMORY`, user indexes, and
+  `prepare_cached` on hot queries).
 - **Maintenance**: `rescan` and index build without I/O throttling; no collision detection on 53-bit `fileid`s; global trash
   retention (not per tenant yet); restore: existence checked then `renameat` (no per-path lock).
 - **Web**: thumbnails = original image (no computed thumbnails); clients' `/index.php/core/preview`: JPEG only (none for PNG, HEIC, screenshots or videos),
-  computed on every request (no cache: the clients keep theirs), CMYK and 16-bit JPEGs refused;
+  computed on every request with `If-None-Match` (`304 Not Modified`, no disk cache: clients keep theirs), CMYK and 16-bit JPEGs refused, decoded buffer capped at 32 MiB before decode;
   above 128×128 px, `jpeg-decoder` decodes each colour component in its own short-lived thread (≤ 2 × 4 threads);
-  a file whose header announces more pixels than it holds is decoded padded with zeros: measured 0.55 s for a
-  689-byte file announcing 100 Mpx (the cap), the user's own file only, 2 decodings at once; `fileId` found by a full
+  a file whose header announces more pixels than it holds is decoded padded with zeros (bounded by the 32 MiB decoded cap and
+  the user's own file only, 2 decodings at once); `fileId` found by a full
   scan of the user's index; right after an upload, the Android app asks once with the first 8 digits of `oc:id` (404),
   then with `oc:fileid`; tree limited to 1,000 subfolders per folder; without
   JavaScript, the move dialog only shows the folders around the current folder; times displayed in the server's time zone.
 - **Links**: a link does not follow its renamed or moved target (it ends); a restore that must rename to "(restored)" → link
   ended; a link's state is observed when it is opened or the list is displayed, not instantly.
 - **WebDAV search**: scope limited to the whole space (`/files/<user>`); search by `oc:fileid` → empty list.
-- **Test bench**: `insecure_cookies` (cleartext HTTP), never in production (warning at startup); no `Remote-User` header (SSO
-  through the proxy), to decide.
+- **Test bench**: `insecure_cookies` (cleartext HTTP), never in production (warning at startup); single sign-on is handled
+  natively via `[tenant.oidc]` (Casper `system.net`), not via proxy `Remote-User` headers.

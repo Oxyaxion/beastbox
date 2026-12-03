@@ -7,7 +7,17 @@ log_level = "info"
 # Nextcloud version announced to clients: raise it if a recent client deems the server too old.
 nextcloud_version = "35.0.0"
 worker_threads = 2
-blocking_threads = 4
+blocking_threads = 16
+# Maximum concurrent TCP connections accepted at once (beyond this, new connections are closed immediately).
+# max_connections = 256
+# Read-only mode (maintenance, incident): every write answers 503.
+# read_only = false
+# Free-space reserve on each tenant's dataset (bytes, default 1 GiB): below it, writes answer 503.
+# min_free_bytes = 1073741824
+# Drop links: maximum size per file (1 GiB), total volume per link (10 GiB), and file count per link (500).
+# drop_max_file_bytes = 1073741824
+# drop_max_total_bytes = 10737418240
+# drop_max_files = 500
 # Trash: days before automatic permanent deletion (0 = never).
 trash_days = 30
 # Public link history (downloads, drops, refused passwords), in days; no guest IPs.

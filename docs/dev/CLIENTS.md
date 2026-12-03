@@ -4,11 +4,15 @@ Source (J1, 2026-11-14): reverse proxy access logs of a Nextcloud 35 instance in
 only: no headers or bodies). Clients: desktop `mirall/34.0.4` and `34.0.5`, Android `35.0.2`.
 **This is not the full session recording the plan asks for (§7)**: headers, PROPFIND bodies and the Login Flow are missing.
 
-| Request | Client | Nextcloud response | Beastbox J1 |
+| Request | Client | Nextcloud response | Beastbox (current) |
 |---|---|---|---|
 | `PROPFIND /remote.php/dav/files/<u>/…` | desktop (heavy), android | 207 | 207 |
-| `GET /remote.php/dav/files/<u>/…` | both | 200 | 200 / 206 |
-| `PUT`, `MOVE`, `DELETE`, `MKCOL`, `LOCK`, `UNLOCK` | desktop | 201/204/200 | 405 (J2) |
+| `GET /remote.php/dav/files/<u>/…` | both | 200 | 200 / 206 / 304 |
+| `PUT`, `MOVE`, `DELETE`, `MKCOL`, `COPY` | desktop | 201/204/200 | 201 / 204 |
+| `LOCK`, `UNLOCK` | desktop | 200 | 405 (no class 2 locks) |
+| `PROPPATCH` (`oc:favorite`) | both | 207 | 207 (`oc:favorite` only; other props 403) |
+| `SEARCH /remote.php/dav` | both | 207 | 207 |
+| `PROPFIND`/`MOVE`/`DELETE /remote.php/dav/trashbin/<u>/…` | both | 207/201/204 | 207 / 201 / 204 |
 | `GET /status.php` | both | 200 | 200 |
 | `GET /index.php/204` | both | 204 | 204 |
 | `GET /ocs/v1.php/cloud/{capabilities,user}` | desktop | 200 | 200 |
@@ -53,9 +57,10 @@ Also seen: the client keeps requests open, which blocked server shutdown (fixed:
 `oc:size`, `oc:id`, `oc:fileid`, `oc:downloadURL`, `oc:dDC`, `oc:permissions`, `oc:checksums`, `nc:is-encrypted`,
 `nc:metadata-files-live-photo`, `nc:share-attributes`, `oc:share-types`, `nc:is-mount-root`.
 
-Beastbox J2 answers 404 for: `oc:size` **of folders** (recursive size not computed), `oc:downloadURL`, `oc:dDC`,
-`nc:is-encrypted`, `nc:metadata-files-live-photo`, `nc:share-attributes`, `oc:share-types`, `nc:is-mount-root` — with no
-visible effect on sync at this stage. A folder's `oc:size` is shown by the client (folder size): to be handled.
+Beastbox currently answers 404 for: `oc:size` **of folders** (recursive size not computed), `oc:downloadURL`, `oc:dDC`,
+`nc:is-encrypted`, `nc:metadata-files-live-photo`, `nc:share-attributes`, `nc:is-mount-root` (`oc:share-types` and
+`ocs:share-permissions` are now returned) — with no visible effect on sync. A folder's `oc:size` is shown by the client
+(folder size): still uncomputed on purpose to avoid recursive scans.
 
 ### Folder quota frozen on the client side (desktop client 35.0.2, client logs, 2026-11-14)
 The client records the available space **of each folder** in its local database (`folderQuota - bytesUsed / bytesAvailable`

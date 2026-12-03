@@ -62,8 +62,8 @@ one of them beyond the budgets of §0.3 and §0.4 is refused or postponed, even 
 - **No risky content processing**: no thumbnail, no image/video/PDF/archive decoding on the server, no SVG rendering, no
   execution of an external command from a request (`std::process` forbidden except documented local supervision), no
   `unsafe` outside `fs/` (§9). Previews are delegated to the browser, with CSP and `nosniff`.
-- **Dependencies**: justification, audit and cap (**≤ 85 transitive production crates**, decided on 2026-11-15: raised from
-  60 in light of the J2 audit; any overrun requires a written decision in `DEPS.md`); a commented `cargo tree` in `DEPS.md`.
+- **Dependencies**: justification, audit and cap (**≤ 100 transitive production crates**, decided on 2026-11-18: raised from
+  85 for OIDC/rustls; any overrun requires a written decision in `DEPS.md`); a commented `cargo tree` in `DEPS.md`.
   Any crate that parses an external format (XML, Markdown, ZIP) is identified as a **risk area**, fuzzed and isolated.
 - **Least privilege**: process under a dedicated unprivileged user, in a jail; never root; Capsicum (`cap_enter()`,
   `cap_rights_limit()` per descriptor: read-only on what is not written) delivered at J5, but **designed from J0** so as not to
@@ -478,7 +478,7 @@ never a 500, and the call logged so we know what clients ask for.
 - With a password: form by **POST** (never in the URL), then a short-lived `HttpOnly; Secure; SameSite=Lax` cookie limited to
   that link. Constant-time comparison.
 - Rate limiting of attempts **per link and per IP**; identical response (404) for a nonexistent, expired or revoked link.
-- Headers: `X-Robots-Tag: noindex`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on password pages.
+- Headers: `X-Robots-Tag: noindex`, `Referrer-Policy: same-origin` (so same-origin POST forms send `Origin` on browsers without `Sec-Fetch-Site`), `Cache-Control: no-store` on password pages.
 - A link is bound to its tenant: opened on another domain, it returns 404.
 - Access limited to the shared subtree (`openat` relative to the shared folder); a moved target is found again by `fileid`.
 - **Drop only**: sanitized names, per-file and total size limited, owner's quota respected, no listing of the contents, no
@@ -486,7 +486,8 @@ never a 500, and the call logged so we know what clients ask for.
 - Active types (HTML, SVG, XML) always served as attachments, never executed in the application's origin.
 
 **Interface constraints**
-- Server-rendered pages; htmx for search and partial refresh; native JS for drag and drop, progress and small interactions.
+- Server-rendered pages (`askama`) + native JS only (no htmx or front-end framework needed in practice; drag and drop,
+  progress, tree loading, and editor syntax highlighting all live in `static/*.js`).
   No front-end dependency loaded from outside: everything is served from the binary.
 - **Rule for small front-end frameworks** (decision of 2026-11-15): a framework (e.g. Preact + `htm`, Lit) is only allowed if
   justified by a specific feature and if it meets **all** these conditions: less than ~30 KB compressed; **no build step**;
@@ -551,8 +552,8 @@ never a 500, and the call logged so we know what clients ask for.
 - **Secrets**: constant-time comparison (`subtle`), tokens ≥ 128 bits from the OS CSPRNG, argon2id **reserved for human
   passwords** (documented parameters, bounded concurrency, §0.4), never a secret in logs, errors or URLs.
 - **Web**: `HttpOnly; Secure; SameSite=Lax` cookies, CSRF on every modifying action, strict CSP,
-  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, sanitized Markdown previews (`pulldown-cmark` +
-  `ammonia`).
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, sanitized Markdown previews (`pulldown-cmark` with
+  built-in HTML/URL allowlist sanitizer in `src/web/render.rs`, no `ammonia` needed).
 - **Errors**: generic message for the client, details in the logs, never an absolute disk path.
 - **Tenant**: resolved once, early, carried in a `TenantCtx` type required by every access function.
 - **Logs**: IP, tenant, user, action, result; rotation; never file contents.
