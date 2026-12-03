@@ -1,13 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="2.8 5.1 18.4 18.4" color="#c0392b">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="2 3 20 20" color="#c0392b">
   <title>Beastbox</title>
-  <!-- The little daemon coming out of its box. Monochrome: the interface uses it as a CSS mask, so it
+  <!-- The little daemon peeking out of its box. Monochrome: the interface uses it as a CSS mask, so it
        takes the text color; the `color` above is for the favicon only. -->
-  <g fill="currentColor">
-    <path d="M8.81 11.84 8.9 7 10.05 10.22Z"/>
-    <path d="M15.19 11.84 15.1 7 13.95 10.22Z"/>
-    <path fill-rule="evenodd" d="M8.6 13a3.4 3.4 0 0 1 6.8 0Z
-      M10.15 11.55a.6.6 0 1 0 1.2 0 .6.6 0 1 0-1.2 0Z
-      M12.65 11.55a.6.6 0 1 0 1.2 0 .6.6 0 1 0-1.2 0Z"/>
+  <g fill="currentColor" fill-rule="evenodd">
+    <path d="M7.6 11.4a4.4 4.4 0 0 1 .7-2.4C6.9 7.8 6.5 5.8 7.5 3.8c.5 1.4 1.4 2.2 2.7 2.5a4.5 4.5 0 0 1 3.6 0c1.3-.3 2.2-1.1 2.7-2.5 1 2 .6 4-.8 5.2a4.4 4.4 0 0 1 .7 2.4H7.6zM9.6 9.5a.8.8 0 1 0 1.6 0 .8.8 0 1 0-1.6 0zm3.2 0a.8.8 0 1 0 1.6 0 .8.8 0 1 0-1.6 0z"/>
+    <path d="M5 12.8h14a2.2 2.2 0 0 1 2.2 2.2v4.6a2.2 2.2 0 0 1-2.2 2.2H5a2.2 2.2 0 0 1-2.2-2.2V15A2.2 2.2 0 0 1 5 12.8zm4.6 3.1a.9.9 0 0 0 0 1.8h4.8a.9.9 0 0 0 0-1.8H9.6z"/>
   </g>
-  <rect fill="none" stroke="currentColor" stroke-width="1.6" x="4.2" y="13" width="15.6" height="8" rx="1.5"/>
 </svg>
