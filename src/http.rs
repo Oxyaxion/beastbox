@@ -2369,6 +2369,21 @@ pub(crate) mod tests {
         // Side above the cap: capped, still served.
         let (_, _, big) = get(url(&jpg, 5000)).await;
         assert_eq!(size(&big).0, 400);
+        // Conditional GET (If-None-Match): 304 on both preview and WebDAV GET, 200 when ETag differs.
+        let (_, fh, _) = call(app, "GET", &format!("{f}/plage.JPG"), &a, "").await;
+        let etag = fh[header::ETAG].to_str().unwrap().to_owned();
+        let inm = [A, ("authorization", auth), ("if-none-match", etag.as_str())];
+        assert_eq!(
+            status(app, "GET", &format!("{f}/plage.JPG"), &inm).await,
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(status(app, "GET", &url(&jpg, 96), &inm).await, StatusCode::NOT_MODIFIED);
+        let miss = [A, ("authorization", auth), ("if-none-match", "\"other\"")];
+        assert_eq!(
+            status(app, "GET", &format!("{f}/plage.JPG"), &miss).await,
+            StatusCode::OK
+        );
+        assert_eq!(status(app, "GET", &url(&jpg, 96), &miss).await, StatusCode::OK);
         assert_eq!(status(app, "GET", &url(&jpg, 96), &[A]).await, StatusCode::UNAUTHORIZED);
         // Not a JPEG, unknown, malformed, no size: 404.
         for u in [

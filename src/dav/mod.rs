@@ -31,8 +31,10 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 const ALLOW: &str = "OPTIONS, GET, HEAD, PROPFIND, PROPPATCH, PUT, MKCOL, MOVE, COPY, DELETE";
-/// Size of a chunk sent (PROPFIND and GET).
+/// Size of a chunk sent by PROPFIND.
 const CHUNK: usize = 64 * 1024;
+/// Size of a chunk sent by GET (matches `WRITE_BATCH` and `zip::STEP`).
+const GET_CHUNK: usize = 256 * 1024;
 /// PROPFIND body: small by construction (§9).
 const PROPFIND_BODY_MAX: usize = 64 * 1024;
 const MAX_PROPS: usize = 64;
@@ -648,8 +650,16 @@ async fn get(u: UserCtx, path: SafePath, head: bool, h: &HeaderMap) -> Response 
     serve_file(move || u.root(), path, head, h, Serve::Dav).await
 }
 
-/// Serves a file as a stream (Range, ETag). Always `nosniff`; `Content-Security-Policy: sandbox` except for a
-/// displayed PDF (the browser's PDF viewer refuses a sandboxed document, and the PDF has its own sandbox).
+/// RFC 9110 §13.1.2 `If-None-Match` weak comparison against a quoted entity tag (`"..."`).
+pub(crate) fn if_none_match(header: Option<&str>, tag: &str) -> bool {
+    let Some(h) = header else { return false };
+    h.split(',')
+        .map(str::trim)
+        .any(|item| item == "*" || item.strip_prefix("W/").unwrap_or(item) == tag)
+}
+
+/// Serves a file as a stream (Range, ETag, If-None-Match). Always `nosniff`; `Content-Security-Policy: sandbox` except
+/// for a displayed PDF (the browser's PDF viewer refuses a sandboxed document, and the PDF has its own sandbox).
 pub(crate) async fn serve_file(
     open: impl FnOnce() -> io::Result<Root> + Send + 'static,
     path: SafePath,
@@ -665,6 +675,17 @@ pub(crate) async fn serve_file(
         Err(r) => return r,
     };
     let tag = format!("\"{}\"", etag::of(&m));
+    if if_none_match(h.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()), &tag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, tag.clone()),
+                (header::HeaderName::from_static("oc-etag"), tag),
+                (header::CACHE_CONTROL, "private, no-cache".to_owned()),
+            ],
+        )
+            .into_response();
+    }
     let range = h
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -726,7 +747,7 @@ pub(crate) async fn serve_file(
         if *left == 0 {
             return Ok(None);
         }
-        let mut buf = vec![0u8; usize::try_from(*left).unwrap_or(CHUNK).min(CHUNK)];
+        let mut buf = vec![0u8; usize::try_from(*left).unwrap_or(GET_CHUNK).min(GET_CHUNK)];
         let n = file.read(&mut buf)?;
         if n == 0 {
             // File shortened during the read: cut rather than lie about the announced length.

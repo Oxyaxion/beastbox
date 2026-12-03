@@ -60,7 +60,16 @@ pub async fn preview(
     let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(10), app.thumbs.acquire()).await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let found = blocking(move || -> std::io::Result<Option<(Vec<u8>, String)>> {
+    let inm = h
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    enum Preview {
+        Image(Vec<u8>, String),
+        NotModified(String),
+        NotFound,
+    }
+    let found = blocking(move || -> std::io::Result<Preview> {
         let root = u.root()?;
         let q = crate::index::Query {
             fileid: Some(id),
@@ -72,28 +81,43 @@ pub async fn preview(
         };
         let hits = u.tenant().index().search(u.user(), &root, &q)?.hits;
         let Some(p) = hits.first().and_then(|h| crate::fs::SafePath::new(&h.path).ok()) else {
-            return Ok(None);
+            return Ok(Preview::NotFound);
         };
         let (f, m) = root.open_file(&p)?;
         // Replaced since indexing: never another file's thumbnail.
         if crate::etag::fileid(&m) != id {
-            return Ok(None);
+            return Ok(Preview::NotFound);
         }
-        Ok(thumb::make(f, side).map(|t| (t, crate::etag::of(&m))))
+        let tag = format!("\"{}\"", crate::etag::of(&m));
+        if crate::dav::if_none_match(inm.as_deref(), &tag) {
+            return Ok(Preview::NotModified(tag));
+        }
+        Ok(match thumb::make(f, side) {
+            Some(t) => Preview::Image(t, tag),
+            None => Preview::NotFound,
+        })
     })
     .await;
     match found {
-        Ok(Ok(Some((jpeg, etag)))) => (
+        Ok(Ok(Preview::Image(jpeg, tag))) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "image/jpeg".to_owned()),
-                (header::ETAG, format!("\"{etag}\"")),
+                (header::ETAG, tag),
                 (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),
             ],
             jpeg,
         )
             .into_response(),
-        Ok(Ok(None)) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Ok(Preview::NotModified(tag))) => (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, tag),
+                (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),
+            ],
+        )
+            .into_response(),
+        Ok(Ok(Preview::NotFound)) => StatusCode::NOT_FOUND.into_response(),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND.into_response(),
         Ok(Err(e)) => {
             tracing::warn!(tenant = t.name(), "preview: {e}");

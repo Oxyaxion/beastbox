@@ -15,13 +15,15 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Full image size decoded at most: sequential (memory = the reduced output only) and progressive (≈ 3 bytes/pixel).
 const MAX_PIXELS: u64 = 100_000_000;
 const MAX_PIXELS_PROGRESSIVE: u64 = 12_000_000;
+/// Largest decoded pixel buffer kept in memory after IDCT scaling (blocks high-aspect-ratio OOM).
+const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 const QUALITY: u8 = 80;
 
 /// A JPEG thumbnail whose short side is `side` (never enlarged), upright according to the photo's EXIF orientation.
 /// `None`: not a JPEG, too big, unsupported (lossless, CMYK, 16 bits) or corrupt.
 pub fn make(file: impl Read, side: u16) -> Option<Vec<u8>> {
     let side = side.clamp(1, MAX_SIDE);
-    let mut d = Decoder::new(BufReader::new(file.take(MAX_BYTES)));
+    let mut d = Decoder::new(BufReader::with_capacity(64 * 1024, file.take(MAX_BYTES)));
     d.read_info().ok()?;
     let info = d.info()?;
     let pixels = u64::from(info.width) * u64::from(info.height);
@@ -43,11 +45,15 @@ pub fn make(file: impl Read, side: u16) -> Option<Vec<u8>> {
     let want = |len: u16| u16::try_from((u64::from(len) * u64::from(side)).div_ceil(short)).unwrap_or(u16::MAX);
     let (w, h) = d.scale(want(info.width), want(info.height)).ok()?;
     let (w, h) = (usize::from(w), usize::from(h));
-    d.set_max_decoding_buffer_size(w * h * channels);
+    let decoded = w.checked_mul(h)?.checked_mul(channels)?;
+    if decoded > MAX_DECODED_BYTES {
+        return None;
+    }
+    d.set_max_decoding_buffer_size(decoded);
     let px = d.decode().ok()?;
     let o = d.exif_data().and_then(orientation).unwrap_or(1);
-    let (px, w, h) = shrink(&px, w, h, channels, usize::from(side))?;
-    let (px, w, h) = orient(&px, w, h, channels, o)?;
+    let (px, w, h) = shrink(px, w, h, channels, usize::from(side))?;
+    let (px, w, h) = orient(px, w, h, channels, o)?;
     let mut out = Vec::new();
     jpeg_encoder::Encoder::new(&mut out, QUALITY)
         .encode(&px, u16::try_from(w).ok()?, u16::try_from(h).ok()?, color)
@@ -56,10 +62,15 @@ pub fn make(file: impl Read, side: u16) -> Option<Vec<u8>> {
 }
 
 /// Area average down to a short side of `side` (never enlarges).
-fn shrink(px: &[u8], w: usize, h: usize, c: usize, side: usize) -> Option<(Vec<u8>, usize, usize)> {
+fn shrink(mut px: Vec<u8>, w: usize, h: usize, c: usize, side: usize) -> Option<(Vec<u8>, usize, usize)> {
+    let need = w.checked_mul(h)?.checked_mul(c)?;
+    if px.len() < need {
+        return None;
+    }
     let short = w.min(h);
     if short <= side {
-        return Some((px.get(..w * h * c)?.to_vec(), w, h));
+        px.truncate(need);
+        return Some((px, w, h));
     }
     let (nw, nh) = ((w * side / short).max(1), (h * side / short).max(1));
     let span = |i: usize, n: usize, len: usize| (i * len / n, ((i + 1) * len / n).max(i * len / n + 1));
@@ -84,7 +95,10 @@ fn shrink(px: &[u8], w: usize, h: usize, c: usize, side: usize) -> Option<(Vec<u
 }
 
 /// Applies the EXIF orientation (1–8): the pixels are turned upright, whatever the client does with EXIF.
-fn orient(px: &[u8], w: usize, h: usize, c: usize, o: u16) -> Option<(Vec<u8>, usize, usize)> {
+fn orient(px: Vec<u8>, w: usize, h: usize, c: usize, o: u16) -> Option<(Vec<u8>, usize, usize)> {
+    if !(2..=8).contains(&o) {
+        return Some((px, w, h));
+    }
     let (nw, nh) = if o >= 5 { (h, w) } else { (w, h) };
     let mut out = Vec::with_capacity(px.len());
     for y in 0..nh {
@@ -221,7 +235,7 @@ pub(crate) mod tests {
     fn rotations() {
         // 3×2, one byte per pixel: 0 1 2 / 3 4 5.
         let px = [0u8, 1, 2, 3, 4, 5];
-        let r = |o| orient(&px, 3, 2, 1, o).unwrap();
+        let r = |o| orient(px.to_vec(), 3, 2, 1, o).unwrap();
         assert_eq!(r(1), (px.to_vec(), 3, 2));
         assert_eq!(r(3), (vec![5, 4, 3, 2, 1, 0], 3, 2));
         // 90° clockwise: the left column (0, 3) becomes the top row, bottom first.
@@ -230,16 +244,16 @@ pub(crate) mod tests {
         for o in [2, 4, 5, 7] {
             // Mirrors and transpositions: involutions.
             let (a, w, h) = r(o);
-            assert_eq!(orient(&a, w, h, 1, o).unwrap().0, px, "{o}");
+            assert_eq!(orient(a, w, h, 1, o).unwrap().0, px, "{o}");
         }
     }
 
     #[test]
     fn shrink_averages() {
         let px = [0u8, 255, 100, 100];
-        assert_eq!(shrink(&px, 2, 2, 1, 1).unwrap(), (vec![113], 1, 1));
-        assert_eq!(shrink(&px, 2, 2, 1, 5).unwrap(), (px.to_vec(), 2, 2));
-        assert!(shrink(&px, 3, 3, 1, 1).is_none());
+        assert_eq!(shrink(px.to_vec(), 2, 2, 1, 1).unwrap(), (vec![113], 1, 1));
+        assert_eq!(shrink(px.to_vec(), 2, 2, 1, 5).unwrap(), (px.to_vec(), 2, 2));
+        assert!(shrink(px.to_vec(), 3, 3, 1, 1).is_none());
     }
 
     #[test]
@@ -275,5 +289,12 @@ pub(crate) mod tests {
         let sof = huge.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();
         huge[sof + 5..sof + 9].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
         assert!(make(huge.as_slice(), 64).is_none());
+        // High-aspect-ratio JPEG under MAX_PIXELS whose scaled RGB24 buffer exceeds 32 MiB (11200×1000×3 = 33.6 MB):
+        // must be refused before decoding to prevent OOM.
+        let wide = photo(11_200, 1_000, 1);
+        assert!(
+            make(wide.as_slice(), MAX_SIDE).is_none(),
+            "decoded buffer > 32 MiB must be rejected"
+        );
     }
 }
