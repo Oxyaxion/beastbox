@@ -140,6 +140,18 @@ fn audit(url: &str, html: &str) -> Result<BTreeSet<String>, Vec<String>> {
     }
     let opens: Vec<&Tag> = all.iter().filter(|t| !t.closing).collect();
     let attr = |t: &Tag, k: &str| t.attrs.get(k).cloned();
+    // The meta overrides the HTTP header: `no-referrer` makes browsers send `Origin: null` on plain HTTP POSTs.
+    for t in &opens {
+        if t.name == "meta"
+            && attr(t, "name").is_some_and(|n| n.eq_ignore_ascii_case("referrer"))
+            && attr(t, "content").as_deref() != Some("same-origin")
+        {
+            bad.push(format!(
+                "{url}: meta referrer {:?}, not same-origin",
+                attr(t, "content")
+            ));
+        }
+    }
     // Unique ids, labels pointing at a field.
     let mut ids = BTreeSet::new();
     for t in &opens {
@@ -515,6 +527,7 @@ fn the_audit_catches_what_it_should() {
     let page = |body: &str| format!("<!doctype html><html><head><title>t</title></head><body>{body}</body></html>");
     let caught = |body: &str| audit("t", &page(body)).is_err();
     assert!(audit("t", &page(r#"<form method="post" action="/x"><input type="hidden" name="csrf" value="v"><label for="n">N</label><input id="n" name="n"><button type="submit">ok</button></form>"#)).is_ok());
+    assert!(!caught(r#"<meta name="referrer" content="same-origin">"#));
     for body in [
         "<div><p>unclosed</div>",
         r#"<form method="post" action="/x"><button type="submit">ok</button></form>"#,
@@ -527,6 +540,7 @@ fn the_audit_catches_what_it_should() {
         r#"<a href="/x" onclick="f()">x</a>"#,
         r#"<a href="javascript:alert(1)">x</a>"#,
         "<script>alert(1)</script>",
+        r#"<meta name="referrer" content="no-referrer">"#,
         r#"<a href="https://x.example" target="_blank">x</a>"#,
         r#"<label class="enligne nojs"><input type="checkbox" name="c" value="1" required> x</label>"#,
     ] {

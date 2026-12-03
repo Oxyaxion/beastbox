@@ -650,6 +650,50 @@ pub fn fuzz_provider(data: &[u8]) {
     }
 }
 
+#[cfg(all(test, feature = "fuzzing"))]
+mod fuzz_seeds {
+    use super::*;
+
+    /// Every seed replays; the `seed-valid-*` ones reach the end of the code they seed.
+    #[test]
+    fn seeds_replay_and_valid_ones_are_accepted() {
+        let c = OidcClient::new("https://auth.example", "client", &["token.auth.example".into()]).unwrap();
+        let flow = Flow {
+            cookie: "fuzz".into(),
+            state: "s".into(),
+            nonce: "n".into(),
+            verifier: "v".into(),
+            next: String::new(),
+            until: 0,
+        };
+        for target in ["oidc_url", "oidc_provider"] {
+            let mut valid = 0;
+            for entry in std::fs::read_dir(format!("fuzz/corpus/{target}")).unwrap() {
+                let path = entry.unwrap().path();
+                let data = std::fs::read(&path).unwrap();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                if target == "oidc_url" {
+                    fuzz_url(&data);
+                } else {
+                    fuzz_provider(&data);
+                }
+                if !name.starts_with("seed-valid-") {
+                    continue;
+                }
+                valid += 1;
+                if target == "oidc_url" {
+                    HttpsUrl::parse(std::str::from_utf8(&data).unwrap()).unwrap();
+                } else if name.starts_with("seed-valid-discovery") {
+                    parse_discovery(&data, &c).unwrap();
+                } else {
+                    check_id_token(&parse_token_response(&data).unwrap(), &c, &flow, 1_700_000_000).unwrap();
+                }
+            }
+            assert!(valid > 0, "{target}: no valid seed");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

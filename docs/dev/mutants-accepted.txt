@@ -18,7 +18,6 @@ src/fs/casper.rs: replace <impl std::fmt::Debug for CasperNet>::fmt -> std::fmt:
 src/fs/casper.rs: replace | with ^ in CasperNet::limit  # the three mode bits (NAME2ADDR, CONNECT, CONNECTDNS) are distinct: or and xor give the same value
 src/fs/casper.rs: replace || with && in CasperNet::limit  # cap_limit_get does not fail in practice (casperd answers for system.net); a null list is refused on both sides
 src/fs/casper.rs: replace && with || in CasperNet::limit  # diverges only if the service omits a limit it was given (`connect`); casperd reports what was set, and both sides accept when no fixed endpoint is declared
-src/fs/casper.rs: replace & with | in CasperNet::limit  # the read-back cannot see fewer bits than were set (casperd refuses to widen); `&` and `|` agree on every value it can report
 src/fs/casper.rs: replace || with && in CasperNet::limit  # refuses only when one of the two checks fails, which the service cannot make happen for a channel it just limited
 src/fs/casper.rs: replace < with == in CasperNet::connect  # socket() cannot return 0 here (descriptors 0-2 are open): only a negative value is a failure
 src/fs/casper.rs: replace < with <= in CasperNet::connect  # same: fd 0 is not reachable for a socket in this process

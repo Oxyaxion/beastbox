@@ -738,7 +738,7 @@ pub(crate) async fn serve_file(
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
-    // shortcut: streamed reads in 64 KiB chunks, not sendfile(2); switch to sendfile if throughput caps (docs/dev/VALIDATION.md §7).
+    // shortcut: streamed reads in 256 KiB chunks, not sendfile(2); switch to sendfile if throughput caps (docs/dev/VALIDATION.md §7).
     // lseek does no disk I/O: acceptable on the executor.
     if let Err(e) = file.seek(SeekFrom::Start(start)) {
         return io_status(&e).into_response();
