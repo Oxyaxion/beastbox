@@ -533,9 +533,23 @@ pub(crate) enum Unproven {
 }
 
 /// Has this browser already signed in to `user` in `t` (`__Host-bbknown`, M2)? Exempts the owner's known device
-/// from the per-account password lockout so anonymous `/login` spam cannot lock them out.
-fn is_known_device(app: &App, t: &TenantCtx, h: &HeaderMap, user: &str) -> bool {
-    cookie(h, &cookie_name(app, "known")).is_some_and(|v| auth::known_device_ok(t, user, v))
+/// from the per-account password lockout so anonymous `/login` spam cannot lock them out. Rotates on password change.
+async fn is_known_device(app: &Arc<App>, t: &TenantCtx, h: &HeaderMap, user: &str) -> bool {
+    let Some(val) = cookie(h, &cookie_name(app, "known")).map(str::to_owned) else {
+        return false;
+    };
+    let (app, t, user) = (app.clone(), t.clone(), user.to_owned());
+    matches!(
+        blocking(move || {
+            Ok::<_, crate::Error>(
+                app.db
+                    .user_password_hash(&t, &user)?
+                    .is_some_and(|hash| auth::known_device_ok(&t, &user, &hash, &val)),
+            )
+        })
+        .await,
+        Ok(Ok(true))
+    )
 }
 
 /// Checks the `Reproof` of `w` against the form `body` (`now`: Unix time). Failures count like a sign-in's: per IP,
@@ -557,7 +571,7 @@ pub(crate) async fn reproof(
             Err(Unproven::Stale)
         };
     }
-    let known = is_known_device(app, &t, h, w.u.user());
+    let known = is_known_device(app, &t, h, w.u.user()).await;
     if t.failures().ip_blocked(ip.0)
         || (kind == Reproof::Password && t.failures().account_blocked(w.u.user()) && !known)
         || (kind == Reproof::Code && t.failures().code_blocked(w.u.user()))
@@ -812,7 +826,7 @@ async fn login(
         );
     };
     // Per address, then per account — unless this device already signed in to it (M2: the owner keeps a door).
-    let known = is_known_device(&app, &t, &h, &user);
+    let known = is_known_device(&app, &t, &h, &user).await;
     if t.failures().ip_blocked(ip.0) || (t.failures().account_blocked(&user) && !known) {
         return too_many();
     }
@@ -820,42 +834,59 @@ async fn login(
         return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response();
     };
     // With two-step verification, the password opens only a waiting session (5 minutes) for the code page.
+    enum LoginOut {
+        Done(String, Option<String>),
+        Pending(String),
+        Wrong(bool),
+    }
     let r = blocking({
         let (app, t, user) = (app.clone(), t.clone(), user.clone());
-        move || -> crate::Result<Result<(String, bool), bool>> {
+        move || -> crate::Result<LoginOut> {
             let (u, exists) = auth::verify_human_known(&app.db, &t, &user, &pw, &app.dummy_hash)?;
-            let Some(u) = u else { return Ok(Err(exists)) };
+            let Some(u) = u else {
+                return Ok(LoginOut::Wrong(exists));
+            };
             if matches!(app.db.totp_get(&t, u.user())?, Some((Some(_), _))) {
-                return Ok(Ok((auth::new_pending_session(&app.db, &u)?, true)));
+                return Ok(LoginOut::Pending(auth::new_pending_session(&app.db, &u)?));
             }
-            Ok(Ok((auth::new_session(&app.db, &u)?, false)))
+            let pw_hash = app.db.user_password_hash(&t, u.user())?;
+            Ok(LoginOut::Done(auth::new_session(&app.db, &u)?, pw_hash))
         }
     })
     .await;
     match r {
-        Ok(Ok(Ok((secret, pending)))) => {
-            let ttl = if pending { auth::PENDING_TTL } else { auth::SESSION_TTL };
-            let c = set_cookie(&app, &cookie_name(&app, "sess"), &secret, ttl);
-            // The device is known to this account from now on (a year).
-            let k = set_cookie(
-                &app,
-                &cookie_name(&app, "known"),
-                &auth::known_device(&t, &user),
-                31_536_000,
-            );
-            let to = match (pending, next.is_empty()) {
-                (true, true) => LOGIN_CODE.to_owned(),
-                (true, false) => format!("{LOGIN_CODE}?next={next}"),
-                (false, true) => "/web/files/".to_owned(),
-                (false, false) => next,
+        Ok(Ok(LoginOut::Done(secret, pw_hash))) => {
+            let c = set_cookie(&app, &cookie_name(&app, "sess"), &secret, auth::SESSION_TTL);
+            let to = if next.is_empty() {
+                "/web/files/".to_owned()
+            } else {
+                next
             };
             let mut r = (StatusCode::SEE_OTHER, [(header::LOCATION, to), (header::SET_COOKIE, c)]).into_response();
-            if let Ok(v) = k.parse() {
-                r.headers_mut().append(header::SET_COOKIE, v);
+            // Set the known-device mark only once the full sign-in completes (never before 2FA).
+            if let Some(hash) = pw_hash {
+                let k = set_cookie(
+                    &app,
+                    &cookie_name(&app, "known"),
+                    &auth::known_device(&t, &user, &hash),
+                    31_536_000,
+                );
+                if let Ok(v) = k.parse() {
+                    r.headers_mut().append(header::SET_COOKIE, v);
+                }
             }
             r
         }
-        Ok(Ok(Err(exists))) => {
+        Ok(Ok(LoginOut::Pending(secret))) => {
+            let c = set_cookie(&app, &cookie_name(&app, "sess"), &secret, auth::PENDING_TTL);
+            let to = if next.is_empty() {
+                LOGIN_CODE.to_owned()
+            } else {
+                format!("{LOGIN_CODE}?next={next}")
+            };
+            (StatusCode::SEE_OTHER, [(header::LOCATION, to), (header::SET_COOKIE, c)]).into_response()
+        }
+        Ok(Ok(LoginOut::Wrong(exists))) => {
             tracing::warn!(tenant = t.name(), ip = %ip.0, "web login: failure");
             t.failures().record_ip(ip.0);
             if exists {
@@ -2091,15 +2122,20 @@ async fn bulk(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>, h
     };
     let back = format!("/web/files/{}", enc(dir.as_ref()));
     let back = if back.ends_with('/') { back } else { format!("{back}/") };
-    // Each item is a name in the current folder (not a path): nothing outside this folder.
+    // Each item is a name in the current folder (not a path): nothing outside this folder, deduplicated.
     let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for name in crate::http::form_values(&body, "item", BULK_MAX) {
         let full = match &dir {
             Some(d) => format!("{}/{name}", d.as_str()),
             None => name.clone(),
         };
         match SafePath::new(&full) {
-            Ok(p) if !name.contains('/') => items.push(p),
+            Ok(p) if !name.contains('/') => {
+                if seen.insert(p.as_str().to_owned()) {
+                    items.push(p);
+                }
+            }
             _ => return not_found(lang),
         }
     }
@@ -2118,11 +2154,22 @@ async fn bulk(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>, h
             .as_ref()
             .map_or(lang.t("Selection").to_owned(), |p| p.split_parent().1.to_owned());
         let u = w.u.clone();
-        return zip_response(lang, move || u.root(), ZipOf::Items(items), top).await;
+        return zip_response(&app, lang, move || u.root(), ZipOf::Items(items), top).await;
+    }
+    if let Err(r) = dav::write::writable_tenant(&app, &t).await {
+        return r;
     }
     // Copies and moves: never over anything, the first free name (see `free_names`); "duplicate" is a copy in this very
     // folder.
     let copy = matches!(op.as_str(), "copy" | "duplicate");
+    let _permit = if copy {
+        match tokio::time::timeout(Duration::from_secs(5), app.heavy_io.acquire()).await {
+            Ok(Ok(p)) => Some(p),
+            _ => return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response(),
+        }
+    } else {
+        None
+    };
     let dest = match op.as_str() {
         "delete" => None,
         "duplicate" => Some(dir.clone()),
@@ -2918,7 +2965,7 @@ async fn zip_at(
         .as_ref()
         .map_or(lang.t("Files").to_owned(), |p| p.split_parent().1.to_owned());
     let u = w.u.clone();
-    zip_response(lang, move || u.root(), ZipOf::Dir(path), top).await
+    zip_response(&app, lang, move || u.root(), ZipOf::Dir(path), top).await
 }
 
 /// What an archive holds: a whole folder, or a selection of items.
@@ -2927,13 +2974,18 @@ pub(crate) enum ZipOf {
     Items(Vec<SafePath>),
 }
 
-/// Streamed ZIP response, after checking the limits (413 beyond).
+/// Streamed ZIP response, after checking the limits (413 beyond). Bounded concurrency (`app.heavy_io`).
 pub(crate) async fn zip_response(
+    app: &Arc<App>,
     lang: Lang,
     open: impl FnOnce() -> io::Result<crate::fs::Root> + Send + 'static,
     what: ZipOf,
     top: String,
 ) -> Response {
+    let Ok(Ok(permit)) = tokio::time::timeout(Duration::from_secs(5), app.heavy_io.clone().acquire_owned()).await
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response();
+    };
     let t2 = top.clone();
     let prepared = blocking(move || -> io::Result<zip::Zip> {
         let root = open()?;
@@ -2972,7 +3024,7 @@ pub(crate) async fn zip_response(
     };
     let name = format!("{top}.zip");
     let disp = format!("attachment; filename*=UTF-8''{}", dav::href("", Some(&name), false));
-    let stream = dav::blocking_stream(z, zip::Zip::step);
+    let stream = dav::blocking_stream((z, permit), |(z, _)| z.step());
     (
         StatusCode::OK,
         [
@@ -3031,6 +3083,9 @@ async fn tags(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>, h
         Ok(w) => w,
         Err(r) => return r,
     };
+    if let Err(r) = dav::write::writable_tenant(&app, &t).await {
+        return r;
+    }
     let path = match safe(&form_field(&body, "path").unwrap_or_default(), lang) {
         Ok(p) => p,
         Err(r) => return r,
@@ -3094,6 +3149,9 @@ async fn favorite(
         Ok(w) => w,
         Err(r) => return r,
     };
+    if let Err(r) = dav::write::writable_tenant(&app, &t).await {
+        return r;
+    }
     let path = match safe(&form_field(&body, "path").unwrap_or_default(), lang) {
         Ok(p) => p,
         Err(r) => return r,
@@ -3772,19 +3830,19 @@ async fn trash_page(State(app): State<Arc<App>>, Extension(t): Extension<TenantC
             }
         })
         .collect();
-    let to = param(&q, "to").unwrap_or_default();
-    let (notice, notice_url, notice_error) = match param(&q, "ok").as_deref() {
-        Some("restored") => (
+    let to = param(&q, "to").and_then(|s| SafePath::new(&s).ok());
+    let (notice, notice_url, notice_error) = match (param(&q, "ok").as_deref(), to) {
+        (Some("restored"), Some(to)) => (
             match lang {
-                Lang::En => format!("Restored: {to}"),
-                Lang::Fr => format!("Restauré : {to}"),
+                Lang::En => format!("Restored: {}", to.as_str()),
+                Lang::Fr => format!("Restauré : {}", to.as_str()),
             },
-            format!("/web/view/{}", dav::href("", Some(&to), false)),
+            format!("/web/view/{}", dav::href("", Some(to.as_str()), false)),
             false,
         ),
-        Some("purged") => (lang.t("Permanently deleted.").to_owned(), String::new(), false),
-        Some("emptied") => (lang.t("Trash emptied.").to_owned(), String::new(), false),
-        Some("gone") => (
+        (Some("purged"), _) => (lang.t("Permanently deleted.").to_owned(), String::new(), false),
+        (Some("emptied"), _) => (lang.t("Trash emptied.").to_owned(), String::new(), false),
+        (Some("gone"), _) => (
             lang.t("This item is no longer in the trash.").to_owned(),
             String::new(),
             true,
@@ -3818,6 +3876,9 @@ async fn trash_restore(
         Ok(w) => w,
         Err(r) => return r,
     };
+    if let Err(r) = dav::write::writable_tenant(&app, &t).await {
+        return r;
+    }
     let slot = form_field(&body, "slot").unwrap_or_default();
     let u = w.u.clone();
     let r = blocking(move || dav::write::restore(&u, &slot)).await;
@@ -3860,6 +3921,9 @@ async fn trash_purge(
         Ok(w) => w,
         Err(r) => return r,
     };
+    if let Err(r) = dav::write::writable_tenant(&app, &t).await {
+        return r;
+    }
     if let Some(r) = unconfirmed(lang, &body) {
         return r;
     }
@@ -3891,6 +3955,9 @@ async fn trash_empty(
         Ok(w) => w,
         Err(r) => return r,
     };
+    if let Err(r) = dav::write::writable_tenant(&app, &t).await {
+        return r;
+    }
     if let Some(r) = unconfirmed(lang, &body) {
         return r;
     }
@@ -4143,7 +4210,7 @@ async fn change_password(
     cur: String,
     new: String,
 ) -> Result<(StatusCode, &'static str), Response> {
-    let known = is_known_device(app, t, h, w.u.user());
+    let known = is_known_device(app, t, h, w.u.user()).await;
     if t.failures().ip_blocked(ip.0) || (t.failures().account_blocked(w.u.user()) && !known) {
         return Err(too_many());
     }
@@ -4374,7 +4441,7 @@ async fn totp_manage(
         );
         return account(&app, &w, lang, n, Default::default()).await;
     }
-    let known = is_known_device(&app, &t, &h, w.u.user());
+    let known = is_known_device(&app, &t, &h, w.u.user()).await;
     if t.failures().ip_blocked(ip.0)
         || t.failures().code_blocked(w.u.user())
         || (w.has_password && t.failures().account_blocked(w.u.user()) && !known)
@@ -4538,17 +4605,20 @@ async fn login_code_post(
     }
     let (app2, u, old) = (app.clone(), w.u.clone(), w.secret.clone());
     let now = totp::now();
-    let r = blocking(move || -> crate::Result<Option<(auth::Second, String)>> {
-        let s = auth::verify_second(&app2.db, u.tenant(), u.user(), &input, now)?;
-        if s == auth::Second::Wrong {
-            return Ok(None);
-        }
-        auth::end_session(&app2.db, u.tenant(), &old)?;
-        Ok(Some((s, auth::new_session(&app2.db, &u)?)))
-    })
+    let r = blocking(
+        move || -> crate::Result<Option<(auth::Second, String, Option<String>)>> {
+            let s = auth::verify_second(&app2.db, u.tenant(), u.user(), &input, now)?;
+            if s == auth::Second::Wrong {
+                return Ok(None);
+            }
+            auth::end_session(&app2.db, u.tenant(), &old)?;
+            let pw_hash = app2.db.user_password_hash(u.tenant(), u.user())?;
+            Ok(Some((s, auth::new_session(&app2.db, &u)?, pw_hash)))
+        },
+    )
     .await;
     match r {
-        Ok(Ok(Some((s, secret)))) => {
+        Ok(Ok(Some((s, secret, pw_hash)))) => {
             if s == auth::Second::Recovery {
                 tracing::warn!(tenant = t.name(), user = w.u.user(), "sign-in with a recovery code");
             }
@@ -4558,7 +4628,19 @@ async fn login_code_post(
             } else {
                 next
             };
-            (StatusCode::SEE_OTHER, [(header::LOCATION, to), (header::SET_COOKIE, c)]).into_response()
+            let mut r = (StatusCode::SEE_OTHER, [(header::LOCATION, to), (header::SET_COOKIE, c)]).into_response();
+            if let Some(hash) = pw_hash {
+                let k = set_cookie(
+                    &app,
+                    &cookie_name(&app, "known"),
+                    &auth::known_device(&t, w.u.user(), &hash),
+                    31_536_000,
+                );
+                if let Ok(v) = k.parse() {
+                    r.headers_mut().append(header::SET_COOKIE, v);
+                }
+            }
+            r
         }
         Ok(Ok(None)) => {
             tracing::warn!(tenant = t.name(), ip = %ip.0, user = w.u.user(), "second step: wrong code");

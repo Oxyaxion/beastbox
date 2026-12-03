@@ -31,15 +31,15 @@ const IP_MAX_ENTRIES: usize = 4096;
 const ACCOUNT_MAX_FAILS: u32 = 10;
 const ACCOUNT_WINDOW: Duration = Duration::from_secs(15 * 60);
 
-/// The known-device mark of an account, set as a cookie after a right password: a device holding it is not stopped by
+/// The known-device mark of an account, set as a cookie after a complete sign-in: a device holding it is not stopped by
 /// the account's lock (the owner keeps a door an attacker guessing from elsewhere cannot use). It opens nothing by
-/// itself: the password is still checked. Bound to the tenant key and the account.
-pub fn known_device(t: &TenantCtx, user: &str) -> String {
-    hex(&t.mac(format!("known-device\0{user}").as_bytes()))
+/// itself: the password is still checked. Bound to the tenant key, account and current password hash (rotates on change).
+pub fn known_device(t: &TenantCtx, user: &str, pw_hash: &str) -> String {
+    hex(&t.mac(format!("known-device\0{user}\0{pw_hash}").as_bytes()))
 }
 
-pub fn known_device_ok(t: &TenantCtx, user: &str, value: &str) -> bool {
-    constant_time_eq(known_device(t, user).as_bytes(), value.as_bytes())
+pub fn known_device_ok(t: &TenantCtx, user: &str, pw_hash: &str, value: &str) -> bool {
+    constant_time_eq(known_device(t, user, pw_hash).as_bytes(), value.as_bytes())
 }
 
 /// Wrong second steps tolerated per account and per window, all IPs combined: with ±1 step, 5 tries leave a chance of
@@ -765,11 +765,12 @@ pub(crate) mod tests {
     fn known_device_mark_is_bound() {
         let (reg, _a, _b) = two_tenants();
         let (a, b) = (reg.by_name("alpha").unwrap(), reg.by_name("beta").unwrap());
-        let m = known_device(&a, "alice");
-        assert!(known_device_ok(&a, "alice", &m));
-        assert!(!known_device_ok(&a, "bob", &m) && !known_device_ok(&b, "alice", &m));
-        assert!(!known_device_ok(&a, "alice", "") && !known_device_ok(&a, "alice", &m[1..]));
-        assert!(!known_device_ok(&a, "alice", &format!("{m}0")));
+        let m = known_device(&a, "alice", "hash1");
+        assert!(known_device_ok(&a, "alice", "hash1", &m));
+        assert!(!known_device_ok(&a, "alice", "hash2", &m));
+        assert!(!known_device_ok(&a, "bob", "hash1", &m) && !known_device_ok(&b, "alice", "hash1", &m));
+        assert!(!known_device_ok(&a, "alice", "hash1", "") && !known_device_ok(&a, "alice", "hash1", &m[1..]));
+        assert!(!known_device_ok(&a, "alice", "hash1", &format!("{m}0")));
     }
 
     /// Written down, as mutation testing showed the tests only used them symbolically: the policy's durations, and the

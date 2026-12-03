@@ -23,6 +23,8 @@ use tokio::sync::Semaphore;
 const ARGON_CONCURRENCY: usize = 2;
 /// Thumbnails decoded at the same time (CPU and memory bounded, `nc::thumb`).
 const THUMB_CONCURRENCY: usize = 2;
+/// Heavy blocking disk jobs at the same time (recursive copy, chunk assembly, streamed ZIP).
+const HEAVY_IO_CONCURRENCY: usize = 2;
 /// Buffered bodies (PROPFIND, forms): small by construction. File transfers are streamed.
 const BODY_LIMIT: usize = 64 * 1024;
 
@@ -32,6 +34,7 @@ pub struct App {
     pub db: Db,
     pub argon: Semaphore,
     pub thumbs: Semaphore,
+    pub heavy_io: Arc<Semaphore>,
     pub drop_slots: crate::web::share::DropSlots,
     pub dummy_hash: String,
     pub settings: Settings,
@@ -93,6 +96,7 @@ impl App {
             db,
             argon: Semaphore::new(ARGON_CONCURRENCY),
             thumbs: Semaphore::new(THUMB_CONCURRENCY),
+            heavy_io: Arc::new(Semaphore::new(HEAVY_IO_CONCURRENCY)),
             drop_slots: Default::default(),
             dummy_hash: auth::dummy_hash()?,
             settings,
@@ -391,10 +395,14 @@ async fn resolve_tenant(State(app): State<Arc<App>>, mut req: Request, next: Nex
             };
             let base = Base(format!("{scheme}://{host}"));
             let peer = req.extensions().get::<Peer>().map(|p| p.0);
-            let real = single(h, "x-real-ip")
-                .ok()
-                .flatten()
-                .and_then(|v| v.trim().parse::<IpAddr>().ok());
+            let real = match single(h, "x-real-ip") {
+                Ok(None) => None,
+                Ok(Some(v)) => match v.trim().parse::<IpAddr>() {
+                    Ok(ip) => Some(ip),
+                    Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                },
+                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+            };
             let ip = ClientIp(real.or(peer).unwrap_or(IpAddr::from([0, 0, 0, 0])));
             req.extensions_mut().insert(base);
             req.extensions_mut().insert(ip);
@@ -922,6 +930,17 @@ pub(crate) mod tests {
         );
         let xfh = [A, ("x-forwarded-host", "cloud.beta.example")];
         assert_eq!(status(app, "GET", "/status.php", &xfh).await, StatusCode::BAD_REQUEST);
+        // Duplicate or malformed X-Real-IP: refused (400), never silently falls back to the proxy's address.
+        let dup_ip = [A, ("x-real-ip", "192.0.2.1"), ("x-real-ip", "192.0.2.2")];
+        assert_eq!(
+            status(app, "GET", "/status.php", &dup_ip).await,
+            StatusCode::BAD_REQUEST
+        );
+        let bad_ip = [A, ("x-real-ip", "not-an-ip")];
+        assert_eq!(
+            status(app, "GET", "/status.php", &bad_ip).await,
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(
             status(app, "GET", "/status.php", &[A, A]).await,
             StatusCode::BAD_REQUEST

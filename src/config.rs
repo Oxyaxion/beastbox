@@ -294,7 +294,7 @@ fn default_workers() -> usize {
     2
 }
 fn default_blocking() -> usize {
-    4
+    16
 }
 
 impl Config {

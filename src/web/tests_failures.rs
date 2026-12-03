@@ -402,6 +402,71 @@ async fn editor_and_drop_on_a_full_or_read_only_server() {
         let s = send(&e.app, "PUT", &format!("/s/{link}/drop/b.txt"), &h, b"y").await.0;
         assert_eq!(s, code);
         assert_eq!(std::fs::read_dir(home.join("Depot")).unwrap().count(), 0);
+        // Every mutating web form and upload DELETE also obeys read_only / min_free_bytes (bulk ZIP still reads).
+        let (s, _, _) = call(
+            &e.app,
+            "POST",
+            "/web/bulk",
+            &c,
+            &format!("csrf={csrf}&op=delete&item=a.txt"),
+        )
+        .await;
+        assert_eq!(s, code, "bulk delete");
+        let (s, _, _) = call(
+            &e.app,
+            "POST",
+            "/web/bulk",
+            &c,
+            &format!("csrf={csrf}&op=duplicate&item=a.txt"),
+        )
+        .await;
+        assert_eq!(s, code, "bulk duplicate");
+        let (s, _, _) = call(
+            &e.app,
+            "POST",
+            "/web/bulk",
+            &c,
+            &format!("csrf={csrf}&op=zip&item=a.txt"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "bulk zip must stay readable");
+        let (s, _, _) = call(
+            &e.app,
+            "POST",
+            "/web/tags",
+            &c,
+            &format!("csrf={csrf}&path=a.txt&op=add&tag=x"),
+        )
+        .await;
+        assert_eq!(s, code, "tags");
+        let (s, _, _) = call(&e.app, "POST", "/web/favorite", &c, &format!("csrf={csrf}&path=a.txt")).await;
+        assert_eq!(s, code, "favorite");
+        for (route, body) in [
+            (
+                "/web/trash/restore",
+                format!("csrf={csrf}&slot=00000000000000000000000000000000"),
+            ),
+            (
+                "/web/trash/purge",
+                format!("csrf={csrf}&confirm=1&slot=00000000000000000000000000000000"),
+            ),
+            ("/web/trash/empty", format!("csrf={csrf}&confirm=1")),
+        ] {
+            let (s, _, _) = call(&e.app, "POST", route, &c, &body).await;
+            assert_eq!(s, code, "{route}");
+        }
+        let t = e.state.registry.by_name("alpha").unwrap();
+        let tok = crate::auth::new_app_password(&e.state.db, &t, "alice", "up").unwrap();
+        let auth = basic("alice", &tok);
+        let (s, _, _) = call(
+            &e.app,
+            "DELETE",
+            "/remote.php/dav/uploads/alice/up1",
+            &[A, ("authorization", auth.as_str())],
+            "",
+        )
+        .await;
+        assert_eq!(s, code, "upload DELETE");
     }
 }
 

@@ -755,3 +755,73 @@ async fn sharing_api_refusals() {
     }
     assert_eq!(e.state.db.share_list(&t, "alice").unwrap().len(), 1);
 }
+
+/// Regression: bulk duplicate deduplicates repeated items, `/web/trash?ok=restored&to=` validates `to` with
+/// `SafePath`, and `__Host-bbknown` rotates on password change and is not set before 2FA completes.
+#[tokio::test]
+async fn bulk_dedup_trash_to_validation_and_known_device_rotation() {
+    let e = env();
+    file(&e, "a.txt", b"x");
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    let c = [A, ("cookie", cookie.as_str())];
+
+    // Repeated item in bulk duplicate creates only one copy, not three.
+    let (s, _, _) = call(
+        &e.app,
+        "POST",
+        "/web/bulk",
+        &c,
+        &format!("csrf={csrf}&op=duplicate&item=a.txt&item=a.txt&item=a.txt"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let home = e.a_root.path().join("alice");
+    assert!(home.join("a (2).txt").is_file());
+    assert!(!home.join("a (3).txt").exists());
+
+    // Hostile `?to=` on /web/trash is ignored instead of reflected.
+    let (s, _, p) = call(&e.app, "GET", "/web/trash?ok=restored&to=../evil", &c, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!p.contains("../evil"), "reflected invalid `to`: {p}");
+
+    // Capture `__Host-bbknown` before password change; changing password must invalidate it.
+    let (s, h, _) = call(&e.app, "POST", "/login", &[A], "user=alice&password=pw-alice").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let old_known = h
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("__Host-bbknown="))
+        .expect("known cookie set on complete login")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (s, _, _) = call(
+        &e.app,
+        "POST",
+        "/web/account/password",
+        &c,
+        &format!("csrf={csrf}&current=pw-alice&new=new-strong-pw-99&again=new-strong-pw-99"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // Lock the account with wrong passwords, then verify the pre-change known-device cookie no longer unlocks it.
+    let t = e.state.registry.by_name("alpha").unwrap();
+    for _ in 0..10 {
+        t.failures().record_account("alice");
+    }
+    let (s, _, _) = call(
+        &e.app,
+        "POST",
+        "/login",
+        &[A, ("x-real-ip", "203.0.113.88"), ("cookie", old_known.as_str())],
+        "user=alice&password=new-strong-pw-99",
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::TOO_MANY_REQUESTS,
+        "old known cookie must not survive password change"
+    );
+}

@@ -73,6 +73,9 @@ pub async fn uploads(
         },
         ("MOVE", Some(".file")) => assemble(&d, id, h).await,
         ("DELETE", None) => {
+            if let Err(r) = writable(&d).await {
+                return r;
+            }
             let u = d.u.clone();
             match blocking(move || u.root()?.uploads()?.remove_upload(&id)).await {
                 Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
@@ -188,6 +191,10 @@ async fn assemble(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
     if let Err(r) = writable(d).await {
         return r;
     }
+    let Ok(Ok(_permit)) = tokio::time::timeout(std::time::Duration::from_secs(5), d.app.heavy_io.acquire()).await
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response();
+    };
     let total = h
         .get("oc-total-length")
         .and_then(|v| v.to_str().ok())

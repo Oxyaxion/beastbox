@@ -519,6 +519,14 @@ pub(super) async fn move_copy(d: &Dav, from: Option<SafePath>, h: &HeaderMap, is
     let overwrite = !h
         .get("overwrite")
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"F"));
+    let _permit = if !is_move {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), d.app.heavy_io.acquire()).await {
+            Ok(Ok(p)) => Some(p),
+            _ => return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response(),
+        }
+    } else {
+        None
+    };
     let u = d.u.clone();
     let r = blocking(move || -> io::Result<Result<bool, StatusCode>> {
         let root = u.root()?;

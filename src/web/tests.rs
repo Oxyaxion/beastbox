@@ -1224,10 +1224,11 @@ async fn account_password_lockout_holds_across_ips_on_web_forms() {
     );
     // Known-device exemption (M2): the owner's browser keeps access on reproof, 2fa management and password change
     // even while the account is under `/login` spam from outside.
+    let pw_hash = e.state.db.user_password_hash(&t, "alice").unwrap().unwrap();
     let known_cookie = format!(
         "{cookie}; {}={}",
         crate::web::cookie_name(&e.state, "known"),
-        auth::known_device(&t, "alice")
+        auth::known_device(&t, "alice", &pw_hash)
     );
     let known_hdr = [A, ("cookie", known_cookie.as_str()), ("x-real-ip", "203.0.113.99")];
     assert_eq!(

@@ -589,7 +589,7 @@ pub async fn rest(
                 .as_ref()
                 .map_or_else(|| name_of(lang, &o), |s| s.as_str().to_owned());
             note(&app, &t, &o, ShareEventKind::Zip, shown, 0).await;
-            public(super::zip_response(lang, move || owner.root(), super::ZipOf::Dir(dir), top).await)
+            public(super::zip_response(&app, lang, move || owner.root(), super::ZipOf::Dir(dir), top).await)
         }
         // Drop link, or read-and-upload folder (the guest adds, never replaces: taken names get a suffix).
         ("PUT", "drop", p, true) if !o.exhausted && (p == "drop" || o.s.opts.upload) => {
