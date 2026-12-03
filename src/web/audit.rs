@@ -472,9 +472,16 @@ async fn every_page_passes_the_audit() {
     for entry in std::fs::read_dir("templates").unwrap() {
         templates.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
     }
-    let rust = ["src/web/mod.rs", "src/web/share.rs", "src/web/render.rs"]
-        .map(|p| std::fs::read_to_string(p).unwrap())
-        .join("");
+    let rust = [
+        "src/web/mod.rs",
+        "src/web/share.rs",
+        "src/web/render.rs",
+        "src/web/activate.rs",
+        "src/web/oidc.rs",
+        "src/nc/mod.rs",
+    ]
+    .map(|p| std::fs::read_to_string(p).unwrap())
+    .join("");
     // A class is used if a rendered page has it, or a template, script or the Rust code writes it literally (states
     // reached by the scripts, icons chosen by the code).
     let written = |c: &str| {

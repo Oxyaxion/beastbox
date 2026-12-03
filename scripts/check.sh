@@ -128,18 +128,20 @@ step "coverage floors of the security modules (never lower; raise them as tests 
 # The product only: the files made of tests would raise the figure by being run, and `isolation` cannot run under
 # `cargo test` (cap_enter is irreversible). `casper` is measured: the service opens without any daemon and its
 # allowlist is exercised against the real thing in the test VM.
-cargo llvm-cov --lib --json --summary-only --ignore-filename-regex 'src/(main|.*/(audit|model|isolation|tests(_[a-z]+)?))\.rs$' > target/coverage.json
+cargo llvm-cov --lib --json --summary-only --ignore-filename-regex 'src/(main|.*/(audit|.*model|isolation|tests(_[a-z]+)?))\.rs$' > target/coverage.json
 python3 - <<'EOF'
 import json, sys
 # Regions covered, in percent: the level reached, rounded down, with a point of margin when it sits on the integer
 # (the figure moves by a few tenths from one machine or run to another). A change may only keep or raise them.
 FLOORS = {
-    "auth/mod.rs": 96, "auth/oidc.rs": 98, "auth/oidc_net.rs": 82, "auth/totp.rs": 97, "tenant/mod.rs": 96,
-    "fs/safepath.rs": 100, "fs/write.rs": 93, "fs/mod.rs": 91, "fs/trash.rs": 92, "fs/casper.rs": 87,
-    "web/share.rs": 93,
-    "nc/share.rs": 94, "db/mod.rs": 91, "etag/mod.rs": 100, "config.rs": 99, "dav/upload.rs": 89,
-    "dav/trashbin.rs": 93, "dav/search.rs": 94, "admin/mod.rs": 89, "web/mod.rs": 95, "web/oidc.rs": 95,
-    "http.rs": 94, "dav/mod.rs": 94, "dav/write.rs": 94, "nc/mod.rs": 93,
+    "auth/mod.rs": 97, "auth/oidc.rs": 98, "auth/oidc_net.rs": 85, "auth/totp.rs": 97, "tenant/mod.rs": 96,
+    "fs/safepath.rs": 100, "fs/write.rs": 93, "fs/mod.rs": 91, "fs/dir.rs": 90, "fs/trash.rs": 92,
+    "fs/casper.rs": 87, "fs/manifest.rs": 95,
+    "web/share.rs": 93, "web/activate.rs": 95, "web/zip.rs": 91, "web/render.rs": 97,
+    "nc/share.rs": 94, "nc/thumb.rs": 95, "db/mod.rs": 92, "etag/mod.rs": 100, "config.rs": 99,
+    "dav/upload.rs": 89, "dav/trashbin.rs": 93, "dav/search.rs": 94, "admin/mod.rs": 92,
+    "web/mod.rs": 95, "web/oidc.rs": 95, "index/mod.rs": 96, "i18n.rs": 93, "lib.rs": 95,
+    "http.rs": 94, "dav/mod.rs": 94, "dav/write.rs": 94, "nc/mod.rs": 94,
 }
 TOTAL = 94.5
 TOTAL_LINES = 96.5
@@ -161,7 +163,10 @@ if [ "$long" = "--long" ]; then
         identity_and_etag_follow_the_content restore_never_touches_the_current_tree \
         restored_name_is_legal_and_keeps_the_extension glob_is_the_recursive_definition the_page_chosen_holds_the_item \
         copy_names_are_new_and_legal alice_never_touches_bob weakness_is_monotonic must_change_follows_who_set_the_password \
-        second_step_model a_code_is_accepted_once
+        second_step_model a_code_is_accepted_once ip_key_is_the_64 constant_time_eq_is_equality \
+        unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
+        accounts_model hiding_removes_exactly_the_hidden type_order_is_total looks_text_holds \
+        move_takes_the_first_free_name other_site_rule
     step "fuzz: http 10 minutes on 3 workers, the others 60 s each"
     # The whole HTTP surface is slow per input (router, SQLite, disk): 10 minutes on 3 workers (TESTING.md); the
     # parsers 60 s each. -jobs/-workers, not -fork (it hangs on FreeBSD); the workers write fuzz-N.log.

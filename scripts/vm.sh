@@ -43,11 +43,12 @@ use() {
     case $NAME in dev) PORT=2223 ;; ci) PORT=2224 ;; *) PORT=2225 ;; esac
 }
 vssh() {
-    ssh -q -p "$PORT" -i "$D/id_ed25519" -o UserKnownHostsFile="$D/known_hosts" -o StrictHostKeyChecking=accept-new \
-        -o ConnectTimeout=5 dev@127.0.0.1 "$@"
+    ssh -q -p "$PORT" -i "$D/id_ed25519" -o IdentitiesOnly=yes -o UserKnownHostsFile="$D/known_hosts" \
+        -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 dev@127.0.0.1 "$@"
 }
 vscp() {
-    scp -q -P "$PORT" -i "$D/id_ed25519" -o UserKnownHostsFile="$D/known_hosts" -o StrictHostKeyChecking=accept-new "$@"
+    scp -q -P "$PORT" -i "$D/id_ed25519" -o IdentitiesOnly=yes -o UserKnownHostsFile="$D/known_hosts" \
+        -o StrictHostKeyChecking=accept-new "$@"
 }
 running() { [ -f "$R/vm.pid" ] && kill -0 "$(cat "$R/vm.pid")" 2>/dev/null; }
 
@@ -111,7 +112,7 @@ discard() {
 sync() {
     top=$(git rev-parse --show-toplevel)
     rsync -a --delete --exclude target/ --exclude .git/ --exclude fuzz/target/ \
-        -e "ssh -q -p $PORT -i $D/id_ed25519 -o UserKnownHostsFile=$D/known_hosts" "$top/" dev@127.0.0.1:beastbox/
+        -e "ssh -q -p $PORT -i $D/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=$D/known_hosts" "$top/" dev@127.0.0.1:beastbox/
 }
 
 create() {
@@ -218,7 +219,8 @@ ci() {
     started=$(date +%s)
     status=0
     # A hang must fail the run, not freeze it until morning (BEASTBOX_CI_TIMEOUT, default 8 h).
-    timeout "${BEASTBOX_CI_TIMEOUT:-8h}" ssh -q -p "$PORT" -i "$D/id_ed25519" -o UserKnownHostsFile="$D/known_hosts" \
+    timeout "${BEASTBOX_CI_TIMEOUT:-8h}" ssh -q -p "$PORT" -i "$D/id_ed25519" -o IdentitiesOnly=yes \
+        -o UserKnownHostsFile="$D/known_hosts" \
         dev@127.0.0.1 "$ENV && BEASTBOX_COMMIT=$commit BEASTBOX_RAM_TARGET=/ram/target BEASTBOX_MUTANTS_JOBS=$jobs scripts/check.sh $long" ||
         status=$?
     [ "$status" != 124 ] || echo "check.sh $long: stopped after ${BEASTBOX_CI_TIMEOUT:-8h} (timeout)"

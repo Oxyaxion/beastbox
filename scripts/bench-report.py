@@ -76,18 +76,19 @@ SECURITY = [
     ("Tenant-scoped SQL", "Every SQL query filters by tenant (query audit)", ["db::tests::every_query_filters_by_tenant"]),
     ("Authentication required", "No success on a protected route without valid credentials (also a fuzz oracle)", ["http::tests::auth_failures_are_rate_limited", "web::tests::surfaces_are_separated"]),
     ("App passwords bound to their account", "Another user's app password, hostile user names, malformed Authorization headers refused", ["auth::tests::app_password_of_another_user_is_refused"]),
-    ("Brute-force limits", "Failures limited per IP and per tenant; windows expire exactly", ["auth::tests::failures_are_limited_per_ip_and_bounded", "auth::tests::failure_windows_expire_exactly", "http::tests::login_flows_limited_per_ip"]),
+    ("Brute-force limits", "Failures limited per IP (/64 on IPv6), per account (mirrored for unknown names, known-device exempt) and per code; windows expire exactly", ["auth::tests::failures_are_limited_per_ip_and_bounded", "auth::tests::failure_windows_expire_exactly", "http::tests::login_flows_limited_per_ip", "auth::tests::unknown_account_failures_are_bounded_and_mirror_lockout"]),
     ("Session revocation", "Changing a password ends the account's web sessions; turning on two-step verification ends the other ones", ["web::tests::password_change_ends_web_sessions", "web::tests_totp::account_turns_it_on"]),
     ("Password policy", "Minimum length (setting, never below 10), no account or tenant name, no repeated characters, sequences or keyboard rows, not the current one", ["admin::tests::weakness_rules", "admin::tests::weakness_is_monotonic", "web::tests::account_tokens_and_password"]),
     ("Password set by the administrator", "Replaced at the first sign-in; until then the session opens nothing else and no device connects", ["web::tests::forced_session_pages_lead_to_welcome", "web::tests::forced_session_actions_are_refused", "web::tests::forced_account_cannot_connect_a_device", "admin::tests::must_change_follows_who_set_the_password"]),
     ("Disabled accounts", "No sign-in, sessions ended, devices and public links blocked while disabled", ["web::tests::disabled_account_is_shut_out_until_enabled", "cli::user_disable_enable"]),
-    ("Administration CLI", "Every command run as the real binary on real ZFS datasets: exit code, output and effect; the other user and the other tenant untouched", ["cli::usage_and_version", "cli::check_config_and_unknown_tenant", "cli::user_add_refusals", "cli::user_add_on_a_dataset", "cli::user_list_columns", "cli::user_passwd", "cli::user_disable_enable", "cli::user_2fa_reset", "cli::verify_and_rescan", "cli::manifest_and_restore", "cli::serve_answers"]),
+    ("Administration CLI", "Every command run as the real binary on real ZFS datasets: exit code, output and effect; the other user and the other tenant untouched", ["cli::usage_and_version", "cli::check_config_and_unknown_tenant", "cli::user_add_refusals", "cli::user_add_on_a_dataset", "cli::user_list_columns", "cli::user_passwd", "cli::user_disable_enable", "cli::user_2fa_reset", "cli::verify_and_rescan", "cli::manifest_and_restore", "cli::serve_answers", "cli::oidc_add_link_and_recover", "cli::activation_links_from_the_cli"]),
+    ("Activation links", "Single-use 256-bit links (HMAC digest stored), 24 h expiry, atomic password/2FA setup and session revocation, uniform 404 on dead links", ["db::tests::activation_is_consumed_once_under_concurrency", "web::tests_activation::an_account_with_a_password_proves_it_with_the_link", "cli::activation_links_from_the_cli"]),
     ("Two-step verification", "TOTP (RFC 6238) after the password, web and Login Flow; each code once (in SQL too); 5 wrong codes per account per 15 minutes; recovery codes single use; required tenants hold the session until set up", ["auth::totp::tests::rfc6238_vectors", "auth::tests::second_step_model", "db::tests::totp_step_is_used_once_in_sql", "web::tests_totp::sign_in_needs_the_code", "web::tests_totp::wrong_codes_block_the_account", "web::tests_totp::login_flow_goes_through_the_login", "web::tests_totp::required_tenant_holds_until_set_up", "web::tests_totp::gates_come_in_order"]),
     ("Public links", "Wrong password, expiry, revocation, download limit, other tenant, rotated link key", ["web::tests::share_password_limit_revoke_and_tenant", "web::tests::renewed_link_key_ends_old_links", "nc::share_model::client_links_follow_the_model"]),
     ("Bounded uploads", "Concurrency caps, file count, sizes, slow-body timeout (slowloris), sanitized file names", ["web::tests::drop_links_are_bounded", "web::share::tests::drop_slots_are_bounded_and_given_back", "http::tests::stalled_upload_is_cut"]),
-    ("Path confinement", "Traversal, symlinks, reserved names refused (SafePath, openat with O_RESOLVE_BENEATH)", ["fs::tests::write_in_subdir_and_no_escape", "fs::safepath::tests::rejects_hostile_paths"]),
+    ("Path confinement", "Traversal, symlinks, reserved names and >64-level depth refused (SafePath, openat with O_RESOLVE_BENEATH)", ["fs::tests::write_in_subdir_and_no_escape", "fs::safepath::tests::rejects_hostile_paths", "fs::write::tests::rename_refuses_exceeding_max_depth"]),
     ("Crash safety", "Atomic writes under a real kill -9: never a torn file, identity kept", ["fs::tests::crash_during_atomic_write"]),
-    ("Capsicum sandbox", "The whole server runs in capability mode; global namespace access refused (ECAPMODE)", ["http::tests::serves_in_capability_mode"]),
+    ("Capsicum sandbox", "The whole server runs in capability mode with per-descriptor cap_rights_limit; global namespace access refused (ECAPMODE)", ["http::tests::serves_in_capability_mode", "fs::tests::cap_rights_limit_enforces_root_and_listener"]),
     ("Front-end hygiene", "CSRF token on every POST form; no inline script, style or handler (strict CSP); no innerHTML/eval; no dead CSS", ["web::audit::every_page_passes_the_audit", "web::audit::the_audit_catches_what_it_should"]),
     ("No open redirect", "The post-login return address only accepts same-site client links", ["web::tests::login_return_is_always_local", "web::tests::open_in_browser_from_a_client"]),
     ("No version disclosure", "Public pages (login, links, errors, device login) never show the version", ["web::tests::public_pages_hide_the_version"]),
@@ -98,16 +99,19 @@ SECURITY = [
 ]
 # Plain names, for readers who do not read Rust.
 MODULE_NAMES = {
-    "admin/mod.rs": "Administration (CLI)", "auth/mod.rs": "Authentication", "config.rs": "Configuration",
-    "auth/totp.rs": "Two-step verification (TOTP)",
-    "dav/mod.rs": "WebDAV: reads and listings", "dav/write.rs": "WebDAV: writes", "dav/search.rs": "WebDAV: client search",
-    "dav/trashbin.rs": "Trash, as clients see it", "dav/upload.rs": "Chunked uploads", "db/mod.rs": "Database",
-    "etag/mod.rs": "Change detection (ETags)", "fs/dir.rs": "Disk: folders and metadata", "fs/manifest.rs": "Disk: backup manifest",
-    "fs/mod.rs": "Disk: confined access", "fs/safepath.rs": "Disk: safe paths", "fs/trash.rs": "Disk: trash",
-    "fs/write.rs": "Disk: atomic writes", "http.rs": "HTTP server and routes", "i18n.rs": "Translations",
-    "index/mod.rs": "Search index", "lib.rs": "Core", "nc/mod.rs": "Nextcloud protocol (login, thumbnails)",
+    "admin/mod.rs": "Administration (CLI)", "auth/mod.rs": "Authentication", "auth/oidc.rs": "OIDC protocol and tokens",
+    "auth/oidc_net.rs": "OIDC back channel (TLS/Casper)", "auth/totp.rs": "Two-step verification (TOTP)",
+    "config.rs": "Configuration", "dav/mod.rs": "WebDAV: reads and listings", "dav/write.rs": "WebDAV: writes",
+    "dav/search.rs": "WebDAV: client search", "dav/trashbin.rs": "Trash, as clients see it",
+    "dav/upload.rs": "Chunked uploads", "db/mod.rs": "Database", "etag/mod.rs": "Change detection (ETags)",
+    "fs/casper.rs": "Casper network sandbox", "fs/dir.rs": "Disk: folders and metadata",
+    "fs/manifest.rs": "Disk: backup manifest", "fs/mod.rs": "Disk: confined access",
+    "fs/safepath.rs": "Disk: safe paths", "fs/trash.rs": "Disk: trash", "fs/write.rs": "Disk: atomic writes",
+    "http.rs": "HTTP server and routes", "i18n.rs": "Translations", "index/mod.rs": "Search index",
+    "lib.rs": "Core", "main.rs": "CLI entry point", "nc/mod.rs": "Nextcloud protocol (login, thumbnails)",
     "nc/share.rs": "Sharing from the clients", "nc/thumb.rs": "Thumbnails", "tenant/mod.rs": "Tenant separation",
-    "web/mod.rs": "Web interface", "web/render.rs": "Web interface: rendering", "web/share.rs": "Public links and drops",
+    "web/activate.rs": "Activation links", "web/mod.rs": "Web interface", "web/oidc.rs": "OIDC sign-in routes",
+    "web/render.rs": "Web interface: rendering", "web/share.rs": "Public links and drops",
     "web/zip.rs": "ZIP downloads",
 }
 FUZZ_NAMES = {
@@ -132,7 +136,11 @@ MODEL_NAMES = {
     "web::tests::the_page_chosen_holds_the_item": "Folder link at an item",
     "web::tests::copy_names_are_new_and_legal": "Names of copies",
 }
-SECURITY_MODULES = {"auth/mod.rs", "auth/totp.rs", "tenant/mod.rs", "fs/safepath.rs", "fs/write.rs", "fs/mod.rs", "fs/trash.rs", "web/share.rs", "nc/share.rs", "db/mod.rs"}
+SECURITY_MODULES = {
+    "auth/mod.rs", "auth/oidc.rs", "auth/oidc_net.rs", "auth/totp.rs", "tenant/mod.rs",
+    "fs/casper.rs", "fs/safepath.rs", "fs/write.rs", "fs/mod.rs", "fs/trash.rs",
+    "web/activate.rs", "web/oidc.rs", "web/share.rs", "nc/share.rs", "db/mod.rs",
+}
 
 
 def sh(*cmd, check=True):
@@ -174,7 +182,10 @@ def kind(name):
         return "Property-based (proptest)"
     if name.startswith(("web::audit::", "global_state_audit::")) or name.endswith(("every_query_filters_by_tenant", "every_route_requires_tenant")):
         return "Audit"
-    if name.startswith(("http::tests::", "web::tests::", "web::tests_totp::")):
+    if name.startswith((
+        "http::tests::", "web::tests::", "web::tests_totp::",
+        "web::tests_oidc::", "web::tests_activation::", "web::tests_edges::", "web::tests_failures::",
+    )):
         return "End-to-end"
     return "Unit"
 
@@ -244,7 +255,8 @@ def report(out):
                               "functions": round(t["functions"]["percent"], 1)}], "cargo llvm-cov --lib --json --summary-only")
 
     r = runs()
-    write("fuzz", [{"target": k, "name": FUZZ_NAMES[k], "checks": v, "corpus": len(list((ROOT / "fuzz/corpus" / k).iterdir())),
+    write("fuzz", [{"target": k, "name": FUZZ_NAMES[k], "checks": v,
+                    "corpus": sum(1 for _ in (ROOT / "fuzz/corpus" / k).iterdir()) if (ROOT / "fuzz/corpus" / k).is_dir() else 0,
                     **{f: r["fuzz"].get(k, {}).get(f) for f in ("requests", "seconds", "crashes", "date")}}
                    for k, v in FUZZ.items()], "fuzz/corpus/*, docs/dev/bench-runs.json")
     write("models", [{"test": k, "name": MODEL_NAMES[k], "checks": v, "exists": k in names,
@@ -322,7 +334,7 @@ def record_mutants(dirs):
 
 BENCH = ROOT / "docs/bench"
 # Same filter as scripts/check.sh: the product only, not the files made of tests.
-COVERAGE_IGNORE = r"src/(main|.*/(audit|model|isolation|tests(_[a-z]+)?))\.rs$"
+COVERAGE_IGNORE = r"src/(main|.*/(audit|.*model|isolation|tests(_[a-z]+)?))\.rs$"
 
 SECTIONS = ["summary", "tests", "coverage_total", "coverage", "fuzz", "models", "security", "mutants", "litmus",
             "performance", "clients", "not_tested"]

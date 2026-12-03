@@ -110,10 +110,6 @@ const FR: &[(&str, &str)] = &[
         "Nouveaux codes de secours : les anciens ne fonctionnent plus.",
     ),
     (
-        "Set up two-step verification in the web interface first, then connect this device again.",
-        "Configurez d'abord la validation en deux étapes dans l'interface web, puis reconnectez cet appareil.",
-    ),
-    (
         "Two-step verification is already on.",
         "La validation en deux étapes est déjà activée.",
     ),
@@ -141,10 +137,6 @@ const FR: &[(&str, &str)] = &[
     (
         "Wrong password: nothing was changed.",
         "Mot de passe incorrect : rien n'a été changé.",
-    ),
-    (
-        "Wrong, missing or already used code.",
-        "Code incorrect, absent ou déjà utilisé.",
     ),
     (
         "After the password, a code from an app on your phone is asked at each sign-in, and to connect a new device. Devices already connected stay connected.",
@@ -188,10 +180,6 @@ const FR: &[(&str, &str)] = &[
     ("No phone at hand?", "Pas de téléphone sous la main ?"),
     ("Recovery code", "Code de secours"),
     ("Sign in with a recovery code", "Se connecter avec un code de secours"),
-    (
-        "This space requires a code from an app on your phone at each sign-in. Set it up once to continue.",
-        "Cet espace demande à chaque connexion un code donné par une application de votre téléphone. Configurez-la une fois pour continuer.",
-    ),
     ("Welcome", "Bienvenue"),
     (
         "The password you received was set by the administrator: replace it with your own to continue.",
@@ -208,10 +196,6 @@ const FR: &[(&str, &str)] = &[
     (
         "Sign in again with your new password.",
         "Reconnectez-vous avec votre nouveau mot de passe.",
-    ),
-    (
-        "Choose your password in the web interface first, then connect this device again.",
-        "Choisissez d'abord votre mot de passe dans l'interface web, puis reconnectez cet appareil.",
     ),
     ("20 tags at most per item.", "20 tags au plus par élément."),
     (
