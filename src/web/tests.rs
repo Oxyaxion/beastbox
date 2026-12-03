@@ -1374,8 +1374,13 @@ async fn forms_without_a_session_refuse_other_sites() {
             "{hdr:?}"
         );
     }
-    let (_, gh, _) = call(&e.app, "GET", "/login", &[A, p], "").await;
+    let (_, gh, login_html) = call(&e.app, "GET", "/login", &[A, p], "").await;
     assert_eq!(gh["referrer-policy"].to_str().unwrap(), "same-origin");
+    // HTML <meta name="referrer"> overrides the HTTP header: never `no-referrer` (causes browsers to send `Origin: null` on plain HTTP POSTs).
+    assert!(
+        !login_html.contains("content=\"no-referrer\"")
+            && login_html.contains("<meta name=\"referrer\" content=\"same-origin\">")
+    );
     // Regression: even when a browser sends `Origin: null` alongside `Sec-Fetch-Site: same-origin`, it passes.
     let browser = [A, p, ("sec-fetch-site", "same-origin"), ("origin", "null")];
     assert_eq!(
