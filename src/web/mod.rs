@@ -55,6 +55,20 @@ const APP_JS: &str = include_str!("../../static/app.js");
 const THEME_JS: &str = include_str!("../../static/theme.js");
 /// Text files (colouring; editor: Ctrl+S, Markdown preview): loaded only by the pages that show or edit one.
 const TEXT_JS: &str = include_str!("../../static/text.js");
+const APP_CSS_HASH: u64 = fnv1a(APP_CSS.as_bytes());
+const APP_JS_HASH: u64 = fnv1a(APP_JS.as_bytes());
+const THEME_JS_HASH: u64 = fnv1a(THEME_JS.as_bytes());
+const TEXT_JS_HASH: u64 = fnv1a(TEXT_JS.as_bytes());
+
+/// Compile-time FNV-1a for static asset ETags (zero runtime hashing on CSS/JS).
+const fn fnv1a(mut b: &[u8]) -> u64 {
+    let mut a = 0xcbf2_9ce4_8422_2325_u64;
+    while let Some((&x, rest)) = b.split_first() {
+        a = (a ^ (x as u64)).wrapping_mul(0x0100_0000_01b3);
+        b = rest;
+    }
+    a
+}
 /// A form of the edit page: the text (≤ `PREVIEW_MAX`), each byte percent-encoded at worst, and the other fields.
 const EDIT_BODY: usize = 3 * render::PREVIEW_MAX + 4096;
 
@@ -122,19 +136,21 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/logout", post(logout))
         .route(
             "/static/app.css",
-            get(|h: HeaderMap| async move { asset("text/css; charset=utf-8", APP_CSS, &h) }),
+            get(|h: HeaderMap| async move { asset_hashed("text/css; charset=utf-8", APP_CSS, APP_CSS_HASH, &h) }),
         )
         .route(
             "/static/app.js",
-            get(|h: HeaderMap| async move { asset("text/javascript; charset=utf-8", APP_JS, &h) }),
+            get(|h: HeaderMap| async move { asset_hashed("text/javascript; charset=utf-8", APP_JS, APP_JS_HASH, &h) }),
         )
         .route(
             "/static/theme.js",
-            get(|h: HeaderMap| async move { asset("text/javascript; charset=utf-8", THEME_JS, &h) }),
+            get(|h: HeaderMap| async move {
+                asset_hashed("text/javascript; charset=utf-8", THEME_JS, THEME_JS_HASH, &h)
+            }),
         )
         .route(
             "/static/text.js",
-            get(|h: HeaderMap| async move { asset("text/javascript; charset=utf-8", TEXT_JS, &h) }),
+            get(|h: HeaderMap| async move { asset_hashed("text/javascript; charset=utf-8", TEXT_JS, TEXT_JS_HASH, &h) }),
         )
         .route(
             "/static/icons/{name}",
@@ -205,10 +221,10 @@ pub(crate) fn see_other(to: &str) -> Response {
 /// day without asking, as an icon drawn as a CSS mask is invisible until its answer comes (the logo blinked at every
 /// click); a changed icon may show a day late, a new one has a new name.
 fn asset(mime: &'static str, body: &'static str, h: &HeaderMap) -> Response {
-    // FNV-1a: stable across builds, enough to tell two versions of a file apart (not a security check).
-    let hash = body.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |a, b| {
-        (a ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    });
+    asset_hashed(mime, body, fnv1a(body.as_bytes()), h)
+}
+
+fn asset_hashed(mime: &'static str, body: &'static str, hash: u64, h: &HeaderMap) -> Response {
     let etag = format!("\"{hash:016x}\"");
     let cache = [
         (
@@ -1990,7 +2006,7 @@ fn subfolders(root: &crate::fs::Root, dir: Option<&SafePath>, show_hidden: bool)
 }
 
 fn nodes(dir: Option<&SafePath>, mut v: Vec<String>) -> Vec<Node> {
-    v.sort_by_key(|n| n.to_lowercase());
+    v.sort_by_cached_key(|n| n.to_lowercase());
     v.truncate(1000);
     v.into_iter()
         .map(|name| {
@@ -2761,7 +2777,7 @@ fn gallery(root: &crate::fs::Root, path: &SafePath) -> io::Result<(Option<String
         .map(|(n, _)| n)
         .take(LIST_MAX)
         .collect();
-    names.sort_by_key(|n| n.to_lowercase());
+    names.sort_by_cached_key(|n| n.to_lowercase());
     let Some(i) = names.iter().position(|n| n == name) else {
         return Ok((None, None));
     };

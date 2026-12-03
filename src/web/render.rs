@@ -19,12 +19,24 @@ pub enum Kind {
     None,
 }
 
-pub fn kind(name: &str) -> Kind {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match ext.as_str() {
+/// Lowercases a file's ASCII extension into a stack buffer (no heap allocation on hot search/list paths).
+/// Extensions longer than 16 bytes or non-ASCII cannot match any known kind/icon, so return `""`.
+fn lower_ext<'a>(name: &str, buf: &'a mut [u8; 16]) -> &'a str {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return "";
+    };
+    let b = ext.as_bytes();
+    if b.is_empty() || b.len() > buf.len() || !b.is_ascii() {
+        return "";
+    }
+    for (dst, &src) in buf.iter_mut().zip(b.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(buf.get(..b.len()).unwrap_or_default()).unwrap_or("")
+}
+
+fn kind_of_ext(ext: &str) -> Kind {
+    match ext {
         "md" | "markdown" => Kind::Markdown,
         "txt" | "log" | "csv" | "tsv" | "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg" | "rs" | "py"
         | "sh" | "c" | "h" | "go" | "java" | "sql" | "diff" | "patch" => Kind::Text,
@@ -44,6 +56,11 @@ pub fn kind(name: &str) -> Kind {
         "mov" => Kind::Video("video/quicktime"),
         _ => Kind::None,
     }
+}
+
+pub fn kind(name: &str) -> Kind {
+    let mut buf = [0u8; 16];
+    kind_of_ext(lower_ext(name, &mut buf))
 }
 
 /// A name with no extension to judge it by: no dot, only a leading one (`.bashrc`), or a trailing one (`a.`).
@@ -91,39 +108,23 @@ pub fn icon(name: &str, is_dir: bool) -> &'static str {
     if is_dir {
         return "folder";
     }
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    match kind(name) {
+    let mut buf = [0u8; 16];
+    let ext = lower_ext(name, &mut buf);
+    match kind_of_ext(ext) {
         Kind::Image(_) => "image",
         Kind::Video(_) => "video",
         Kind::Audio(_) => "audio",
         Kind::Pdf => "pdf",
         Kind::Markdown => "md",
-        Kind::Text if matches!(ext.as_str(), "txt" | "log") => "text",
-        Kind::Text if matches!(ext.as_str(), "csv" | "tsv") => "sheet",
-        Kind::Text if matches!(ext.as_str(), "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg") => "json",
+        Kind::Text if matches!(ext, "txt" | "log") => "text",
+        Kind::Text if matches!(ext, "csv" | "tsv") => "sheet",
+        Kind::Text if matches!(ext, "json" | "toml" | "yaml" | "yml" | "ini" | "conf" | "cfg") => "json",
         Kind::Text => "code",
-        Kind::None
-            if matches!(
-                ext.as_str(),
-                "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar"
-            ) =>
-        {
-            "archive"
-        }
-        Kind::None
-            if matches!(
-                ext.as_str(),
-                "svg" | "heic" | "tif" | "tiff" | "bmp" | "raw" | "cr2" | "nef"
-            ) =>
-        {
-            "image"
-        }
-        Kind::None if matches!(ext.as_str(), "html" | "htm" | "xml" | "js" | "css" | "ts") => "code",
-        Kind::None if matches!(ext.as_str(), "doc" | "docx" | "odt" | "rtf" | "ppt" | "pptx" | "odp") => "doc",
-        Kind::None if matches!(ext.as_str(), "xls" | "xlsx" | "ods") => "sheet",
+        Kind::None if matches!(ext, "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "zst" | "7z" | "rar") => "archive",
+        Kind::None if matches!(ext, "svg" | "heic" | "tif" | "tiff" | "bmp" | "raw" | "cr2" | "nef") => "image",
+        Kind::None if matches!(ext, "html" | "htm" | "xml" | "js" | "css" | "ts") => "code",
+        Kind::None if matches!(ext, "doc" | "docx" | "odt" | "rtf" | "ppt" | "pptx" | "odp") => "doc",
+        Kind::None if matches!(ext, "xls" | "xlsx" | "ods") => "sheet",
         Kind::None => "file",
     }
 }

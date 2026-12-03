@@ -333,10 +333,15 @@ pub fn form_field(body: &[u8], key: &str) -> Option<String> {
 /// thrown away, §0.2) and the connection is freed. Against slow uploads that hold connections (`max_connections`).
 pub const BODY_IDLE: Duration = Duration::from_secs(60);
 
-/// Every request body goes through `BODY_IDLE`, whatever reads it (uploads, chunks, forms, XML bodies).
+/// Every non-empty request body goes through `BODY_IDLE`, whatever reads it (uploads, chunks, forms, XML bodies).
+/// Bodyless requests (GET, HEAD, OPTIONS, static assets) bypass stream boxing entirely.
 async fn body_idle(req: Request, next: Next) -> Response {
+    use axum::body::HttpBody;
     use futures_util::StreamExt;
     let (parts, body) = req.into_parts();
+    if body.is_end_stream() {
+        return next.run(Request::from_parts(parts, body)).await;
+    }
     let s = futures_util::stream::unfold(Some(body.into_data_stream()), |s| async move {
         let mut s = s?;
         match tokio::time::timeout(BODY_IDLE, s.next()).await {
