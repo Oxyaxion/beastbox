@@ -381,7 +381,7 @@ fn oidc_runtime(port: u16, ca: &std::path::Path, sf: SecondFactor, amr: Vec<Stri
         tls: std::sync::Arc::new(oidc_net::tls_config(ca).unwrap()),
         base: "https://files.alpha.example".to_string(),
         password_login: false,
-        discovery: Mutex::new(None),
+        discovery: tokio::sync::Mutex::new(None),
     }
 }
 
@@ -396,7 +396,7 @@ fn oidc_offline(password_login: bool) -> OidcRuntime {
         tls: oidc_net::test_tls(),
         base: "https://files.alpha.example".to_string(),
         password_login,
-        discovery: Mutex::new(None),
+        discovery: tokio::sync::Mutex::new(None),
     }
 }
 
@@ -1176,7 +1176,7 @@ async fn oidc_discovery_failure_is_not_refetched_at_once() {
     let past = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(31))
         .unwrap();
-    *o.discovery.lock().unwrap() = Some(Err(past));
+    *o.discovery.lock().await = Some(Err(past));
     let (s, _h, _) = call(&e.app, "GET", "/login/oidc", &[A], "").await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     assert!(!m.host_header.lock().unwrap().is_empty());
@@ -1495,4 +1495,41 @@ async fn sso_account_login_flow_proof() {
         page.contains("name=\"code\"") && !page.contains("name=\"password\""),
         "{page}"
     );
+}
+
+/// Failed OIDC callbacks (missing or bad `code`) must not burn `UsedFlows` slots, and a blocked IP is refused on
+/// `GET /login/oidc` too.
+#[tokio::test]
+async fn oidc_failed_callbacks_do_not_burn_used_flows_and_blocked_ip_cannot_start() {
+    let d = tempfile::tempdir().unwrap();
+    let (port, ca, _m) = spawn_mock(d.path(), vec![]).await;
+    let o = oidc_runtime(port, &ca, SecondFactor::Provider, vec![]);
+    let (e, alpha) = env_oidc(o);
+    let (_s, _h, st) = start(&e, "").await;
+    let p = authorize(&ca, &st).await;
+    let state = p["state"].clone();
+
+    // Missing code: refused, but must NOT mark the flow as used.
+    let (s, _, _) = callback(&e, &st.flow, &format!("state={state}")).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    // Wrong code (token endpoint rejects): also must NOT mark the flow as used.
+    let (s, _, _) = callback(&e, &st.flow, &format!("code=wrong&state={state}")).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    // Real code with the same flow still succeeds once, then replay is refused.
+    let (s, h, _) = callback(&e, &st.flow, &format!("code=test-code&state={state}")).await;
+    assert!(
+        s == StatusCode::SEE_OTHER && sess_cookie(&e, &h).is_some(),
+        "valid flow was burned by failed callbacks"
+    );
+    let (s, h, _) = callback(&e, &st.flow, &format!("code=test-code&state={state}")).await;
+    assert_eq!((s, h["location"].to_str().unwrap()), (StatusCode::SEE_OTHER, "/login"));
+    assert!(sess_cookie(&e, &h).is_none());
+
+    // Blocked IP is also rejected on GET /login/oidc.
+    let ip: std::net::IpAddr = "198.51.100.77".parse().unwrap();
+    for _ in 0..10 {
+        alpha.failures().record_ip(ip);
+    }
+    let (s, _, _) = call(&e.app, "GET", "/login/oidc", &[A, ("x-real-ip", "198.51.100.77")], "").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
 }

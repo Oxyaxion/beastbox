@@ -148,7 +148,7 @@ pub struct OidcRuntime {
     pub password_login: bool,
     /// Discovery document, fetched once over the back channel and kept (a restart re-reads it). `None` until
     /// the first sign-in; `Err(when)` after a failed fetch, retried once `web::oidc::DISCOVERY_RETRY` has passed.
-    pub discovery: std::sync::Mutex<Option<std::result::Result<crate::auth::oidc::Discovery, std::time::Instant>>>,
+    pub discovery: tokio::sync::Mutex<Option<std::result::Result<crate::auth::oidc::Discovery, std::time::Instant>>>,
 }
 
 /// Longest accepted client secret file content (trimmed of its trailing newline).
@@ -215,7 +215,7 @@ impl OidcRuntime {
             tls: std::sync::Arc::new(tls),
             base,
             password_login: o.password_login,
-            discovery: std::sync::Mutex::new(None),
+            discovery: tokio::sync::Mutex::new(None),
         })
     }
 

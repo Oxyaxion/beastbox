@@ -324,7 +324,7 @@ mod tests {
             tls: test_tls(),
             base: "https://files.alpha.example".into(),
             password_login: false,
-            discovery: std::sync::Mutex::new(None),
+            discovery: tokio::sync::Mutex::new(None),
         };
         let u = o();
         let mut url = u.client.issuer.raw.trim_end_matches('/').to_string();
@@ -415,7 +415,7 @@ mod tests {
             tls: test_tls(),
             base: "https://files.alpha.example".into(),
             password_login: false,
-            discovery: std::sync::Mutex::new(None),
+            discovery: tokio::sync::Mutex::new(None),
         };
         let (reg2, _a, _b) = crate::tenant::tests::two_tenants_with(Some(o), None);
         let refs: Vec<&crate::tenant::TenantCtx> = reg2.all().iter().collect();

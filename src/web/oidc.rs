@@ -47,23 +47,19 @@ fn refuse(t: &TenantCtx, ip: ClientIp, why: oidc::Refusal) -> Response {
     see_other("/login")
 }
 
-/// The discovery document, fetched once over the back channel and kept for the process's life. A failed fetch is
-/// remembered for `DISCOVERY_RETRY`: until then both routes answer 503 without reaching the provider. Fail closed on a
-/// poisoned lock.
+/// The discovery document, fetched once over the back channel and kept for the process's life. Concurrent cold or
+/// retry callers coalesce behind `o.discovery`. A failed fetch is remembered for `DISCOVERY_RETRY`.
 async fn discovery(app: &Arc<App>, o: &OidcRuntime) -> Result<oidc::Discovery, Response> {
-    match o.discovery.lock().map(|g| g.clone()) {
-        Ok(Some(Ok(d))) => return Ok(d),
-        Ok(Some(Err(failed))) if failed.elapsed() < DISCOVERY_RETRY => return Err(unavailable()),
-        Ok(_) => {}
-        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+    let mut g = o.discovery.lock().await;
+    match g.as_ref() {
+        Some(Ok(d)) => return Ok(d.clone()),
+        Some(Err(failed)) if failed.elapsed() < DISCOVERY_RETRY => return Err(unavailable()),
+        _ => {}
     }
     let r = oidc_net::fetch_discovery(&app.net, o).await;
     if let Err(why) = &r {
         tracing::warn!("oidc: discovery refused: {why}");
     }
-    let Ok(mut g) = o.discovery.lock() else {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    };
     *g = Some(r.clone().map_err(|_| Instant::now()));
     r.map_err(|_| unavailable())
 }
@@ -77,11 +73,15 @@ pub async fn start(
     State(app): State<Arc<App>>,
     Extension(t): Extension<TenantCtx>,
     Extension(here): Extension<Base>,
+    Extension(ip): Extension<ClientIp>,
     q: Uri,
 ) -> Response {
     let Some(o) = t.oidc() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if t.failures().ip_blocked(ip.0) {
+        return too_many();
+    }
     let next = after_login(param(&q, "next"));
     // Cookies ignore the scheme and the port: the host name alone decides.
     let host = |b: &str| b.split_once("://").and_then(|(_, h)| crate::tenant::normalize_host(h));
@@ -135,8 +135,9 @@ pub async fn callback(
     if !oidc::state_ok(&flow, param(&q, "state").unwrap_or_default().as_str()) {
         return refuse(&t, ip, oidc::Refusal::State);
     }
-    // A flow signs in once: its cookie replayed (even within its 10 minutes) is refused before any back-channel call.
-    if !t.oidc_used().first_use(&flow, now) {
+    // A flow signs in once: a replayed flow is refused before any back-channel call, while failed callbacks (missing
+    // or bad code) never burn `UsedFlows` slots.
+    if t.oidc_used().is_used(&flow) {
         return refuse(&t, ip, oidc::Refusal::Cookie);
     }
     let code = param(&q, "code")
@@ -160,6 +161,9 @@ pub async fn callback(
         Ok(v) => v,
         Err(r) => return refuse(&t, ip, r),
     };
+    if !t.oidc_used().first_use(&flow, now) {
+        return refuse(&t, ip, oidc::Refusal::Cookie);
+    }
     // `second_factor = "provider"`: the provider's `amr` must carry a required method.
     if o.second_factor == SecondFactor::Provider
         && !o.required_amr.is_empty()

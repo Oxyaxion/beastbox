@@ -151,8 +151,19 @@ impl Failures {
         if m.len() >= IP_MAX_ENTRIES && !m.contains_key(&ip) {
             m.retain(|_, (_, t)| now.duration_since(*t) < IP_WINDOW);
             if m.len() >= IP_MAX_ENTRIES {
-                tracing::warn!("authentication failure table full");
-                return;
+                // Evict the lowest-count (then oldest) unblocked address so 4,096 1-failure IPs cannot disable IP
+                // rate limiting for new attackers, while keeping already-blocked addresses locked.
+                let victim = m
+                    .iter()
+                    .filter(|(_, (n, _))| *n < IP_MAX_FAILS)
+                    .min_by_key(|(_, (n, t))| (*n, *t))
+                    .map(|(k, _)| *k);
+                if let Some(v) = victim {
+                    m.remove(&v);
+                } else {
+                    tracing::warn!("authentication failure table full");
+                    return;
+                }
             }
         }
         let e = m.entry(ip).or_insert((0, now));
@@ -739,6 +750,14 @@ pub(crate) mod tests {
             "a new address is not locked out"
         );
         assert!(g.ip_blocked(a), "a blocked address stays blocked");
+        // Continuing to fail from that new address still gets blocked (evicting unblocked noise, never blocked IPs).
+        let attacker: IpAddr = "198.51.100.1".parse().unwrap();
+        for _ in 1..IP_MAX_FAILS {
+            g.record_ip(attacker);
+        }
+        assert!(g.ip_blocked(attacker), "4097th IP must not bypass rate limiting");
+        assert!(g.ip_blocked(a), "existing blocked IP must not be evicted");
+        assert_eq!(g.by_ip.lock().unwrap().len(), IP_MAX_ENTRIES);
     }
 
     /// The known-device mark (set after a right password): only for its account and its tenant, compared in full.

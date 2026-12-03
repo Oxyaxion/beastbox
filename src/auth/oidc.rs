@@ -283,6 +283,12 @@ pub struct UsedFlows(std::sync::Mutex<std::collections::HashMap<String, i64>>);
 const MAX_USED_FLOWS: usize = 4096;
 
 impl UsedFlows {
+    /// Has this flow already completed? Poisoned lock: yes (fail closed).
+    pub fn is_used(&self, flow: &Flow) -> bool {
+        let Ok(m) = self.0.lock() else { return true };
+        m.contains_key(&flow.state)
+    }
+
     /// Is this the flow's first callback? Records it. Poisoned lock or table full of live flows: no.
     pub fn first_use(&self, flow: &Flow, now: i64) -> bool {
         let Ok(mut m) = self.0.lock() else { return false };
