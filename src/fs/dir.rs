@@ -78,6 +78,19 @@ fn kind_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::mode_t> {
     Ok(unsafe { st.assume_init() }.st_mode & libc::S_IFMT)
 }
 
+/// Returns `Ok(true)` for regular files and folders, `Ok(false)` for symlinks/FIFOs/etc.
+/// Uses `d_type` on ZFS/UFS and falls back to `fstatat` when `DT_UNKNOWN`.
+fn is_reg_or_dir(dir: BorrowedFd<'_>, name: &CStr, dtype: u8) -> io::Result<bool> {
+    match dtype {
+        libc::DT_REG | libc::DT_DIR => Ok(true),
+        libc::DT_UNKNOWN => {
+            let kind = kind_at(dir, name)?;
+            Ok(kind == libc::S_IFREG || kind == libc::S_IFDIR)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Iterator over a folder: (name, metadata) of files and folders only (links, FIFOs… ignored),
 /// non-UTF-8 names ignored, reserved names hidden at the user's root.
 pub struct DirReader {
@@ -118,24 +131,14 @@ impl DirReader {
             if name == "." || name == ".." || (self.hide_reserved && RESERVED.contains(&name)) {
                 continue;
             }
-            // ZFS and UFS populate `d_type`; fall back to `fstatat` only when `DT_UNKNOWN`.
-            match dtype {
-                libc::DT_REG | libc::DT_DIR => {}
-                libc::DT_UNKNOWN => {
-                    let kind = match kind_at(self.fd, &cname) {
-                        Ok(k) => k,
-                        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    if kind != libc::S_IFREG && kind != libc::S_IFDIR {
-                        self.skipped += 1;
-                        continue;
-                    }
-                }
-                _ => {
+            match is_reg_or_dir(self.fd, &cname, dtype) {
+                Ok(true) => {}
+                Ok(false) => {
                     self.skipped += 1;
                     continue;
                 }
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => return Some(Err(e)),
             }
             let r = openat(self.fd, &cname, libc::O_RDONLY | libc::O_NONBLOCK, 0).and_then(|f| {
                 let m = meta_of(f.as_fd())?;
@@ -471,6 +474,21 @@ mod tests {
         assert!(r.open_file(&sp("sub")).is_err());
         assert!(r.open_file(&sp("fifo")).is_err());
         assert!(r.open_file(&sp("link")).is_err());
+        // Exercise the `DT_UNKNOWN` (`fstatat`) fallback directly: ZFS always fills `d_type`.
+        let dir = r.open_any(None).unwrap();
+        assert!(is_reg_or_dir(dir.as_fd(), c"f.txt", libc::DT_REG).unwrap());
+        assert!(is_reg_or_dir(dir.as_fd(), c"sub", libc::DT_DIR).unwrap());
+        assert!(!is_reg_or_dir(dir.as_fd(), c"link", libc::DT_LNK).unwrap());
+        assert!(is_reg_or_dir(dir.as_fd(), c"f.txt", libc::DT_UNKNOWN).unwrap());
+        assert!(is_reg_or_dir(dir.as_fd(), c"sub", libc::DT_UNKNOWN).unwrap());
+        assert!(!is_reg_or_dir(dir.as_fd(), c"link", libc::DT_UNKNOWN).unwrap());
+        assert!(!is_reg_or_dir(dir.as_fd(), c"fifo", libc::DT_UNKNOWN).unwrap());
+        assert_eq!(
+            is_reg_or_dir(dir.as_fd(), c"missing", libc::DT_UNKNOWN)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT)
+        );
     }
 
     #[test]
