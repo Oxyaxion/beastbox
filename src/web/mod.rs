@@ -1767,12 +1767,12 @@ struct Side {
 
 /// Builds the sidebar. `here_kids`: subfolders of `here` if they have already been read (a folder's page), hidden
 /// ones already left out unless `show_hidden`. Blocking. Favorites come from the search index (no extra disk walk).
-fn side_of(
+fn side_of_favs(
     lang: Lang,
-    u: &UserCtx,
     root: &crate::fs::Root,
     (here, show_hidden): (Option<&SafePath>, bool),
     here_kids: Option<Vec<String>>,
+    fav_hits: Vec<crate::index::Hit>,
     active: &'static str,
 ) -> io::Result<Side> {
     let kids = match here_kids {
@@ -1787,12 +1787,7 @@ fn side_of(
         tree.iter_mut().for_each(|n| n.current = false);
     }
     let here_s = here.map(SafePath::as_str);
-    let mut favs: Vec<Node> = u
-        .tenant()
-        .index()
-        .search(u.user(), root, &crate::index::Query::favorites())
-        .map(|f| f.hits)
-        .unwrap_or_default()
+    let mut favs: Vec<Node> = fav_hits
         .into_iter()
         .filter(|h| h.is_dir)
         .map(|h| Node {
@@ -1807,6 +1802,23 @@ fn side_of(
     // The index returns the newest first.
     favs.sort_by_cached_key(|n| n.name.to_lowercase());
     Ok(Side { tree, favs, active })
+}
+
+fn side_of(
+    lang: Lang,
+    u: &UserCtx,
+    root: &crate::fs::Root,
+    (here, show_hidden): (Option<&SafePath>, bool),
+    here_kids: Option<Vec<String>>,
+    active: &'static str,
+) -> io::Result<Side> {
+    let fav_hits = u
+        .tenant()
+        .index()
+        .search(u.user(), root, &crate::index::Query::favorites())
+        .map(|f| f.hits)
+        .unwrap_or_default();
+    side_of_favs(lang, root, (here, show_hidden), here_kids, fav_hits, active)
 }
 
 /// Sidebar of a page without a current folder (favorites, links, trash, search).
@@ -1885,7 +1897,8 @@ async fn favorites(State(app): State<Arc<App>>, Extension(t): Extension<TenantCt
             .tenant()
             .index()
             .search(u.user(), &root, &crate::index::Query::favorites())?;
-        Ok::<_, io::Error>((found, side_of(lang, &u, &root, (None, show), None, "favorites")?))
+        let side = side_of_favs(lang, &root, (None, show), None, found.hits.clone(), "favorites")?;
+        Ok::<_, io::Error>((found, side))
     })
     .await;
     let (mut found, side) = match found {

@@ -100,10 +100,8 @@ impl Drop for DirReader {
     }
 }
 
-impl Iterator for DirReader {
-    type Item = io::Result<(String, Meta)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl DirReader {
+    fn next_entry(&mut self, with_tags: bool) -> Option<io::Result<(String, Meta, Vec<String>)>> {
         loop {
             // SAFETY: `dirp` is valid; readdir returns null at the end of the folder.
             let ent = unsafe { libc::readdir(self.dirp) };
@@ -128,12 +126,33 @@ impl Iterator for DirReader {
                 self.skipped += 1;
                 continue;
             }
-            let r = openat(self.fd, &cname, libc::O_RDONLY | libc::O_NONBLOCK, 0).and_then(|f| meta_of(f.as_fd()));
+            let r = openat(self.fd, &cname, libc::O_RDONLY | libc::O_NONBLOCK, 0).and_then(|f| {
+                let m = meta_of(f.as_fd())?;
+                let tags = if with_tags {
+                    super::write::tags_of(f.as_fd())?
+                } else {
+                    Vec::new()
+                };
+                Ok((m, tags))
+            });
             match r {
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
-                r => return Some(r.map(|m| (name.to_owned(), m))),
+                r => return Some(r.map(|(m, tags)| (name.to_owned(), m, tags))),
             }
         }
+    }
+
+    /// Reads the next entry together with its tags on the same descriptor (for the search index).
+    pub fn next_with_tags(&mut self) -> Option<io::Result<(String, Meta, Vec<String>)>> {
+        self.next_entry(true)
+    }
+}
+
+impl Iterator for DirReader {
+    type Item = io::Result<(String, Meta)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_entry(false).map(|r| r.map(|(name, m, _)| (name, m)))
     }
 }
 

@@ -230,6 +230,18 @@ pub struct CopyReport {
     pub skipped: u64,
 }
 
+pub(super) fn tags_of(fd: BorrowedFd<'_>) -> io::Result<Vec<String>> {
+    Ok(xattr_get(fd, XATTR_TAGS)?
+        .map(|v| {
+            String::from_utf8_lossy(&v)
+                .split('\n')
+                .filter_map(normalize_tag)
+                .take(MAX_TAGS)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// Recorded SHA-1 sum, if it still matches the content (size and time unchanged since the computation).
 pub fn recorded_sha1(fd: BorrowedFd<'_>, m: &Meta) -> io::Result<Option<String>> {
     let Some(v) = xattr_get(fd, XATTR_CKSUM_SHA1)? else {
@@ -573,16 +585,7 @@ impl Root {
     /// (tags, favorite) of an item.
     pub fn labels(&self, path: Option<&SafePath>) -> io::Result<(Vec<String>, bool)> {
         let fd = self.open_any(path)?;
-        let tags = xattr_get(fd.as_fd(), XATTR_TAGS)?
-            .map(|v| {
-                String::from_utf8_lossy(&v)
-                    .split('\n')
-                    .filter_map(normalize_tag)
-                    .take(MAX_TAGS)
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok((tags, xattr_get(fd.as_fd(), XATTR_FAVORITE)?.is_some()))
+        Ok((tags_of(fd.as_fd())?, xattr_get(fd.as_fd(), XATTR_FAVORITE)?.is_some()))
     }
 
     /// Replaces the tags (already normalized, at most `MAX_TAGS`); empty list → attribute removed.

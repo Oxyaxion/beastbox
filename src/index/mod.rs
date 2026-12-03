@@ -13,7 +13,7 @@ use crate::fs::{FileId, Root, SafePath};
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Maximum entries indexed per tenant (≈ 88 bytes each: ~80 MB for the 1 million file target, §0.5).
@@ -41,6 +41,7 @@ struct Entry {
 
 struct Dir {
     parent: u32,
+    id: Option<FileId>,
     entries: Vec<Entry>,
     live: bool,
 }
@@ -359,6 +360,7 @@ impl UserIndex {
         let mut ix = Self {
             dirs: vec![Dir {
                 parent: NONE,
+                id: None,
                 entries: Vec::new(),
                 live: true,
             }],
@@ -378,6 +380,7 @@ impl UserIndex {
     fn alloc(&mut self, parent: u32, id: Option<FileId>) -> u32 {
         let d = Dir {
             parent,
+            id,
             entries: Vec::new(),
             live: true,
         };
@@ -401,23 +404,31 @@ impl UserIndex {
         s
     }
 
-    fn free_tree(&mut self, s: u32) {
-        let entries = self.take_entries(s);
-        self.entries -= entries.len();
-        for e in &entries {
-            if e.dir != NONE {
-                self.free_tree(e.dir);
+    fn free_tree(&mut self, root_slot: u32) {
+        let mut stack = vec![root_slot];
+        while let Some(s) = stack.pop() {
+            let entries = self.take_entries(s);
+            self.entries -= entries.len();
+            for e in &entries {
+                if e.dir != NONE {
+                    stack.push(e.dir);
+                }
             }
+            if let Some(d) = self.dir_mut(s) {
+                d.live = false;
+                if let Some(id) = d.id.take()
+                    && self.by_id.get(&id) == Some(&s)
+                {
+                    self.by_id.remove(&id);
+                }
+            }
+            self.free.push(s);
         }
-        if let Some(d) = self.dir_mut(s) {
-            d.live = false;
-        }
-        self.by_id.retain(|_, v| *v != s);
-        self.free.push(s);
     }
 
     /// (Re)reads the folder `slot`. An already indexed subfolder whose parent is part of `batch` is taken over as is
-    /// (move); a new one is indexed recursively. Vanished subfolders go into `dropped` (folder, old parent).
+    /// (move); a new one is indexed iteratively (one open directory descriptor at a time). Vanished subfolders go into
+    /// `dropped` (folder, old parent).
     fn fill(
         &mut self,
         root: &Root,
@@ -426,56 +437,75 @@ impl UserIndex {
         batch: &[u32],
         dropped: &mut Vec<(u32, u32)>,
     ) -> io::Result<()> {
-        let old = self.take_entries(slot);
-        self.entries -= old.len();
-        let mut new = Vec::new();
-        for e in root.read_dir(path)? {
-            let (name, meta) = e?;
-            if self.entries >= self.cap {
-                self.truncated = true;
-                break;
-            }
-            let Some(p) = join(path, &name) else { continue };
-            let (tags, favorite) = root.labels(Some(&p)).unwrap_or_default();
-            let dir = if meta.is_dir {
-                let known = meta.id.and_then(|id| self.by_id.get(&id).copied()).filter(|&s| {
-                    self.dir(s)
-                        .is_some_and(|d| d.live && s != slot && (d.parent == slot || batch.contains(&d.parent)))
-                });
-                match known.and_then(|s| self.dir_mut(s).map(|d| (s, d))) {
-                    Some((s, d)) => {
-                        d.parent = slot;
-                        s
-                    }
-                    None => {
-                        let s = self.alloc(slot, meta.id);
-                        // Unreadable subfolder: kept empty rather than failing the whole index.
-                        let _ = self.fill(root, s, Some(&p), batch, dropped);
-                        s
-                    }
-                }
-            } else {
-                NONE
+        let mut work = vec![(slot, path.cloned(), true)];
+        while let Some((cur, cur_path, top)) = work.pop() {
+            let mut reader = match root.read_dir(cur_path.as_ref()) {
+                Ok(r) => r,
+                Err(e) if top => return Err(e),
+                // Unreadable subfolder: kept empty rather than failing the whole index.
+                Err(_) => continue,
             };
-            self.entries += 1;
-            new.push(Entry {
-                name: name.into(),
-                size: meta.size,
-                mtime: meta.mtime,
-                ctime: meta.ctime,
-                fileid: crate::etag::fileid(&meta),
-                dir,
-                tags: tags.into_iter().map(Into::into).collect(),
-                favorite,
-            });
-        }
-        for e in &old {
-            if e.dir != NONE && !new.iter().any(|n| n.dir == e.dir) {
-                dropped.push((e.dir, slot));
+            let old = self.take_entries(cur);
+            self.entries -= old.len();
+            let mut new = Vec::new();
+            let mut descend = Vec::new();
+            while let Some(e) = reader.next_with_tags() {
+                let (name, meta, tags) = match e {
+                    Ok(v) => v,
+                    Err(err) if top => return Err(err),
+                    Err(_) => break,
+                };
+                if self.entries >= self.cap {
+                    self.truncated = true;
+                    break;
+                }
+                let Some(p) = join(cur_path.as_ref(), &name) else {
+                    continue;
+                };
+                let dir = if meta.is_dir {
+                    let known = meta.id.and_then(|id| self.by_id.get(&id).copied()).filter(|&s| {
+                        self.dir(s)
+                            .is_some_and(|d| d.live && s != cur && (d.parent == cur || batch.contains(&d.parent)))
+                    });
+                    match known.and_then(|s| self.dir_mut(s).map(|d| (s, d))) {
+                        Some((s, d)) => {
+                            d.parent = cur;
+                            s
+                        }
+                        None => {
+                            let s = self.alloc(cur, meta.id);
+                            descend.push((s, Some(p), false));
+                            s
+                        }
+                    }
+                } else {
+                    NONE
+                };
+                self.entries += 1;
+                new.push(Entry {
+                    name: name.into(),
+                    size: meta.size,
+                    mtime: meta.mtime,
+                    ctime: meta.ctime,
+                    fileid: crate::etag::fileid(&meta),
+                    dir,
+                    tags: tags.into_iter().map(Into::into).collect(),
+                    favorite: meta.favorite,
+                });
             }
-        }
-        if let Some(d) = self.dir_mut(slot) {
-            d.entries = new;
+            // Close the directory descriptor before descending into subfolders.
+            drop(reader);
+            for e in &old {
+                if e.dir != NONE && !new.iter().any(|n| n.dir == e.dir) {
+                    dropped.push((e.dir, cur));
+                }
+            }
+            if let Some(d) = self.dir_mut(cur) {
+                d.entries = new;
+            }
+            for sub in descend.into_iter().rev() {
+                work.push(sub);
+            }
         }
         Ok(())
     }
@@ -553,20 +583,6 @@ impl UserIndex {
         }
     }
 
-    /// Is slot `s` the folder `top` or one of its subfolders? Bounded like `dir_path`.
-    fn within(&self, mut s: u32, top: u32) -> bool {
-        for _ in 0..=self.dirs.len() {
-            if s == top {
-                return true;
-            }
-            match self.dir(s).map(|d| d.parent) {
-                Some(p) if s != 0 && p != NONE => s = p,
-                _ => return false,
-            }
-        }
-        false
-    }
-
     /// The `LIMIT` best entries that pass `q`: best rank (`Query::rank`), then newest (bounded heap: constant
     /// memory, the whole space is considered, not the first ones found).
     fn search(&self, q: &Query) -> Found {
@@ -586,12 +602,7 @@ impl UserIndex {
         };
         let mut heap = std::collections::BinaryHeap::with_capacity(LIMIT + 1);
         let mut more = false;
-        for (s, d) in self
-            .dirs
-            .iter()
-            .enumerate()
-            .filter(|(s, d)| d.live && (top == 0 || self.within(*s as u32, top)))
-        {
+        let mut visit = |s: usize, d: &Dir| {
             for (i, e, rank) in d
                 .entries
                 .iter()
@@ -606,6 +617,23 @@ impl UserIndex {
                 if heap.len() > LIMIT {
                     heap.pop();
                     more = true;
+                }
+            }
+        };
+        if top == 0 {
+            for (s, d) in self.dirs.iter().enumerate().filter(|(_, d)| d.live) {
+                visit(s, d);
+            }
+        } else {
+            let mut stack = vec![top];
+            while let Some(s) = stack.pop() {
+                if let Some(d) = self.dir(s).filter(|d| d.live) {
+                    visit(s as usize, d);
+                    for e in &d.entries {
+                        if e.dir != NONE {
+                            stack.push(e.dir);
+                        }
+                    }
                 }
             }
         }
@@ -625,7 +653,7 @@ impl UserIndex {
 }
 
 struct Slot {
-    ix: Mutex<Option<UserIndex>>,
+    ix: RwLock<Option<UserIndex>>,
     entries: AtomicUsize,
     /// Last use, in seconds since `Indexes::epoch`.
     last: AtomicU64,
@@ -652,9 +680,9 @@ impl std::fmt::Debug for Indexes {
     }
 }
 
-/// An index's lock; if it was poisoned (panic during an update), the index is thrown away.
-fn lock(m: &Mutex<Option<UserIndex>>) -> MutexGuard<'_, Option<UserIndex>> {
-    match m.lock() {
+/// Write lock of an index; if poisoned (panic during an update), the index is thrown away.
+fn write_lock(m: &RwLock<Option<UserIndex>>) -> RwLockWriteGuard<'_, Option<UserIndex>> {
+    match m.write() {
         Ok(g) => g,
         Err(p) => {
             m.clear_poison();
@@ -663,6 +691,10 @@ fn lock(m: &Mutex<Option<UserIndex>>) -> MutexGuard<'_, Option<UserIndex>> {
             g
         }
     }
+}
+
+fn read_lock(m: &RwLock<Option<UserIndex>>) -> Option<RwLockReadGuard<'_, Option<UserIndex>>> {
+    m.read().ok()
 }
 
 impl Indexes {
@@ -679,7 +711,7 @@ impl Indexes {
             .entry(user.to_owned())
             .or_insert_with(|| {
                 Arc::new(Slot {
-                    ix: Mutex::new(None),
+                    ix: RwLock::new(None),
                     entries: AtomicUsize::new(0),
                     last: AtomicU64::new(0),
                 })
@@ -694,8 +726,14 @@ impl Indexes {
         }
         let slot = self.slot(user);
         slot.last.store(self.now(), Ordering::Relaxed);
-        let mut g = lock(&slot.ix);
         let current = root.meta(None)?.dir_etag;
+        if let Some(g) = read_lock(&slot.ix)
+            && let Some(ix) = g.as_ref()
+            && ix.root_etag == current
+        {
+            return Ok(ix.search(q));
+        }
+        let mut g = write_lock(&slot.ix);
         if g.as_ref().is_none_or(|ix| ix.root_etag != current) {
             *g = None;
             slot.entries.store(0, Ordering::Relaxed);
@@ -713,7 +751,7 @@ impl Indexes {
         let Some(slot) = self.users().get(user).cloned() else {
             return;
         };
-        let mut g = lock(&slot.ix);
+        let mut g = write_lock(&slot.ix);
         let Some(ix) = g.as_mut() else { return };
         if ix.refresh(root, dirs).is_err() {
             *g = None;
@@ -725,13 +763,18 @@ impl Indexes {
     /// Frees the indexes inactive since `idle`.
     pub fn sweep(&self, idle: Duration) {
         let now = self.now();
+        let mut evicted = Vec::new();
         self.users().retain(|_, s| {
             let keep = now.saturating_sub(s.last.load(Ordering::Relaxed)) < idle.as_secs();
             if !keep {
-                *lock(&s.ix) = None;
+                evicted.push(s.clone());
             }
             keep
         });
+        for s in evicted {
+            *write_lock(&s.ix) = None;
+            s.entries.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Indexed entries (all users), for measurements.
@@ -1128,5 +1171,59 @@ mod tests {
         assert!(f.hits.is_empty() && f.incomplete);
         small.refresh(&root, &[None]).unwrap();
         assert_eq!(small.entries, 5);
+    }
+
+    /// Regression: `search` (rebuilding under `slot.ix` then reading `users`) and `sweep` (iterating `users` then
+    /// clearing `slot.ix`) must never ABBA-deadlock, and `free_tree` must drop every deleted folder from `by_id`.
+    #[test]
+    fn sweep_and_rebuild_never_deadlock() {
+        let (_t, root) = tree();
+        root.mkdir(&sp("d")).unwrap();
+        root.atomic_write(&sp("d/a.txt"), &mut &b"x"[..]).unwrap();
+        let ix = Arc::new(Indexes::default());
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let ix_s = ix.clone();
+        let r_s = root.try_clone().unwrap();
+        let stop_s = stop.clone();
+        std::thread::spawn(move || {
+            let q = Query::parse("a");
+            for _ in 0..80 {
+                if stop_s.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = r_s.renew_etags_lenient(None);
+                let _ = ix_s.search("alice", &r_s, &q);
+            }
+            let _ = done_tx.send(());
+        });
+
+        let ix_w = ix.clone();
+        let stop_w = stop.clone();
+        let sweeper = std::thread::spawn(move || {
+            while !stop_w.load(Ordering::Relaxed) {
+                ix_w.sweep(Duration::ZERO);
+            }
+        });
+
+        let finished = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        stop.store(true, Ordering::Relaxed);
+        assert!(finished, "deadlock between Indexes::search and Indexes::sweep");
+        let _ = sweeper.join();
+
+        // Deep chain: build and free_tree leave no stale `by_id` entries.
+        let mut p = String::from("chain");
+        root.mkdir(&sp(&p)).unwrap();
+        for i in 0..40 {
+            p.push_str(&format!("/n{i}"));
+            root.mkdir(&sp(&p)).unwrap();
+        }
+        let mut ui = UserIndex::build(&root, 10_000).unwrap();
+        assert!(ui.by_id.len() >= 41);
+        let chain_slot = ui.dirs[0].entries.iter().find(|e| &*e.name == "chain").unwrap().dir;
+        ui.free_tree(chain_slot);
+        assert!(ui.by_id.values().all(|&s| ui.dirs[s as usize].live));
+        assert_eq!(ui.by_id.len(), 1); // only "d" left
     }
 }
