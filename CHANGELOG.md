@@ -4,6 +4,44 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## 0.17.0 — 2026-12-03
+
+### Before upgrading
+- **Database migration** (three indexes), applied at the first start. A copy is written first, next to the database
+  (`*.vN-<time>.bak`). An older binary refuses the migrated database: to go back, restore that copy.
+- **Paths are limited to 64 levels.** Deeper folders already on disk are no longer reachable through Beastbox; look
+  for them first. Nothing is deleted.
+- **Duplicate or malformed `X-Real-IP` is refused (400)**: check that the reverse proxy sets it once.
+- `blocking_threads` defaults to 16 (was 4); a value in the configuration is kept.
+- The known-device mark (`__Host-bbknown`) now depends on the password: each device gets a new one at its next
+  sign-in. Until then the exemption from the account lock does not apply to it.
+- Copies, chunked upload assembly and ZIP downloads share 2 slots; when they stay busy, the server answers 503.
+
+### Changed
+- `GET` on files and thumbnails answers 304 to a matching `If-None-Match`; downloads are sent in 256 KiB chunks.
+- A link's last access is recorded at most once an hour.
+- New logo; the sign-in windows no longer show the logo and the name.
+- Faster file listings, trash lookups, ZIP and database reads.
+
+### Fixed
+- **Search index deadlock** between a search and the cleanup of inactive indexes.
+- **Database purge in capability mode**: SQLite keeps temporary data in memory, as it cannot create files there.
+- A failed single sign-on return no longer uses up its sign-in attempt; simultaneous provider lookups are merged.
+- The page's referrer policy now matches the HTTP header (`same-origin`).
+
+### Security
+- **Capsicum**: rights of the data roots, journals and listening socket are reduced (`cap_rights_limit`). The Casper
+  network helper starts before any key, secret or database is opened.
+- **Read-only mode and the disk reserve** now also apply to web writes and upload deletion.
+- **Failure table flooding**: when the address table is full, an unblocked address is evicted, never a blocked one.
+- The known-device mark changes with the password and is given only after a complete sign-in.
+- The start of single sign-on refuses blocked addresses.
+- Deep folders no longer exhaust the stack (iterative removal, depth cap); a decoded thumbnail is capped at 32 MiB.
+
+### Tests
+- `web::guard` split out, so session, CSRF and reproof rules are mutation tested; coverage floors for every module.
+- Page audit: any referrer `<meta>` must be `same-origin`. First fuzz seeds for `oidc_url` and `oidc_provider`.
+
 ## 0.16.3 — 2026-11-25
 
 ### Before upgrading
