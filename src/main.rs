@@ -319,6 +319,13 @@ fn run(cli: Cli) -> beastbox::Result<()> {
         .parse()
         .map_err(|_| beastbox::Error::Config("log_level invalide".into()))?;
     tracing_subscriber::fmt().with_max_level(level).with_ansi(false).init();
+    // Open the Casper `system.net` channel BEFORE reading any tenant keys, OIDC secrets, database or journals,
+    // so the forked network service never inherits them.
+    let net = if matches!(cli.cmd, Cmd::Serve) {
+        Some(beastbox::auth::oidc_net::Net::for_config(&cfg)?)
+    } else {
+        None
+    };
     let registry = Registry::build(&cfg.tenants, &cfg.state_dir)?;
     let tenant = |name: &str| {
         registry
@@ -538,7 +545,7 @@ fn run(cli: Cli) -> beastbox::Result<()> {
             println!("{}", restore_report(&user, &path, &to, &r));
             Ok(())
         }
-        Cmd::Serve => serve(&cfg, registry),
+        Cmd::Serve => serve(&cfg, registry, net.unwrap_or(beastbox::auth::oidc_net::Net::Direct)),
     }
 }
 
@@ -597,7 +604,7 @@ fn restore_report(user: &str, path: &str, to: &SafePath, r: &fs::CopyReport) -> 
     s
 }
 
-fn serve(cfg: &Config, registry: Registry) -> beastbox::Result<()> {
+fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -> beastbox::Result<()> {
     let db = Db::open(&cfg.db_path())?;
     db.sync_tenants(registry.all())?;
     // §0.2: cleanup of temporaries from interrupted writes, without touching user files.
@@ -663,10 +670,7 @@ fn serve(cfg: &Config, registry: Registry) -> beastbox::Result<()> {
         tracing::warn!("read-only mode (configuration)");
     }
     let mut app = http::App::new(registry, db, settings)?;
-    // OIDC back channel (ADR-6): when a tenant has [tenant.oidc], open the Casper system.net channel now,
-    // before cap_enter() — fail closed if the service or its limits cannot be had. Otherwise direct (unused).
-    let tenants: Vec<&beastbox::tenant::TenantCtx> = app.registry.all().iter().collect();
-    app.net = beastbox::auth::oidc_net::Net::for_tenants(&tenants)?;
+    app.net = net;
     let app = Arc::new(app);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cfg.worker_threads)
@@ -675,9 +679,15 @@ fn serve(cfg: &Config, registry: Registry) -> beastbox::Result<()> {
         .enable_time()
         .build()?;
     rt.block_on(async {
+        use std::os::fd::AsFd;
         let inner = tokio::net::TcpListener::bind(cfg.listen).await?;
-        // Everything is open (roots, database, journals, socket, CA bundle, secret): from here on, no more
-        // paths (Capsicum).
+        // Limit descriptor rights before entering capability mode (Capsicum, J5).
+        fs::limit_listener(inner.as_fd())?;
+        for t in app.registry.all() {
+            t.data_root().limit_rights()?;
+            t.journal().limit_rights()?;
+        }
+        // Everything is open and restricted: from here on, no more paths (Capsicum).
         fs::enter_capability_mode()?;
         tracing::info!(listen = %cfg.listen, tenants = app.registry.all().len(), "beastbox started");
         // Frees inactive search indexes (a simple in-memory sweep, no I/O).

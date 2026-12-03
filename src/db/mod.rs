@@ -187,6 +187,13 @@ CREATE TABLE activation (
     FOREIGN KEY (tenant_id, user_id) REFERENCES user(tenant_id, user_id) ON DELETE CASCADE
 ) STRICT;
 ",
+    // Per-user secondary indexes: `share` keeps revoked/ended rows for `share_event` FK, so listing a user's
+    // links (WebDAV PROPFIND `oc:share-types`, `/web/shares`) must not scan the whole tenant.
+    "
+CREATE INDEX share_by_user ON share(tenant_id, user_id, created_at DESC);
+CREATE INDEX app_token_by_user ON app_token(tenant_id, user_id);
+CREATE INDEX session_by_user ON session(tenant_id, user_id);
+",
 ];
 
 /// Precision of an app password's last use (seconds).
@@ -245,7 +252,7 @@ const Q_USER_SET_HASH: &str =
 const Q_USER_MUST_CHANGE: &str = "SELECT must_change FROM user WHERE tenant_id = ?1 AND user_id = ?2 AND active = 1";
 const Q_USER_SET_ACTIVE: &str = "UPDATE user SET active = ?3 WHERE tenant_id = ?1 AND user_id = ?2";
 const Q_TOKEN_LIST: &str = "SELECT token_id, label, created_at, last_used_at, expires_at FROM app_token \
-     WHERE tenant_id = ?1 AND user_id = ?2 ORDER BY created_at DESC LIMIT 200";
+     WHERE tenant_id = ?1 AND user_id = ?2 AND (expires_at IS NULL OR expires_at > ?3) ORDER BY created_at DESC LIMIT 200";
 const Q_TOKEN_SEEN: &str = "UPDATE app_token SET last_used_at = ?3 WHERE tenant_id = ?1 AND mac = ?2";
 const Q_TOKEN_DEL: &str = "DELETE FROM app_token WHERE tenant_id = ?1 AND user_id = ?2 AND token_id = ?3";
 const Q_SESSION_ADD: &str = "INSERT INTO session (tenant_id, session_id, user_id, mac, created_at, expires_at, pending) \
@@ -671,7 +678,12 @@ impl Db {
     /// Before any migration of an existing database, a backup copy with `VACUUM INTO` (§0.2).
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        // `temp_store=MEMORY` is required under Capsicum (`ECAPMODE` forbids temp files in `/tmp` for window
+        // functions and temp B-trees). `journal_size_limit` bounds WAL growth.
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; \
+             PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=67108864;",
+        )?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let version = usize::try_from(version).map_err(|_| Error::Config("negative user_version".into()))?;
         if version > MIGRATIONS.len() {
@@ -1006,9 +1018,10 @@ impl Db {
     /// argon2id digest of an active account's human password.
     pub fn user_password_hash(&self, t: &TenantCtx, user: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
-        Ok(self
-            .conn()?
-            .query_row(Q_USER_HASH, params![t.name(), user], |r| r.get(0))
+        let conn = self.conn()?;
+        let mut st = conn.prepare_cached(Q_USER_HASH)?;
+        Ok(st
+            .query_row(params![t.name(), user], |r| r.get(0))
             .optional()?
             .flatten())
     }
@@ -1032,6 +1045,7 @@ impl Db {
     ) -> Result<()> {
         let c = self.conn()?;
         let tx = c.unchecked_transaction()?;
+        tx.execute(Q_TOKEN_EXPIRED_DEL, params![t.name(), now()])?;
         tx.execute(Q_TOKEN_PENDING_DEL, params![t.name(), user])?;
         tx.execute(
             Q_TOKEN_ADD_PENDING,
@@ -1041,12 +1055,11 @@ impl Db {
         Ok(())
     }
 
-    /// The user's app passwords; those that expired unused are deleted first.
+    /// The user's live app passwords (read-only; expired unused ones are filtered out and purged on writes/hourly).
     pub fn token_list(&self, t: &TenantCtx, user: &str) -> Result<Vec<TokenRow>> {
         let conn = self.conn()?;
-        conn.execute(Q_TOKEN_EXPIRED_DEL, params![t.name(), now()])?;
-        let mut st = conn.prepare(Q_TOKEN_LIST)?;
-        let rows = st.query_map(params![t.name(), user], |r| {
+        let mut st = conn.prepare_cached(Q_TOKEN_LIST)?;
+        let rows = st.query_map(params![t.name(), user, now()], |r| {
             Ok(TokenRow {
                 token_id: r.get(0)?,
                 label: r.get(1)?,
@@ -1095,9 +1108,10 @@ impl Db {
     /// The session's account and its state; `None`: unknown, expired, or account disabled.
     pub fn session_user(&self, t: &TenantCtx, mac: &[u8; 32]) -> Result<Option<SessionRow>> {
         use rusqlite::OptionalExtension;
-        Ok(self
-            .conn()?
-            .query_row(Q_SESSION_USER, params![t.name(), &mac[..], now()], |r| {
+        let conn = self.conn()?;
+        let mut st = conn.prepare_cached(Q_SESSION_USER)?;
+        Ok(st
+            .query_row(params![t.name(), &mac[..], now()], |r| {
                 Ok(SessionRow {
                     user: r.get(0)?,
                     must_change: r.get::<_, i64>(1)? != 0,
@@ -1113,9 +1127,10 @@ impl Db {
     /// Sealed TOTP secret (`None`: off) and last step used, of an active account; `None`: unknown or disabled.
     pub fn totp_get(&self, t: &TenantCtx, user: &str) -> Result<Option<(Option<Vec<u8>>, u64)>> {
         use rusqlite::OptionalExtension;
-        Ok(self
-            .conn()?
-            .query_row(Q_TOTP_GET, params![t.name(), user], |r| {
+        let conn = self.conn()?;
+        let mut st = conn.prepare_cached(Q_TOTP_GET)?;
+        Ok(st
+            .query_row(params![t.name(), user], |r| {
                 Ok((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0)))
             })
             .optional()?)
@@ -1241,16 +1256,15 @@ impl Db {
 
     pub fn share_by_mac(&self, t: &TenantCtx, mac: &[u8; 32]) -> Result<Option<ShareRow>> {
         use rusqlite::OptionalExtension;
-        Ok(self
-            .conn()?
-            .query_row(Q_SHARE_BY_MAC, params![t.name(), &mac[..]], share_row)
-            .optional()?)
+        let conn = self.conn()?;
+        let mut st = conn.prepare_cached(Q_SHARE_BY_MAC)?;
+        Ok(st.query_row(params![t.name(), &mac[..]], share_row).optional()?)
     }
 
     /// `user`'s still usable links: neither revoked, nor expired, nor exhausted.
     pub fn share_list(&self, t: &TenantCtx, user: &str) -> Result<Vec<ShareRow>> {
         let conn = self.conn()?;
-        let mut st = conn.prepare(Q_SHARE_LIST)?;
+        let mut st = conn.prepare_cached(Q_SHARE_LIST)?;
         let rows = st.query_map(params![t.name(), user, now()], share_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1329,7 +1343,9 @@ impl Db {
     }
 
     pub fn share_seen(&self, t: &TenantCtx, share_id: &str) -> Result<()> {
-        self.conn()?.execute(Q_SHARE_SEEN, params![t.name(), share_id, now()])?;
+        let conn = self.conn()?;
+        let mut st = conn.prepare_cached(Q_SHARE_SEEN)?;
+        st.execute(params![t.name(), share_id, now()])?;
         Ok(())
     }
 
@@ -1367,13 +1383,14 @@ impl Db {
         Ok(())
     }
 
-    /// Purge of the whole tenant's history: older than `keep_days`, and beyond `EVENTS_MAX` per user.
-    /// Returns the number of events deleted.
+    /// Purge of the whole tenant's history: older than `keep_days`, and beyond `EVENTS_MAX` per user
+    /// (also sweeps expired unused pending app tokens). Returns the number of events deleted.
     pub fn share_events_purge(&self, t: &TenantCtx, keep_days: u32) -> Result<usize> {
-        let since = now() - i64::from(keep_days) * 86_400;
-        Ok(self
-            .conn()?
-            .execute(Q_EVENT_PURGE, params![t.name(), since, EVENTS_MAX])?)
+        let conn = self.conn()?;
+        let now = now();
+        let _ = conn.execute(Q_TOKEN_EXPIRED_DEL, params![t.name(), now]);
+        let since = now - i64::from(keep_days) * 86_400;
+        Ok(conn.execute(Q_EVENT_PURGE, params![t.name(), since, EVENTS_MAX])?)
     }
 
     /// `user`'s link history, newest to oldest, within the retention period; empty `share_id` =
@@ -1471,21 +1488,26 @@ impl Db {
         use rusqlite::OptionalExtension;
         let conn = self.conn()?;
         let now = now();
-        let row: Option<(String, Option<i64>, Option<i64>)> = conn
-            .query_row(Q_TOKEN_USER, params![t.name(), &mac[..], now], |r| {
+        let mut st = conn.prepare_cached(Q_TOKEN_USER)?;
+        let row: Option<(String, Option<i64>, Option<i64>)> = st
+            .query_row(params![t.name(), &mac[..], now], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .optional()?;
+        drop(st);
         let Some((user, seen, expires)) = row else {
             return Ok(None);
         };
         // First use of a password waiting for it (QR code): it is kept from now on.
         if expires.is_some() {
-            conn.execute(Q_TOKEN_KEEP, params![t.name(), &mac[..], now])?;
+            conn.prepare_cached(Q_TOKEN_KEEP)?
+                .execute(params![t.name(), &mac[..], now])?;
             return Ok(Some(user));
         }
         if seen.is_none_or(|s| now - s >= TOKEN_SEEN_EVERY)
-            && let Err(e) = conn.execute(Q_TOKEN_SEEN, params![t.name(), &mac[..], now])
+            && let Err(e) = conn
+                .prepare_cached(Q_TOKEN_SEEN)?
+                .execute(params![t.name(), &mac[..], now])
         {
             tracing::warn!(tenant = t.name(), "token last use not recorded: {e}");
         }
@@ -1630,6 +1652,29 @@ mod tests {
                 pk.iter().any(|c| c == "tenant_id"),
                 "table {t}: tenant_id missing from the primary key"
             );
+        }
+    }
+
+    /// SQLite pragmas and user indexes: `temp_store=MEMORY` (required under Capsicum so temp B-trees never touch
+    /// `/tmp`), bounded WAL journal size, and `(tenant_id, user_id)` indexes on `share`, `app_token`, `session`.
+    #[test]
+    fn temp_store_is_memory_and_indexes_exist() {
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("app.db")).unwrap();
+        let conn = db.conn().unwrap();
+        let temp_store: i64 = conn.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+        assert_eq!(temp_store, 2, "PRAGMA temp_store must be MEMORY (2) for Capsicum");
+        let jlimit: i64 = conn.query_row("PRAGMA journal_size_limit", [], |r| r.get(0)).unwrap();
+        assert!(jlimit > 0, "PRAGMA journal_size_limit must be bounded");
+        let indexes: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for idx in ["share_by_user", "app_token_by_user", "session_by_user"] {
+            assert!(indexes.iter().any(|i| i == idx), "missing index {idx}: {indexes:?}");
         }
     }
 

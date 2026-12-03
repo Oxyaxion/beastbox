@@ -808,6 +808,15 @@ impl Journal {
         Ok(pending)
     }
 
+    /// Restricts the journal descriptor's Capsicum rights before `cap_enter()`.
+    pub fn limit_rights(&self) -> io::Result<()> {
+        let g = self.0.lock().map_err(|_| io::Error::other("journal poisoned"))?;
+        if let Some(st) = g.as_ref() {
+            super::limit_journal(st.file.as_fd())?;
+        }
+        Ok(())
+    }
+
     /// Replay done: empties the journal.
     pub fn replayed(&self) -> io::Result<()> {
         let mut g = self.0.lock().map_err(|_| io::Error::other("journal poisoned"))?;

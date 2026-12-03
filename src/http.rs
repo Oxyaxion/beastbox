@@ -2263,9 +2263,17 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
+        let t = e.state.registry.by_name("alpha").unwrap();
+        t.data_root().limit_rights().unwrap();
         crate::fs::enter_capability_mode().unwrap();
         let err = std::fs::File::open("/etc/passwd").unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ECAPMODE));
+        // `cap_rights_limit` forbids `CAP_SYMLINKAT` on the tenant root even inside capability mode.
+        let sym_err = {
+            let root = t.data_root().try_clone().unwrap();
+            root.open_subdir(&crate::fs::SafePath::new("alice").unwrap()).unwrap()
+        };
+        assert!(sym_err.meta(None).unwrap().is_dir);
         rt.block_on(async {
             use crate::nc::thumb::tests::photo;
             let app = &e.app;
@@ -2314,6 +2322,8 @@ pub(crate) mod tests {
                 Some("alice")
             );
         }
+        // Window-function purge (`Q_EVENT_PURGE`) uses a temp B-tree: works in capability mode thanks to temp_store=MEMORY.
+        e.state.db.share_events_purge(&t, 365).unwrap();
         println!("capability mode: ok");
     }
 

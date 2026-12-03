@@ -336,7 +336,9 @@ async fn show(
         page.message = message;
         return public(super::html(StatusCode::OK, &page));
     }
-    {
+    // Throttle `last_access_at` to at most one DB write per hour (like `TOKEN_SEEN_EVERY`), so public link traffic
+    // does not force a WAL fsync on every GET.
+    if o.s.last_access_at.is_none_or(|at| crate::db::now_secs() - at >= 3600) {
         let (app2, t2, id) = (app.clone(), t.clone(), o.s.share_id.clone());
         let _ = blocking(move || app2.db.share_seen(&t2, &id)).await;
     }

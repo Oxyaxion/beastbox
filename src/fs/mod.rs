@@ -433,6 +433,92 @@ pub fn init_timezone() {
     unsafe { tzset() };
 }
 
+/// Restricts `fd` to the listed Capsicum rights (`cap_rights_limit(2)`).
+fn limit_rights(fd: BorrowedFd<'_>, rights: &[u64]) -> io::Result<()> {
+    let mut r = std::mem::MaybeUninit::<libc::cap_rights_t>::uninit();
+    // SAFETY: `__cap_rights_init` initializes `r` with version 0 and sentinel 0u64.
+    let ptr = unsafe { libc::__cap_rights_init(libc::CAP_RIGHTS_VERSION_00, r.as_mut_ptr(), 0u64) };
+    if ptr.is_null() {
+        return Err(io::Error::other("cap_rights_init"));
+    }
+    // SAFETY: `__cap_rights_init` succeeded.
+    let mut r = unsafe { r.assume_init() };
+    for &right in rights {
+        // SAFETY: `r` is initialized; variadic list is terminated by 0u64.
+        unsafe { libc::__cap_rights_set(&mut r, right, 0u64) };
+    }
+    // SAFETY: `fd` is a valid borrowed descriptor and `r` is a valid cap_rights_t.
+    cvt(unsafe { libc::cap_rights_limit(fd.as_raw_fd(), &r) }).map(drop)
+}
+
+/// Restricts a listening TCP socket (and accepted client sockets, which inherit its rights) before `cap_enter()`:
+/// allows accept/read/write/peername/sockopts/shutdown, forbids connect/bind/ioctl/filesystem ops.
+pub fn limit_listener(fd: BorrowedFd<'_>) -> io::Result<()> {
+    limit_rights(
+        fd,
+        &[
+            libc::CAP_ACCEPT,
+            libc::CAP_EVENT,
+            libc::CAP_FCNTL,
+            libc::CAP_LISTEN,
+            libc::CAP_GETSOCKNAME,
+            libc::CAP_GETSOCKOPT,
+            libc::CAP_GETPEERNAME,
+            libc::CAP_SETSOCKOPT,
+            libc::CAP_READ,
+            libc::CAP_WRITE,
+            libc::CAP_SHUTDOWN,
+        ],
+    )
+}
+
+/// Restricts a tenant ETag journal file descriptor before `cap_enter()`.
+pub(super) fn limit_journal(fd: BorrowedFd<'_>) -> io::Result<()> {
+    limit_rights(
+        fd,
+        &[
+            libc::CAP_READ,
+            libc::CAP_WRITE,
+            libc::CAP_SEEK,
+            libc::CAP_FSYNC,
+            libc::CAP_FTRUNCATE,
+            libc::CAP_FSTAT,
+            libc::CAP_FLOCK,
+        ],
+    )
+}
+
+impl Root {
+    /// Restricts this root directory descriptor (and every child opened from it) before `cap_enter()`:
+    /// forbids `symlinkat`, `linkat`, `mknodat`, `fchmodat`, `fchownat`, `ioctl`, and executable `mmap`.
+    pub fn limit_rights(&self) -> io::Result<()> {
+        limit_rights(
+            self.fd.as_fd(),
+            &[
+                libc::CAP_LOOKUP,
+                libc::CAP_CREATE,
+                libc::CAP_READ,
+                libc::CAP_WRITE,
+                libc::CAP_SEEK,
+                libc::CAP_FSTAT,
+                libc::CAP_FSTATFS,
+                libc::CAP_FSYNC,
+                libc::CAP_FTRUNCATE,
+                libc::CAP_FUTIMES,
+                libc::CAP_MKDIRAT,
+                libc::CAP_UNLINKAT,
+                libc::CAP_RENAMEAT_SOURCE,
+                libc::CAP_RENAMEAT_TARGET,
+                libc::CAP_EXTATTR_GET,
+                libc::CAP_EXTATTR_SET,
+                libc::CAP_EXTATTR_DELETE,
+                libc::CAP_EXTATTR_LIST,
+                libc::CAP_FCNTL,
+            ],
+        )
+    }
+}
+
 /// Capsicum capability mode (§0.3): from here on the process can only use descriptors it already holds; any path,
 /// outgoing connection or new process is refused by the kernel (`ECAPMODE`). Irreversible, for every thread.
 pub fn enter_capability_mode() -> io::Result<()> {
@@ -648,5 +734,33 @@ mod tests {
         // The test is only meaningful if kills happened mid-write and between two writes.
         assert!(orphans > 0, "no kill mid-write");
         assert!(versions.len() > 1, "no write completed");
+    }
+
+    /// `cap_rights_limit`: a limited `Root` still reads/writes/xattrs, but refuses `symlinkat` (`ENOTCAPABLE`),
+    /// and a limited `TcpListener` still accepts connections and reads/writes on them.
+    #[test]
+    fn cap_rights_limit_enforces_root_and_listener() {
+        let d = tempfile::tempdir().unwrap();
+        let r = root(d.path());
+        r.limit_rights().unwrap();
+        // Normal operations still work.
+        r.atomic_write(&sp("ok.txt"), &mut &b"hello"[..]).unwrap();
+        assert_eq!(std::fs::read(d.path().join("ok.txt")).unwrap(), b"hello");
+        // Forbidden operation (`symlinkat`) fails with ENOTCAPABLE even before cap_enter().
+        let rc = unsafe { libc::symlinkat(c"/etc/passwd".as_ptr(), r.fd.as_raw_fd(), c"bad".as_ptr()) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOTCAPABLE));
+        // Listener rights allow accept + read/write on the accepted socket, forbid connect.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        limit_listener(l.as_fd()).unwrap();
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        let (mut srv, peer) = l.accept().unwrap();
+        assert_eq!(peer.ip(), addr.ip());
+        use std::io::Write;
+        client.write_all(b"hi").unwrap();
+        let mut buf = [0u8; 2];
+        srv.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hi");
     }
 }

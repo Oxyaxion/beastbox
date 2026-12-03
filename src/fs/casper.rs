@@ -66,6 +66,8 @@ unsafe extern "C" {
     fn nvlist_destroy(nvl: *mut nvlist_t);
     #[link_name = "FreeBSD_nvlist_exists"]
     fn nvlist_exists(nvl: *const nvlist_t, name: *const c_char) -> bool;
+    #[link_name = "FreeBSD_nvlist_exists_number"]
+    fn nvlist_exists_number(nvl: *const nvlist_t, name: *const c_char) -> bool;
     /// `uint64_t nvlist_get_number(const nvlist_t *, const char *)`: returns the number itself (libnv has no
     /// out-parameter), so the C prototype must be copied exactly.
     #[link_name = "FreeBSD_nvlist_get_number"]
@@ -144,6 +146,11 @@ impl CasperNet {
     /// Sets the limits and checks them back (`cap_limit_get`): the startup check that they are in place
     /// (the service refuses to widen them afterwards).
     fn limit(net: *mut cap_channel_t, resolvable: &[(String, u16)], connect_addrs: &[SocketAddr]) -> io::Result<()> {
+        // Convert all host/port strings before allocating `limit`, so an error can never leak `limit`.
+        let pairs: Vec<(CString, CString)> = resolvable
+            .iter()
+            .map(|(host, port)| Ok((cstr(host)?, cstr(&port.to_string())?)))
+            .collect::<io::Result<_>>()?;
         // SAFETY: `net` is a valid channel from cap_init/cap_service_open; the nvlist calls get valid C
         // strings and buffers; `got` is destroyed on every path.
         unsafe {
@@ -157,9 +164,7 @@ impl CasperNet {
             if limit.is_null() {
                 return Err(err("cap_net_limit_init"));
             }
-            for (host, port) in resolvable {
-                let h = cstr(host)?;
-                let s = cstr(&port.to_string())?;
+            for (h, s) in &pairs {
                 cap_net_limit_name2addr(limit, h.as_ptr(), s.as_ptr());
             }
             for a in connect_addrs {
@@ -178,7 +183,8 @@ impl CasperNet {
             // `name2addr` is always present (the issuer); `connect` only when a fixed endpoint was declared.
             let ok = nvlist_exists(got, c"name2addr".as_ptr())
                 && (connect_addrs.is_empty() || nvlist_exists(got, c"connect".as_ptr()));
-            let mode_ok = nvlist_get_number(got, c"mode".as_ptr()) & mode == mode;
+            let mode_ok =
+                nvlist_exists_number(got, c"mode".as_ptr()) && nvlist_get_number(got, c"mode".as_ptr()) == mode;
             nvlist_destroy(got);
             if !ok || !mode_ok {
                 return Err(io::Error::other(

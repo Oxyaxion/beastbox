@@ -33,6 +33,33 @@ pub enum Net {
 }
 
 impl Net {
+    /// Opens the Casper `system.net` channel directly from the parsed configuration, **before** any tenant key,
+    /// OIDC client secret, data root, database or journal is opened — so the forked Casper process never inherits
+    /// secrets or file descriptors.
+    pub fn for_config(cfg: &crate::config::Config) -> crate::Result<Net> {
+        let mut resolvable: Vec<(String, u16)> = Vec::new();
+        let mut fixed: Vec<SocketAddr> = Vec::new();
+        let mut any = false;
+        for t in &cfg.tenants {
+            if let Some(o) = &t.oidc {
+                any = true;
+                let client = oidc::OidcClient::new(&o.issuer, &o.client_id, &o.backchannel_hosts)
+                    .map_err(|e| crate::Error::Config(format!("tenant {} [oidc]: {e}", t.name)))?;
+                resolvable.push((client.issuer.host.clone(), client.issuer.port));
+                resolvable.extend(client.backchannel_hosts().iter().cloned());
+                if let Some(a) = o.connect_addr {
+                    fixed.push(a);
+                }
+            }
+        }
+        if !any {
+            return Ok(Net::Direct);
+        }
+        let net = CasperNet::open(&resolvable, &fixed)
+            .map_err(|e| crate::Error::Config(format!("oidc: Casper channel: {e}")))?;
+        Ok(Net::Casper(Arc::new(net)))
+    }
+
     /// The channel the server needs: Casper (opened now, before `cap_enter()`) when at least one tenant has
     /// `[tenant.oidc]` — fail closed if the service or its limits cannot be had; direct otherwise (no OIDC,
     /// nothing to reach).
