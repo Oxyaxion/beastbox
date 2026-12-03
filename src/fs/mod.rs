@@ -387,11 +387,14 @@ fn read_id(fd: BorrowedFd<'_>) -> io::Result<Option<FileId>> {
 /// Reads at most `max` names of a folder (excluding `.` and `..`) from a descriptor, without consuming it.
 pub(super) fn read_dir_names(dir: BorrowedFd<'_>, max: usize) -> io::Result<Vec<CString>> {
     // fdopendir takes ownership of the descriptor: we give it a duplicate.
-    let dup = dir.try_clone_to_owned()?;
-    // SAFETY: `dup` is a valid folder descriptor whose ownership we hand over to fdopendir.
-    let dirp = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(dup)) };
+    let raw = std::os::fd::IntoRawFd::into_raw_fd(dir.try_clone_to_owned()?);
+    // SAFETY: `raw` is a valid folder descriptor whose ownership we hand over to fdopendir.
+    let dirp = unsafe { libc::fdopendir(raw) };
     if dirp.is_null() {
-        return Err(io::Error::last_os_error());
+        let e = io::Error::last_os_error();
+        // SAFETY: fdopendir failed, the descriptor still belongs to us.
+        unsafe { libc::close(raw) };
+        return Err(e);
     }
     // A duplicate shares the read position: start again from the beginning.
     // SAFETY: `dirp` is valid (non-null).

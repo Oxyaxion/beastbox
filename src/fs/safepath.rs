@@ -4,6 +4,7 @@ use unicode_normalization::UnicodeNormalization;
 
 const MAX_PATH: usize = 4096;
 const MAX_NAME: usize = 255;
+pub const MAX_DEPTH: usize = 64;
 
 /// Validated relative path, in NFC: non-empty components, no `.` or `..`, no NUL, no control character, no `\`,
 /// first component different from the reserved names (`.beastbox-tmp`, `.trash`).
@@ -22,7 +23,8 @@ impl SafePath {
             return Err(crate::Error::InvalidPath);
         }
         for (i, c) in s.split('/').enumerate() {
-            let bad = c.is_empty()
+            let bad = i >= MAX_DEPTH
+                || c.is_empty()
                 || c == "."
                 || c == ".."
                 || c.len() > MAX_NAME
@@ -37,6 +39,11 @@ impl SafePath {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Number of path components (at least 1).
+    pub fn depth(&self) -> usize {
+        self.0.bytes().filter(|&b| b == b'/').count() + 1
     }
 
     /// (optional parent folder, last component).
@@ -75,6 +82,11 @@ mod tests {
         }
         assert!(SafePath::new(&"a".repeat(256)).is_err());
         assert!(SafePath::new(&"a/".repeat(2100)).is_err());
+        // Depth bound: 64 components accepted, 65 refused.
+        let at = (0..64).map(|_| "a").collect::<Vec<_>>().join("/");
+        let over = (0..65).map(|_| "a").collect::<Vec<_>>().join("/");
+        assert_eq!(SafePath::new(&at).unwrap().depth(), 64);
+        assert!(SafePath::new(&over).is_err());
     }
 
     #[test]

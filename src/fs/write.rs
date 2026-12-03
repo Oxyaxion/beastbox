@@ -356,8 +356,9 @@ impl Root {
             return Ok(true);
         }
         // Source missing: error before touching the destination.
-        if !self.exists(from)? {
-            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        let src_meta = self.meta(Some(from))?;
+        if src_meta.is_dir && self.subtree_exceeds_depth(from, super::safepath::MAX_DEPTH.saturating_sub(to.depth()))? {
+            return Err(refused(Refused::IntoItself));
         }
         let replaced = self.exists(to)?;
         if replaced {
@@ -368,15 +369,54 @@ impl Root {
         }
         let (fp, fname) = from.split_parent();
         let (tp, tname) = to.split_parent();
+        let same_parent = fp == tp;
         let open = |p: Option<SafePath>| match p {
             Some(p) => self.open_subdir(&p),
             None => self.try_clone(),
         };
-        let (fdir, tdir) = (open(fp)?, open(tp)?);
+        let fdir = open(fp)?;
+        let tdir = if same_parent { fdir.try_clone()? } else { open(tp)? };
         renameat(fdir.fd.as_fd(), &cstr(fname)?, tdir.fd.as_fd(), &cstr(tname)?)?;
         fsync(tdir.fd.as_fd())?;
-        fsync(fdir.fd.as_fd())?;
+        if !same_parent {
+            fsync(fdir.fd.as_fd())?;
+        }
         Ok(replaced)
+    }
+
+    /// True if any entry inside folder `dir` sits more than `max_extra` levels below it (iterative, 1 open dir fd).
+    fn subtree_exceeds_depth(&self, dir: &SafePath, max_extra: usize) -> io::Result<bool> {
+        let mut stack = vec![(dir.clone(), 0usize)];
+        while let Some((cur, depth)) = stack.pop() {
+            let sub = self.open_subdir(&cur)?;
+            let names = super::read_dir_names(sub.fd.as_fd(), 100_000)?;
+            if !names.is_empty() && depth >= max_extra {
+                return Ok(true);
+            }
+            let mut next = Vec::new();
+            for n in names {
+                match openat(sub.fd.as_fd(), &n, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+                    Ok(_) => {
+                        if let Ok(s) = n.to_str()
+                            && let Ok(p) = SafePath::exact(format!("{}/{s}", cur.as_str()))
+                        {
+                            next.push((p, depth + 1));
+                        } else {
+                            return Ok(true);
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(libc::ENOTDIR | libc::ELOOP | libc::EMLINK | libc::ENOENT)
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            drop(sub);
+            stack.extend(next);
+        }
+        Ok(false)
     }
 
     /// Copies a file or a folder (recursively). Copies are new items: new
@@ -1486,6 +1526,36 @@ mod tests {
         let before = r.meta(Some(&sp("a"))).unwrap().dir_etag;
         r.renew_etags_lenient(Some(&sp("a/gone/deeper"))).unwrap();
         assert_ne!(r.meta(Some(&sp("a"))).unwrap().dir_etag, before);
+    }
+
+    #[test]
+    fn rename_refuses_exceeding_max_depth() {
+        let (d, r) = setup();
+        // Build `src` of total depth 35 (src + 34 subfolders) and `dst` of depth 30.
+        let mut p = String::from("src");
+        r.mkdir(&sp(&p)).unwrap();
+        for i in 0..34 {
+            p.push_str(&format!("/s{i}"));
+            r.mkdir(&sp(&p)).unwrap();
+        }
+        let mut q = String::from("dst");
+        r.mkdir(&sp(&q)).unwrap();
+        for i in 0..29 {
+            q.push_str(&format!("/d{i}"));
+            r.mkdir(&sp(&q)).unwrap();
+        }
+        // Moving `src` under `dst` (depth 30 + 35 = 65 > 64): refused before touching destination.
+        let too_deep = sp(&format!("{q}/moved"));
+        assert!(is(
+            &r.rename(&sp("src"), &too_deep, false, "alice").unwrap_err(),
+            Refused::IntoItself
+        ));
+        assert!(d.path().join("src").is_dir());
+        // Moving one level higher (depth 29 + 35 = 64 == MAX_DEPTH): accepted.
+        let (parent, _) = sp(&q).split_parent();
+        let exact = sp(&format!("{}/moved", parent.unwrap().as_str()));
+        r.rename(&sp("src"), &exact, false, "alice").unwrap();
+        assert!(!d.path().join("src").exists());
     }
 }
 

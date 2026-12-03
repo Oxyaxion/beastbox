@@ -37,26 +37,66 @@ fn text(fd: BorrowedFd<'_>, name: &CStr) -> Option<String> {
         .and_then(|v| String::from_utf8(v).ok())
 }
 
-/// Permanently deletes `name` in `dir`, recursively, never following a link (`openat` refuses links).
+/// Opens a chain of subdirectories below `base`, keeping only the leaf descriptor open.
+fn open_chain(base: BorrowedFd<'_>, parts: &[std::ffi::CString]) -> io::Result<std::os::fd::OwnedFd> {
+    let mut cur = base.try_clone_to_owned()?;
+    for p in parts {
+        cur = openat(cur.as_fd(), p, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    }
+    Ok(cur)
+}
+
+/// Permanently deletes `name` in `dir`, iteratively, never following a link (`openat` refuses links),
+/// with bounded open descriptors regardless of tree depth.
 fn remove_tree(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
-    match openat(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
-        Ok(sub) => {
-            loop {
-                let names = read_dir_names(sub.as_fd(), 1024)?;
-                if names.is_empty() {
-                    break;
-                }
-                for n in &names {
-                    remove_tree(sub.as_fd(), n)?;
-                }
-            }
-            unlinkat(dir, name, libc::AT_REMOVEDIR)
-        }
+    const FD_CACHE: usize = 32;
+    let top = match openat(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        Ok(sub) => sub,
         // File, link or special: remove the entry itself.
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP | libc::EMLINK)) => {
-            unlinkat(dir, name, 0)
+            return unlinkat(dir, name, 0);
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
+    };
+    let mut path: Vec<std::ffi::CString> = Vec::new();
+    let mut cache: Vec<std::os::fd::OwnedFd> = Vec::new();
+    let mut cur = top.try_clone()?;
+    loop {
+        let names = read_dir_names(cur.as_fd(), 1024)?;
+        if names.is_empty() {
+            drop(cur);
+            let Some(last) = path.pop() else {
+                drop(cache);
+                drop(top);
+                return unlinkat(dir, name, libc::AT_REMOVEDIR);
+            };
+            cur = if path.len() < cache.len() {
+                cache.pop().ok_or_else(|| io::Error::other("missing cached dir"))?
+            } else {
+                open_chain(top.as_fd(), &path)?
+            };
+            unlinkat(cur.as_fd(), &last, libc::AT_REMOVEDIR)?;
+            continue;
+        }
+        for n in names {
+            match unlinkat(cur.as_fd(), &n, 0) {
+                Ok(()) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
+                // Directory: descend iteratively (FreeBSD returns EPERM, POSIX also allows EISDIR).
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EPERM | libc::EISDIR)) => {
+                    let sub = openat(cur.as_fd(), &n, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+                    if path.len() < FD_CACHE {
+                        cache.push(cur);
+                    } else {
+                        drop(cur);
+                    }
+                    path.push(n);
+                    cur = sub;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -369,5 +409,36 @@ mod tests {
         let t = r.trash_list().unwrap()[0].deleted;
         assert!(t > hour_ago);
         assert_eq!(super::text(f.as_fd(), XATTR_TRASH_TIME), Some(t.to_string()));
+    }
+
+    /// Deep trees (> 64 levels, e.g. created outside the server or restored) are purged iteratively
+    /// without recursion or holding one directory descriptor per level.
+    #[test]
+    fn deep_tree_purge_is_iterative_and_bounded_fd() {
+        use std::os::fd::AsRawFd;
+        let (d, r) = setup();
+        // Build a 160-level nested directory via relative openat (bypasses PATH_MAX and SafePath).
+        let cur = d.path().join("deep");
+        std::fs::create_dir(&cur).unwrap();
+        let mut fd = std::fs::File::open(&cur).unwrap();
+        for i in 0..160u32 {
+            let name = std::ffi::CString::new(format!("d{i}")).unwrap();
+            let rc = unsafe { libc::mkdirat(fd.as_raw_fd(), name.as_ptr(), 0o700) };
+            assert_eq!(rc, 0, "mkdirat {i}");
+            let sub = super::super::openat(fd.as_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY, 0).unwrap();
+            if i % 40 == 0 {
+                let f = super::super::openat(sub.as_fd(), c"leaf.txt", libc::O_CREAT | libc::O_WRONLY, 0o600).unwrap();
+                drop(f);
+                let _ = unsafe { libc::symlinkat(c"/etc/passwd".as_ptr(), sub.as_raw_fd(), c"l".as_ptr()) };
+            }
+            fd = std::fs::File::from(sub);
+        }
+        drop(fd);
+        r.trash(&sp("deep"), "alice").unwrap();
+        assert!(!cur.exists());
+        let slot = r.trash_list().unwrap()[0].slot.clone();
+        r.trash_purge(&slot).unwrap();
+        assert!(r.trash_list().unwrap().is_empty());
+        assert!(std::path::Path::new("/etc/passwd").exists());
     }
 }
