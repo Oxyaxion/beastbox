@@ -9,5 +9,5 @@
       M10.15 11.55a.6.6 0 1 0 1.2 0 .6.6 0 1 0-1.2 0Z
       M12.65 11.55a.6.6 0 1 0 1.2 0 .6.6 0 1 0-1.2 0Z"/>
   </g>
-  <path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M3.6 13h16.8l-1.6 7.8H5.2z"/>
+  <rect fill="none" stroke="currentColor" stroke-width="1.6" x="4.2" y="13" width="15.6" height="8" rx="1.5"/>
 </svg>
