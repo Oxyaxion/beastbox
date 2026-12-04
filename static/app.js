@@ -129,8 +129,8 @@ const dnd = (() => {
     if (!fresh || !old) { location.assign(url); return; }
     old.replaceWith(fresh);
     $$("[data-arbre]", doc).forEach((t, i) => { const o = $$("[data-arbre]")[i]; if (o) o.replaceWith(t); });
-    // Links that carry the sort order (view switch, pager, page size) follow it.
-    [".entete-droite", ".pied"].forEach((s) => { const n = $(s, doc), o = $(s); if (n && o) o.replaceWith(n); });
+    // Links that carry the sort order (view switch, pager, page size) and the sidebar's starred folders follow it.
+    [".entete-droite", ".pied", "[data-favs]"].forEach((s) => { const n = $(s, doc), o = $(s); if (n && o) o.replaceWith(n); });
     wire(); counter();
   }
 
@@ -326,8 +326,22 @@ const dnd = (() => {
       // The server answers 303 towards the item's page: the listing does not need it.
       const r = await fetch("/web/favorite", { method: "POST", body, credentials: "same-origin", redirect: "manual" });
       if (!r.ok && r.type !== "opaqueredirect") throw new Error(tr("error ", "erreur ") + r.status);
-      b.setAttribute("aria-pressed", String(on));
-      b.textContent = on ? "★" : "☆";
+      if (dav) {
+        const details = row.dataset.details;
+        await refresh();
+        const moved = $$("[data-details]").find((x) => x.dataset.details === details);
+        const btn = moved && $("[data-etoile]", moved);
+        if (btn) btn.focus();
+      } else {
+        b.setAttribute("aria-pressed", String(on));
+        b.textContent = on ? "★" : "☆";
+        const p = await fetch(location.href, { credentials: "same-origin" });
+        if (p.ok) {
+          const doc = new DOMParser().parseFromString(await p.text(), "text/html");
+          const n = $("[data-favs]", doc), o = $("[data-favs]");
+          if (n && o) o.replaceWith(n);
+        }
+      }
     } catch (err) { fail(err); } finally { b.disabled = false; }
   });
 

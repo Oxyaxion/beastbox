@@ -970,6 +970,175 @@ async fn sort_by_type_in_both_views() {
     assert!(s != StatusCode::OK && !p.contains("a.jpg"));
 }
 
+/// Starred items are pinned at the top of their folder (starred folders, then starred files, then other folders, then
+/// other files) regardless of the active sort key and direction, before pagination; public shares ignore the owner's
+/// personal favorites; other users and tenants see nothing of them.
+#[tokio::test]
+async fn favorites_pinned_first_in_folder() {
+    let e = env();
+    let app = &e.app;
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    let c = [A, ("cookie", cookie.as_str())];
+    let root = e
+        .state
+        .registry
+        .by_name("alpha")
+        .unwrap()
+        .data_root()
+        .open_subdir(&SafePath::new("alice").unwrap())
+        .unwrap();
+    root.mkdir(&SafePath::new("F").unwrap()).unwrap();
+    let dir = disk(&e).join("F");
+    std::fs::create_dir_all(dir.join("a_dir")).unwrap();
+    std::fs::create_dir_all(dir.join("z_dir")).unwrap();
+    let make_file = |name: &str, len: usize, secs: u64| {
+        let p = dir.join(name);
+        std::fs::write(&p, vec![b'x'; len]).unwrap();
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    };
+    make_file("a.jpg", 10, 1_700_000_100);
+    make_file("b.pdf", 200, 1_700_000_050);
+    make_file("m.pdf", 100, 1_700_000_300);
+    make_file("z.txt", 50, 1_700_000_200);
+    for p in ["F%2Fz_dir", "F%2Fb.pdf", "F%2Fz.txt"] {
+        let (s, _, _) = call(app, "POST", "/web/favorite", &c, &format!("csrf={csrf}&path={p}&on=1")).await;
+        assert_eq!(s, StatusCode::SEE_OTHER);
+    }
+    for (f, tag) in [("a.jpg", "beta"), ("m.pdf", "alpha"), ("b.pdf", "zeta")] {
+        let body = format!("csrf={csrf}&path=F%2F{f}&op=add&tag={tag}");
+        assert_eq!(call(app, "POST", "/web/tags", &c, &body).await.0, StatusCode::SEE_OTHER);
+    }
+    let names = ["a_dir", "z_dir", "a.jpg", "b.pdf", "m.pdf", "z.txt"];
+    let order_in = |body: &str| {
+        let mut v: Vec<(usize, &str)> = names
+            .into_iter()
+            .map(|n| (body.find(&format!("data-name=\"{n}\"")).unwrap(), n))
+            .collect();
+        v.sort_unstable();
+        v.into_iter().map(|x| x.1).collect::<Vec<_>>()
+    };
+    let cases = [
+        ("name", 0, ["z_dir", "b.pdf", "z.txt", "a_dir", "a.jpg", "m.pdf"]),
+        ("name", 1, ["z_dir", "z.txt", "b.pdf", "a_dir", "m.pdf", "a.jpg"]),
+        ("size", 0, ["z_dir", "z.txt", "b.pdf", "a_dir", "a.jpg", "m.pdf"]),
+        ("size", 1, ["z_dir", "b.pdf", "z.txt", "a_dir", "m.pdf", "a.jpg"]),
+        ("date", 0, ["z_dir", "b.pdf", "z.txt", "a_dir", "a.jpg", "m.pdf"]),
+        ("date", 1, ["z_dir", "z.txt", "b.pdf", "a_dir", "m.pdf", "a.jpg"]),
+        ("type", 0, ["z_dir", "b.pdf", "z.txt", "a_dir", "a.jpg", "m.pdf"]),
+        ("type", 1, ["z_dir", "z.txt", "b.pdf", "a_dir", "m.pdf", "a.jpg"]),
+        ("tags", 0, ["z_dir", "b.pdf", "z.txt", "a_dir", "m.pdf", "a.jpg"]),
+        ("tags", 1, ["z_dir", "b.pdf", "z.txt", "a_dir", "a.jpg", "m.pdf"]),
+    ];
+    for view in ["", "&view=grid"] {
+        for (sort, desc, want) in cases {
+            let url = format!("/web/files/F/?sort={sort}&desc={desc}{view}");
+            let (s, _, body) = call(app, "GET", &url, &c, "").await;
+            assert_eq!(s, StatusCode::OK, "{url}");
+            assert_eq!(order_in(&body), want, "{url}");
+        }
+    }
+    // Pagination + `?voir=`: a starred file at the end of the alphabet moves to page 1 and pushes f19.txt to page 2.
+    let pag = disk(&e).join("Pag");
+    std::fs::create_dir_all(&pag).unwrap();
+    for i in 0..25 {
+        std::fs::write(pag.join(format!("f{i:02}.txt")), b"x").unwrap();
+    }
+    let (s, _, _) = call(
+        app,
+        "POST",
+        "/web/favorite",
+        &c,
+        &format!("csrf={csrf}&path=Pag%2Ff24.txt&on=1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (_, _, p1) = call(app, "GET", "/web/files/Pag/?n=20", &c, "").await;
+    let pos_24 = p1.find("data-name=\"f24.txt\"").expect("f24.txt on page 1");
+    let pos_00 = p1.find("data-name=\"f00.txt\"").expect("f00.txt on page 1");
+    assert!(pos_24 < pos_00, "starred f24.txt comes first");
+    assert!(!p1.contains("data-name=\"f19.txt\""), "f19.txt pushed to page 2");
+    let (_, _, voir_fav) = call(app, "GET", "/web/files/Pag/?n=20&voir=f24.txt", &c, "").await;
+    assert!(voir_fav.contains("Page 1 of 2") && voir_fav.contains("id=\"vise\""));
+    let (_, _, voir_pushed) = call(app, "GET", "/web/files/Pag/?n=20&voir=f19.txt", &c, "").await;
+    assert!(voir_pushed.contains("Page 2 of 2") && voir_pushed.contains("id=\"vise\""));
+    // Public share link: never reflects the owner's personal favorites.
+    let tok = make_share(&e, &cookie, &csrf, "F", "&perms=read").await;
+    let (s, _, pub_body) = call(app, "GET", &format!("/s/{tok}"), &[A], "").await;
+    assert_eq!(s, StatusCode::OK);
+    let pa = pub_body.find(">a_dir<").unwrap();
+    let pz = pub_body.find(">z_dir<").unwrap();
+    let pb = pub_body.find(">b.pdf<").unwrap();
+    assert!(
+        pa < pz && pz < pb,
+        "public share stays alphabetical: folders then files"
+    );
+    // Other user (bob on alpha) and other tenant (alice on beta) see nothing of it.
+    let t = e.state.registry.by_name("alpha").unwrap();
+    let bh = auth::hash_password("pw-de-bob-123").unwrap();
+    e.state.db.user_add(&t, "bob", &bh, false).unwrap();
+    std::fs::create_dir(e.a_root.path().join("bob")).unwrap();
+    let (s, h, _) = call(app, "POST", "/login", &[A], "user=bob&password=pw-de-bob-123").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let bob_cookie = h["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let (s, _, p) = call(app, "GET", "/web/files/F/", &[A, ("cookie", bob_cookie.as_str())], "").await;
+    assert!(s != StatusCode::OK && !p.contains("z_dir"));
+    let (bc, _) = login(&e, B, "pw-alice").await;
+    let (s, _, p) = call(app, "GET", "/web/files/F/", &[B, ("cookie", bc.as_str())], "").await;
+    assert!(s != StatusCode::OK && !p.contains("z_dir"));
+}
+
+/// Visual separation (1B): favorite rows and cards carry `data-fav`; in grid view `<hr class="grille-sep">` appears
+/// only when a page contains both favorites and non-favorites (never for zero favorites or all favorites).
+#[tokio::test]
+async fn favorites_visual_markers_list_and_grid() {
+    let e = env();
+    let app = &e.app;
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    let c = [A, ("cookie", cookie.as_str())];
+    for folder in ["Mix", "NoneFav", "AllFav"] {
+        let d = disk(&e).join(folder);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), b"a").unwrap();
+        std::fs::write(d.join("b.txt"), b"b").unwrap();
+    }
+    for p in ["Mix%2Fb.txt", "AllFav%2Fa.txt", "AllFav%2Fb.txt"] {
+        let (s, _, _) = call(app, "POST", "/web/favorite", &c, &format!("csrf={csrf}&path={p}&on=1")).await;
+        assert_eq!(s, StatusCode::SEE_OTHER);
+    }
+    // Mixed folder: list has data-fav only on b.txt; grid splits with one <hr class="grille-sep">.
+    let (_, _, list_mix) = call(app, "GET", "/web/files/Mix/?view=list", &c, "").await;
+    assert_eq!(list_mix.matches(" data-fav>").count(), 1);
+    let (_, _, grid_mix) = call(app, "GET", "/web/files/Mix/?view=grid", &c, "").await;
+    assert!(grid_mix.contains("<div class=\"grille-wrap\" data-contenu>"));
+    assert_eq!(grid_mix.matches("<hr class=\"grille-sep\">").count(), 1);
+    assert_eq!(grid_mix.matches(" data-fav>").count(), 1);
+    let sep = grid_mix.find("<hr class=\"grille-sep\">").unwrap();
+    let pos_b = grid_mix.find("data-name=\"b.txt\"").unwrap();
+    let pos_a = grid_mix.find("data-name=\"a.txt\"").unwrap();
+    assert!(
+        pos_b < sep && sep < pos_a,
+        "separator sits between favorites and non-favorites"
+    );
+    // No favorites: no data-fav, no grid separator.
+    let (_, _, list_none) = call(app, "GET", "/web/files/NoneFav/?view=list", &c, "").await;
+    assert_eq!(list_none.matches(" data-fav>").count(), 0);
+    let (_, _, grid_none) = call(app, "GET", "/web/files/NoneFav/?view=grid", &c, "").await;
+    assert_eq!(grid_none.matches("<hr class=\"grille-sep\">").count(), 0);
+    assert_eq!(grid_none.matches(" data-fav>").count(), 0);
+    // All favorites: data-fav on every entry, no grid separator.
+    let (_, _, list_all) = call(app, "GET", "/web/files/AllFav/?view=list", &c, "").await;
+    assert_eq!(list_all.matches(" data-fav>").count(), 2);
+    let (_, _, grid_all) = call(app, "GET", "/web/files/AllFav/?view=grid", &c, "").await;
+    assert_eq!(grid_all.matches("<hr class=\"grille-sep\">").count(), 0);
+    assert_eq!(grid_all.matches(" data-fav>").count(), 2);
+}
+
 /// Hidden files (name starting with `.`): left out by default from the list, the grid, the counts and the tree (page,
 /// lazy branches); `?hidden=1` shows them and is remembered (cookie), `?hidden=0` hides them again, any other value is
 /// ignored; an item named by `?voir=` and a hidden folder opened by its address are still shown; the other tenant's
@@ -1717,7 +1886,7 @@ proptest::proptest! {
     ) {
         use super::{SortKey, order};
         use std::cmp::Ordering::{Greater, Less};
-        let k = |name, is_dir| SortKey { is_dir, name, size: 0, mtime: 0, tags: &[] };
+        let k = |name, is_dir| SortKey { favorite: false, is_dir, name, size: 0, mtime: 0, tags: &[] };
         let (x, y) = (k(a.as_str(), ad), k(b.as_str(), bd));
         let o = order("type", desc, &x, &y);
         proptest::prop_assert_eq!(o, order("type", desc, &y, &x).reverse());
@@ -1725,6 +1894,30 @@ proptest::proptest! {
             proptest::prop_assert_eq!(o, if ad { Less } else { Greater });
         } else if !ad && super::type_key(&a, false) != super::type_key(&b, false) {
             proptest::prop_assert_eq!(o, order("type", !desc, &x, &y).reverse());
+        }
+    }
+
+    /// Pinning favorites first is a total order across every sort key and direction: favorites always precede
+    /// non-favorites, and within each group folders always precede files.
+    #[test]
+    fn favorite_order_is_total(
+        sort in proptest::sample::select(vec!["name", "size", "date", "type", "tags"]),
+        a in "[A-Za-z]{1,4}(\\.(jpg|pdf|txt))?", af: bool, ad: bool, asz: u64, am: i64, atag in proptest::option::of("[a-z]{1,3}"),
+        b in "[A-Za-z]{1,4}(\\.(jpg|pdf|txt))?", bf: bool, bd: bool, bsz: u64, bm: i64, btag in proptest::option::of("[a-z]{1,3}"),
+        desc: bool,
+    ) {
+        use super::{SortKey, order};
+        use std::cmp::Ordering::{Greater, Less};
+        let at: Vec<String> = atag.into_iter().collect();
+        let bt: Vec<String> = btag.into_iter().collect();
+        let x = SortKey { favorite: af, is_dir: ad, name: a.as_str(), size: asz, mtime: am, tags: &at };
+        let y = SortKey { favorite: bf, is_dir: bd, name: b.as_str(), size: bsz, mtime: bm, tags: &bt };
+        let o = order(sort, desc, &x, &y);
+        proptest::prop_assert_eq!(o, order(sort, desc, &y, &x).reverse());
+        if af != bf {
+            proptest::prop_assert_eq!(o, if af { Less } else { Greater });
+        } else if ad != bd {
+            proptest::prop_assert_eq!(o, if ad { Less } else { Greater });
         }
     }
 }

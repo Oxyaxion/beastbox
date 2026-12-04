@@ -167,7 +167,7 @@ if [ "$long" = "--long" ]; then
         copy_names_are_new_and_legal alice_never_touches_bob weakness_is_monotonic must_change_follows_who_set_the_password \
         second_step_model a_code_is_accepted_once ip_key_is_the_64 constant_time_eq_is_equality \
         unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
-        accounts_model hiding_removes_exactly_the_hidden type_order_is_total looks_text_holds \
+        accounts_model hiding_removes_exactly_the_hidden type_order_is_total favorite_order_is_total looks_text_holds \
         move_takes_the_first_free_name other_site_rule
     step "fuzz: http 10 minutes on 3 workers, the others 60 s each"
     # The whole HTTP surface is slow per input (router, SQLite, disk): 10 minutes on 3 workers (TESTING.md); the

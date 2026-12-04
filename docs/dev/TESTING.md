@@ -37,7 +37,7 @@ PROPTEST_CASES=3000 cargo test --lib -- _the_model alpha_never_touches_beta logi
   copy_names_are_new_and_legal alice_never_touches_bob weakness_is_monotonic must_change_follows_who_set_the_password \
   second_step_model a_code_is_accepted_once ip_key_is_the_64 constant_time_eq_is_equality \
   unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
-  accounts_model hiding_removes_exactly_the_hidden type_order_is_total looks_text_holds \
+  accounts_model hiding_removes_exactly_the_hidden type_order_is_total favorite_order_is_total looks_text_holds \
   move_takes_the_first_free_name other_site_rule   # long property runs, before a release
 cargo +nightly fuzz run http -- -timeout=10 -max_total_time=600 -jobs=3 -workers=3
 cargo +nightly fuzz cmin http                      # then put back the regress-* inputs cmin dropped

@@ -51,9 +51,11 @@
   <input type="hidden" name="csrf" value="{{ nav.csrf }}"><input type="hidden" name="dir" value="{{ dir }}">
 
   {% if grid %}
-  <ul class="grille-fichiers" data-contenu>
+  <div class="grille-wrap" data-contenu>
+  <ul class="grille-fichiers">
   {% for r in rows %}
-    <li class="carte-fichier{% if r.target %} vise{% endif %}"{% if r.target %} id="vise"{% endif %} draggable="true" data-dav="{{ r.dav }}" data-name="{{ r.name }}" data-details="{{ r.details }}"{% if r.is_dir %} data-dir{% endif %}>
+    {% if fav_split > 0 && loop.index0 == fav_split %}</ul><hr class="grille-sep"><ul class="grille-fichiers">{% endif %}
+    <li class="carte-fichier{% if r.target %} vise{% endif %}"{% if r.target %} id="vise"{% endif %} draggable="true" data-dav="{{ r.dav }}" data-name="{{ r.name }}" data-details="{{ r.details }}"{% if r.is_dir %} data-dir{% endif %}{% if r.favorite %} data-fav{% endif %}>
       <label class="coche"><input type="checkbox" name="item" value="{{ r.name }}"><span class="invisible">{{ lang.t("Select") }} {{ r.name }}</span></label>
       <button type="button" class="etoile js" data-etoile aria-pressed="{% if r.favorite %}true{% else %}false{% endif %}" title="{{ lang.t("Star") }}" aria-label="{{ lang.t("Star") }} {{ r.name }}">{% if r.favorite %}★{% else %}☆{% endif %}</button>
       <a href="{{ r.url }}"{% if r.previewable %} data-preview{% endif %}>
@@ -64,6 +66,7 @@
     </li>
   {% endfor %}
   </ul>
+  </div>
   {% else %}
   <table class="liste" data-contenu>
     <caption class="invisible">{{ lang.t("Folder contents") }}</caption>
@@ -76,7 +79,7 @@
     </tr></thead>
     <tbody>
     {% for r in rows %}
-    <tr{% if r.target %} id="vise" class="vise"{% endif %} draggable="true" data-dav="{{ r.dav }}" data-name="{{ r.name }}" data-details="{{ r.details }}"{% if r.is_dir %} data-dir{% endif %}>
+    <tr{% if r.target %} id="vise" class="vise"{% endif %} draggable="true" data-dav="{{ r.dav }}" data-name="{{ r.name }}" data-details="{{ r.details }}"{% if r.is_dir %} data-dir{% endif %}{% if r.favorite %} data-fav{% endif %}>
       <td><input type="checkbox" name="item" value="{{ r.name }}" aria-label="{{ lang.t("Select") }} {{ r.name }}"></td>
       <td class="nom"><div class="cellule"><img class="icone" src="/static/icons/{{ r.icon }}.svg" alt=""><span class="nom-lieu"><span class="nom-ligne"><a href="{{ r.url }}" title="{{ r.name }}">{{ r.name }}</a><button type="button" class="etoile js" data-etoile aria-pressed="{% if r.favorite %}true{% else %}false{% endif %}" title="{{ lang.t("Star") }}" aria-label="{{ lang.t("Star") }} {{ r.name }}">{% if r.favorite %}★{% else %}☆{% endif %}</button></span><span class="lieu tel-seul">{% if r.is_dir %}{{ lang.t("Folder") }}{% else %}{{ r.size }}{% endif %} · <time>{{ r.date }}</time></span></span></div></td>
       <td class="num">{{ r.size }}</td>

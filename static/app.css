@@ -9,6 +9,8 @@
   --alerte-fond: light-dark(#fbeae8, #3a1f1c);
   --dock-alerte: light-dark(#ff9a8f, #a3261c); --info: var(--accent); --info-fond: var(--accent-fond);
   --rayon: 6px; --ombre: 0 1px 2px light-dark(rgb(20 30 25 / 6%), transparent);
+  --fav-fond: light-dark(rgb(201 144 0 / 7%), rgb(201 144 0 / 8%));
+  --fav-sep: light-dark(rgb(201 144 0 / 35%), rgb(201 144 0 / 40%));
 }
 /* Themes (Account page; data-theme and data-mode set by theme.js). Each color is a light-dark() pair: the mode
    (light by default and without JavaScript, dark, or like the system) only picks color-scheme. Blanc is the default
@@ -184,6 +186,9 @@ input[type="checkbox"], input[type="radio"] { width: 1rem; height: 1rem; margin:
 .sens { margin-left: .3rem; }
 /* Checkbox column only (Favorites has none: its first column is the name, left-aligned) */
 .liste th:first-child:has(input), .liste td:first-child:has(input) { padding-right: 0; text-align: center; }
+/* Pinned favorites at the top of a folder: subtle tint + divider before the rest; hover and selection keep priority. */
+.liste tbody tr[data-fav] { background: var(--fav-fond); }
+.liste tbody tr[data-fav]:has(+ tr:not([data-fav])) td { border-bottom: 2px solid var(--fav-sep); }
 .liste tbody tr:hover, .liste tbody tr:focus-within { background: var(--survol); }
 .liste tbody tr:has(input[name="item"]:checked) { background: var(--accent-fond); }
 .liste tr.cible td { background: var(--accent-fond); box-shadow: inset 0 0 0 1px var(--accent); }
@@ -445,8 +450,11 @@ body.invite main { flex: 1; width: 100%; max-width: 46rem; box-sizing: border-bo
 .pied-invite .marque { width: 1rem; height: 1rem; vertical-align: -.2rem; margin-right: .35rem; }
 
 /* Grid */
+.grille-wrap { display: flex; flex-direction: column; gap: 1rem; }
+.grille-sep { border: 0; border-top: 2px solid var(--fav-sep); margin: 0; }
 .grille-fichiers { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: .75rem; }
 .carte-fichier { position: relative; background: var(--surface); border: 1px solid var(--bord); border-radius: var(--rayon); overflow: hidden; }
+.carte-fichier[data-fav] { border-color: var(--fav-sep); background: color-mix(in srgb, var(--surface) 92%, #c99000); }
 .carte-fichier:hover { border-color: var(--doux); }
 .carte-fichier:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 .carte-fichier.cible { outline: 2px dashed var(--accent); }

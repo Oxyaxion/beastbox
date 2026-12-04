@@ -703,8 +703,8 @@ pub(crate) struct Listing {
     pub folders: Vec<String>,
 }
 
-/// Reads a folder (at most `LIST_MAX` entries), sorts it (folders first), keeps page `page` of `per` entries, or the
-/// page holding the entry named `find` if there is one.
+/// Reads a folder (at most `LIST_MAX` entries), sorts it (favorites first when `labels` is true, then folders first),
+/// keeps page `page` of `per` entries, or the page holding the entry named `find` if there is one.
 /// Sorting by tags: the tags of the whole folder are read (otherwise only those of the page); untagged last.
 /// `show_hidden` false: names starting with `.` are left out (counts and tree included), unless `find` is one.
 /// Blocking.
@@ -751,8 +751,8 @@ pub(crate) fn list(
         order(
             sort,
             desc,
-            &SortKey::of(&a.0, &a.1, &a.3),
-            &SortKey::of(&b.0, &b.1, &b.3),
+            &SortKey::of(&a.0, &a.1, &a.3, labels && a.1.favorite),
+            &SortKey::of(&b.0, &b.1, &b.3, labels && b.1.favorite),
         )
     });
     let per = per.max(1);
@@ -767,11 +767,13 @@ pub(crate) fn list(
         .skip(page.saturating_mul(per))
         .take(per)
         .map(|(name, meta, l, _)| {
-            let (tags, favorite) = match l {
-                Some(l) => l,
-                None if labels => read_labels(&name),
-                None => (Vec::new(), false),
+            let tags = match l {
+                Some((t, _)) => t,
+                None if labels => read_labels(&name).0,
+                None => Vec::new(),
             };
+            // Reuse `meta.favorite` from `read_dir` so `Entry.favorite` matches the sort order (no TOCTOU skew).
+            let favorite = labels && meta.favorite;
             Entry {
                 name,
                 meta,
@@ -797,6 +799,7 @@ pub(crate) fn is_hidden(name: &str) -> bool {
 
 /// What a row is sorted by (folder, favorite); `tags`: lowercase and sorted, empty if not sorting by tags.
 pub(crate) struct SortKey<'a> {
+    pub favorite: bool,
     pub is_dir: bool,
     pub name: &'a str,
     pub size: u64,
@@ -805,8 +808,9 @@ pub(crate) struct SortKey<'a> {
 }
 
 impl<'a> SortKey<'a> {
-    fn of(name: &'a str, m: &Meta, tags: &'a [String]) -> Self {
+    fn of(name: &'a str, m: &Meta, tags: &'a [String], favorite: bool) -> Self {
         SortKey {
+            favorite,
             is_dir: m.is_dir,
             name,
             size: m.size,
@@ -817,6 +821,7 @@ impl<'a> SortKey<'a> {
 
     fn hit(h: &'a crate::index::Hit, tags: &'a [String]) -> Self {
         SortKey {
+            favorite: h.favorite,
             is_dir: h.is_dir,
             name: &h.name,
             size: h.size,
@@ -837,8 +842,8 @@ fn sort_param(q: &Uri) -> &'static str {
     }
 }
 
-/// List order: folders first, then the chosen column in the chosen direction; untagged always last
-/// when sorting by tags; on a tie, by name.
+/// List order: favorites first, then folders first, then the chosen column in the chosen direction; untagged always
+/// last when sorting by tags; on a tie, by name.
 pub(crate) fn order(sort: &str, desc: bool, a: &SortKey<'_>, b: &SortKey<'_>) -> std::cmp::Ordering {
     let name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
     let o = match sort {
@@ -853,8 +858,9 @@ pub(crate) fn order(sort: &str, desc: bool, a: &SortKey<'_>, b: &SortKey<'_>) ->
     } else {
         std::cmp::Ordering::Equal
     };
-    b.is_dir
-        .cmp(&a.is_dir)
+    b.favorite
+        .cmp(&a.favorite)
+        .then(b.is_dir.cmp(&a.is_dir))
         .then(untagged_last)
         .then(if desc { o.reverse() } else { o })
         .then_with(name)
@@ -1000,6 +1006,8 @@ struct FilesPage {
     zip: String,
     details: String,
     rows: Vec<Row>,
+    /// Index where the grid splits favorites from non-favorites (0 when no split is needed).
+    fav_split: usize,
     truncated: bool,
     heads: Vec<SortHead>,
     /// "Sort" menu: keys, then directions.
@@ -1258,6 +1266,12 @@ async fn files_at(
     let last = (first + rows.len()).saturating_sub(1).max(first);
     let notice = bulk_notice(lang, &q);
     let (sort_keys, sort_dirs) = sort_menu(lang, sort, desc, &format!("{view}{n}"));
+    let fav_count = rows.iter().filter(|r| r.favorite).count();
+    let fav_split = if fav_count > 0 && fav_count < rows.len() {
+        fav_count
+    } else {
+        0
+    };
     let page = FilesPage {
         title: path
             .as_ref()
@@ -1271,6 +1285,7 @@ async fn files_at(
         zip: format!("/web/zip/{here}"),
         details: format!("/web/view/{here}"),
         rows,
+        fav_split,
         truncated,
         heads: sort_heads(lang, sort, desc, &format!("{view}{n}")),
         sort_keys,
