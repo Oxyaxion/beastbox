@@ -218,12 +218,12 @@ ci() {
         vssh 'mkdir -p ~/beastbox/target && cat > ~/beastbox/target/changes.diff'
     started=$(date +%s)
     status=0
-    # A hang must fail the run, not freeze it until morning (BEASTBOX_CI_TIMEOUT, default 8 h).
-    timeout "${BEASTBOX_CI_TIMEOUT:-8h}" ssh -q -p "$PORT" -i "$D/id_ed25519" -o IdentitiesOnly=yes \
+    # A hang must fail the run, not freeze it until morning (BEASTBOX_CI_TIMEOUT, default 11 h: the mutants of a large diff take about 6 h).
+    timeout "${BEASTBOX_CI_TIMEOUT:-11h}" ssh -q -p "$PORT" -i "$D/id_ed25519" -o IdentitiesOnly=yes \
         -o UserKnownHostsFile="$D/known_hosts" \
         dev@127.0.0.1 "$ENV && BEASTBOX_COMMIT=$commit BEASTBOX_RAM_TARGET=/ram/target BEASTBOX_MUTANTS_JOBS=$jobs scripts/check.sh $long" ||
         status=$?
-    [ "$status" != 124 ] || echo "check.sh $long: stopped after ${BEASTBOX_CI_TIMEOUT:-8h} (timeout)"
+    [ "$status" != 124 ] || echo "check.sh $long: stopped after ${BEASTBOX_CI_TIMEOUT:-11h} (timeout)"
     echo "check.sh $long: exit $status after $(( ($(date +%s) - started) / 60 )) min"
     top=$(git rev-parse --show-toplevel)
     rm -rf "$top/target/ci"
