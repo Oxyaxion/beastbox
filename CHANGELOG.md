@@ -4,7 +4,7 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
-## 0.17.0 — 2026-12-03
+## 0.17.0 — 2026-12-04
 
 ### Before upgrading
 - **Database migration** (three indexes), applied at the first start. A copy is written first, next to the database
