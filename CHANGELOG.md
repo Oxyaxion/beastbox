@@ -4,6 +4,24 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## 0.17.1 — 2026-12-05
+
+### Changed
+- **Starred items pinned first in folder listings**: starred folders, then starred files, now appear at the very top of
+  their folder before other folders and files, regardless of the active sort key or direction and before pagination.
+  Public share links ignore the owner's personal stars.
+- **Visual separation in list and grid views**: pinned rows and cards carry a light golden tint and a golden divider
+  between favorites and the rest of the folder (omitted when all or no items are starred).
+- **Instant reorder on star toggle**: clicking the star button in a folder listing immediately re-sorts the listing,
+  refreshes the sidebar's starred folders, and restores keyboard focus to the moved item; `/web/favorites` keeps the
+  in-place toggle for easy undo while refreshing the sidebar.
+
+### Tests
+- Property test (`favorite_order_is_total`) for total ordering with favorites across all sort keys and directions.
+- End-to-end tests (`favorites_pinned_first_in_folder`, `favorites_visual_markers_list_and_grid`) covering all sort
+  keys/directions, list and grid views, pagination and `?voir=`, public share isolation, cross-user and cross-tenant
+  isolation, and separator boundary states; JS behavioral tests (`tests/js/star.test.mjs`).
+
 ## 0.17.0 — 2026-12-04
 
 ### Before upgrading
