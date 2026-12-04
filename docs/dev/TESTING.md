@@ -85,7 +85,7 @@ a previous run left behind.
   CLI datasets beside them; the builds and the mutants' copies (the whole project rebuilt per copy: gigabytes) in
   `/ram`, a ZFS pool in RAM of fixed size (10 GiB), so they never reach the workstation's SSD and cannot grow past it.
   The ZFS cache of the VM is capped at 1 GiB; `ztest/tmp` has `sync=disabled` (an fsync once hung in the VM; no test
-  checks durability across a power loss). A run that hangs fails after `BEASTBOX_CI_TIMEOUT` (8 h). The price: the dependencies are rebuilt at each CI run (the dev VM,
+  checks durability across a power loss). A run that hangs fails after `BEASTBOX_CI_TIMEOUT` (11 h). The price: the dependencies are rebuilt at each CI run (the dev VM,
   `up`/`test`, keeps its builds while it is up).
 - **litmus** runs against a server of the code under test, started by `check.sh --long` itself (`localhost:18080`).
 - **Size**: 8 cores, 14 GiB of RAM by default; more for a long night run (`BEASTBOX_VM_CPUS`, `BEASTBOX_VM_MEM`,

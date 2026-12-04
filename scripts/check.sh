@@ -32,7 +32,9 @@ mutation_step() {
             cargo mutants --in-diff target/changes.diff --exclude-re 'fuzz(::|_)' "$@" || s=$?
         [ "$s" != 124 ] || { echo "mutants: stopped after ${BEASTBOX_MUTANTS_TIMEOUT:-8h} (timeout)"; exit 1; }
     }
-    mutants -e src/web/mod.rs -e src/web/render.rs -e src/main.rs -j "${BEASTBOX_MUTANTS_JOBS:-2}" \
+    # 150 s per mutant (the automatic 5x baseline gave 305 s): the slowest normal one takes about 95 s, and a timeout
+    # counts as caught, so a long wait gains nothing (0.17.0: 11 timeouts, about an hour of the run).
+    mutants -e src/web/mod.rs -e src/web/render.rs -e src/main.rs -j "${BEASTBOX_MUTANTS_JOBS:-2}" --timeout 150 \
         -o target/mutants-release -- --lib
     # The binary is held by its own tests and tests/cli.rs (one at a time: they share the CI datasets).
     mutants -f src/main.rs -j 1 -o target/mutants-cli -- --bins --test cli
