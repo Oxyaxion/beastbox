@@ -877,7 +877,9 @@ mod tests {
             until,
         };
         let u = UsedFlows::default();
+        assert!(!u.is_used(&f("a", 100)));
         assert!(u.first_use(&f("a", 100), 10));
+        assert!(u.is_used(&f("a", 100)) && !u.is_used(&f("b", 100)));
         assert!(!u.first_use(&f("a", 100), 11));
         assert!(u.first_use(&f("b", 100), 11));
         let full = UsedFlows::default();

@@ -1157,6 +1157,9 @@ mod tests {
         let f = ix.search("bob", &root, &Query::parse("txt")).unwrap();
         assert_eq!((f.hits.len(), f.more, f.incomplete), (LIMIT, true, false));
         assert_eq!(ix.entries(), LIMIT + 10);
+        ix.sweep(Duration::from_secs(3600)); // used just now: kept
+        assert_eq!(ix.entries(), LIMIT + 10);
+        assert!(ix.users().get("bob").unwrap().ix.read().unwrap().is_some());
         ix.sweep(Duration::ZERO);
         assert_eq!(ix.entries(), 0);
         // Cap: incomplete index flagged, no growth beyond it.
@@ -1171,6 +1174,83 @@ mod tests {
         assert!(f.hits.is_empty() && f.incomplete);
         small.refresh(&root, &[None]).unwrap();
         assert_eq!(small.entries, 5);
+    }
+
+    /// A search on an up-to-date index takes the read lock only: it never waits for another search.
+    #[test]
+    fn searches_share_the_index() {
+        let (_t, root) = tree();
+        root.atomic_write(&sp("a.txt"), &mut &b"x"[..]).unwrap();
+        let ix = Arc::new(Indexes::default());
+        ix.search("alice", &root, &Query::parse("a")).unwrap();
+        let slot = ix.slot("alice");
+        let reading = slot.ix.read().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ix2 = ix.clone();
+        std::thread::spawn(move || {
+            let n = ix2.search("alice", &root, &Query::parse("a")).map(|f| f.hits.len());
+            let _ = tx.send(n.ok());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Some(1)));
+        drop(reading);
+    }
+
+    /// The slot of the subfolder `name` of the folder `slot`.
+    fn sub_slot(ui: &UserIndex, slot: u32, name: &str) -> u32 {
+        let d = &ui.dirs[slot as usize];
+        d.entries.iter().find(|e| &*e.name == name).unwrap().dir
+    }
+
+    /// Rereading a folder takes its known subfolders over (same slot), also moved within the batch; a subfolder whose
+    /// old parent is not reread yet is indexed anew, the old place keeping its own.
+    #[test]
+    fn refresh_takes_known_subfolders_over() {
+        let (_t, root) = tree();
+        for p in ["A", "B", "A/x", "A/x/in"] {
+            root.mkdir(&sp(p)).unwrap();
+        }
+        let mut ui = UserIndex::build(&root, 1000).unwrap();
+        let (a, b) = (sub_slot(&ui, 0, "A"), sub_slot(&ui, 0, "B"));
+        let x = sub_slot(&ui, a, "x");
+        ui.refresh(&root, &[None]).unwrap();
+        ui.refresh(&root, &[Some(&sp("A"))]).unwrap();
+        assert_eq!(
+            (sub_slot(&ui, 0, "A"), sub_slot(&ui, 0, "B"), sub_slot(&ui, a, "x")),
+            (a, b, x)
+        );
+        // Moved within the batch: taken over.
+        root.rename(&sp("A/x"), &sp("B/x"), false, "alice").unwrap();
+        ui.refresh(&root, &[Some(&sp("A")), Some(&sp("B"))]).unwrap();
+        assert_eq!((sub_slot(&ui, b, "x"), ui.dirs[x as usize].parent), (x, b));
+        // Moved back, only the new parent reread.
+        root.rename(&sp("B/x"), &sp("A/x"), false, "alice").unwrap();
+        ui.refresh(&root, &[Some(&sp("A"))]).unwrap();
+        assert_ne!(sub_slot(&ui, a, "x"), x);
+        assert_eq!(ui.dirs[x as usize].parent, b);
+        assert_eq!(ui.entries, 2 + 2 + 2);
+    }
+
+    /// An unreadable subfolder is kept, empty, and the rest is indexed; the folder asked for itself is an error.
+    #[test]
+    fn unreadable_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, root) = tree();
+        root.mkdir(&sp("closed")).unwrap();
+        root.atomic_write(&sp("closed/in.txt"), &mut &b"x"[..]).unwrap();
+        root.atomic_write(&sp("out.txt"), &mut &b"x"[..]).unwrap();
+        // Readable but not searchable: its names are listed, its entries cannot be opened.
+        let mode = |m| std::fs::set_permissions(t.path().join("closed"), PermissionsExt::from_mode(m)).unwrap();
+        mode(0o400);
+        let built = UserIndex::build(&root, 1000);
+        let again = built.map(|mut ui| {
+            let found = names(&ui.search(&Query::parse("txt"))).join(" ");
+            (found, ui.refresh(&root, &[Some(&sp("closed"))]).is_err())
+        });
+        mode(0o700);
+        assert_eq!(again.unwrap(), ("out.txt".to_owned(), true));
+        // Folder gone: an error too, never an empty index.
+        let mut ui = UserIndex::build(&root, 1000).unwrap();
+        assert!(ui.fill(&root, 0, Some(&sp("gone")), &[], &mut Vec::new()).is_err());
     }
 
     /// Regression: `search` (rebuilding under `slot.ix` then reading `users`) and `sweep` (iterating `users` then
@@ -1222,7 +1302,9 @@ mod tests {
         let mut ui = UserIndex::build(&root, 10_000).unwrap();
         assert!(ui.by_id.len() >= 41);
         let chain_slot = ui.dirs[0].entries.iter().find(|e| &*e.name == "chain").unwrap().dir;
+        let before = ui.entries;
         ui.free_tree(chain_slot);
+        assert_eq!(ui.entries, before - 40, "the chain's entries are counted out");
         assert!(ui.by_id.values().all(|&s| ui.dirs[s as usize].live));
         assert_eq!(ui.by_id.len(), 1); // only "d" left
     }

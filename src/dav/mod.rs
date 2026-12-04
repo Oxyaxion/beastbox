@@ -880,6 +880,12 @@ mod model;
 mod tests {
     use super::*;
 
+    /// Written down: the tests only used it symbolically.
+    #[test]
+    fn get_chunk_is_256_kib() {
+        assert_eq!(GET_CHUNK, 262_144);
+    }
+
     /// Any modification time gives an HTTP date, never a panic (fuzzing: `X-OC-Mtime` in year 10000 made the
     /// folder unlistable); a client's out-of-range time is ignored.
     #[test]

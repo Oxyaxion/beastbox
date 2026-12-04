@@ -760,6 +760,20 @@ pub(crate) mod tests {
         assert_eq!(g.by_ip.lock().unwrap().len(), IP_MAX_ENTRIES);
     }
 
+    /// A table full of blocked addresses evicts none of them: the new address is let through, not recorded.
+    #[test]
+    fn full_table_of_blocked_addresses_keeps_them() {
+        let g = Failures::default();
+        for i in 0..IP_MAX_ENTRIES as u32 {
+            for _ in 0..IP_MAX_FAILS {
+                g.record_ip(IpAddr::from(i.to_be_bytes()));
+            }
+        }
+        g.record_ip("198.51.100.1".parse().unwrap());
+        assert_eq!(g.by_ip.lock().unwrap().len(), IP_MAX_ENTRIES);
+        assert!((0..IP_MAX_ENTRIES as u32).all(|i| g.ip_blocked(IpAddr::from(i.to_be_bytes()))));
+    }
+
     /// The known-device mark (set after a right password): only for its account and its tenant, compared in full.
     #[test]
     fn known_device_mark_is_bound() {
@@ -778,6 +792,7 @@ pub(crate) mod tests {
     #[test]
     fn policy_values_and_header_bound() {
         assert_eq!((IP_WINDOW.as_secs(), QR_WAIT, SESSION_TTL), (300, 600, 12 * 3600));
+        assert_eq!(crate::web::FRESH_SIGN_IN, 300);
         let header = |len: usize| {
             let raw = format!("alice:{}", "x".repeat(len / 4 * 3 - 6));
             let b64 = base64ct::Base64::encode_string(raw.as_bytes());

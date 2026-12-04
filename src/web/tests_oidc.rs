@@ -776,6 +776,12 @@ async fn oidc_discovery_at_the_size_cap_is_read() {
         "a document at the cap was refused: {s} {body:.200}"
     );
     assert!(h["location"].to_str().unwrap().contains("/authorize?"));
+    // Fetched once, then kept: the provider breaking afterwards changes nothing.
+    *m.discovery_mode.lock().unwrap() = 1;
+    assert_eq!(
+        call(&e.app, "GET", "/login/oidc", &[A], "").await.0,
+        StatusCode::SEE_OTHER
+    );
     *m.discovery_mode.lock().unwrap() = 0;
 }
 
@@ -1348,6 +1354,17 @@ async fn sso_account_with_totp_proves_with_its_code() {
         s == StatusCode::OK && page.contains("the old ones no longer work"),
         "{s}"
     );
+    // Too many wrong codes on the account: the right code is refused too, nothing created.
+    for _ in 0..100 {
+        if alpha.failures().code_blocked("bob") {
+            break;
+        }
+        alpha.failures().record_code("bob");
+    }
+    let body = format!("csrf={csrf}&label=y&code={}", auth::tests::code_at(2));
+    let s = call(&e.app, "POST", "/web/account/tokens", &c, &body).await.0;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(e.state.db.token_list(&alpha, "bob").unwrap().len(), 1);
 }
 
 /// A Login Flow started for `e`: the confirmation page's path.

@@ -1009,6 +1009,16 @@ mod tests {
                 .as_deref(),
             Some(w1.sha1.as_str())
         );
+        // Size, seconds or nanoseconds changed, each alone: not that content any more.
+        for change in [
+            |m: &mut Meta| m.size += 1,
+            |m: &mut Meta| m.mtime += 1,
+            |m: &mut Meta| m.mtime_nsec += 1,
+        ] {
+            let mut m = r.meta(Some(&sp("a.txt"))).unwrap();
+            change(&mut m);
+            assert_eq!(recorded_sha1(f.as_fd(), &m).unwrap(), None);
+        }
         // Wrong announced sum: refused, old content intact, no temporary.
         let mut w = r.writer(&sp("a.txt")).unwrap();
         w.write(b"other").unwrap();
@@ -1462,6 +1472,12 @@ mod tests {
         let j = Journal::default();
         assert!(j.begin("alice", &[None]).is_err()); // closed: write refused
         assert!(j.open(&p).unwrap().is_empty());
+        // Limited as the server does: everything below still works, what it never does is refused.
+        j.limit_rights().unwrap();
+        // SAFETY: plain call on an open descriptor.
+        let rc = unsafe { libc::fchmod(j.0.lock().unwrap().as_ref().unwrap().file.as_raw_fd(), 0o600) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOTCAPABLE));
         let s1 = j.begin("alice", &[Some(&sp("a/b")), Some(&sp("c"))]).unwrap();
         let s2 = j.begin("bob", &[None]).unwrap();
         j.done(s2);
@@ -1540,6 +1556,21 @@ mod tests {
         let before = r.meta(Some(&sp("a"))).unwrap().dir_etag;
         r.renew_etags_lenient(Some(&sp("a/gone/deeper"))).unwrap();
         assert_ne!(r.meta(Some(&sp("a"))).unwrap().dir_etag, before);
+    }
+
+    /// A subfolder that cannot be read may hide any depth: the move is refused, nothing moves.
+    #[test]
+    fn rename_refuses_an_unreadable_subfolder() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, r) = setup();
+        r.mkdir(&sp("src")).unwrap();
+        r.mkdir(&sp("src/closed")).unwrap();
+        let mode = |m| std::fs::set_permissions(d.path().join("src/closed"), PermissionsExt::from_mode(m)).unwrap();
+        mode(0o000);
+        let e = r.rename(&sp("src"), &sp("dst"), false, "alice").unwrap_err();
+        mode(0o700);
+        assert_eq!(e.raw_os_error(), Some(libc::EACCES));
+        assert!(d.path().join("src").is_dir() && !d.path().join("dst").exists());
     }
 
     #[test]

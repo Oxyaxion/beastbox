@@ -3,7 +3,9 @@
 //! DELETE `<id>` abandons; PROPFIND lists the chunks received (resume). Chunks live in
 //! `.beastbox-uploads/` of the user's dataset: they count against their quota and assembly stays a `rename`.
 
-use super::write::{Pre, check_space, destination, journaled, oc_mtime, oc_sha1, writable, write_status, written};
+use super::write::{
+    Pre, check_space, destination, in_batches, journaled, oc_mtime, oc_sha1, writable, write_status, written,
+};
 use super::{Dav, io_status, propfind, small_body};
 use crate::fs::{MAX_CHUNKS, SafePath};
 use crate::http::{App, Base, ClientIp, blocking, require_user};
@@ -12,7 +14,6 @@ use axum::Extension;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -148,34 +149,14 @@ async fn chunk(d: &Dav, id: SafePath, n: u32, h: &HeaderMap, body: axum::body::B
     }
     let u = d.u.clone();
     // Upload folder missing (no MKCOL, or purged): 404.
-    let mut file = match blocking(move || u.root()?.uploads()?.create_chunk(&id, n)).await {
+    let file = match blocking(move || u.root()?.uploads()?.create_chunk(&id, n)).await {
         Ok(Ok(f)) => f,
         Ok(Err(e)) => return io_status(&e).into_response(),
         Err(r) => return r,
     };
-    let mut s = body.into_data_stream();
-    let mut buf = Vec::with_capacity(256 * 1024);
-    loop {
-        let next = s.next().await;
-        let end = next.is_none();
-        match next {
-            Some(Ok(b)) => buf.extend_from_slice(&b),
-            Some(Err(_)) => return StatusCode::BAD_REQUEST.into_response(),
-            None => {}
-        }
-        if buf.len() >= 256 * 1024 || (end && !buf.is_empty()) {
-            let (f, mut returned) = match blocking(move || file.write_all(&buf).map(|()| (file, buf))).await {
-                Ok(Ok(x)) => x,
-                Ok(Err(e)) => return write_status(&e).into_response(),
-                Err(r) => return r,
-            };
-            file = f;
-            returned.clear();
-            buf = returned;
-        }
-        if end {
-            return StatusCode::CREATED.into_response();
-        }
+    match in_batches(file, body, |f, b| f.write_all(b)).await {
+        Ok(_) => StatusCode::CREATED.into_response(),
+        Err(r) => r,
     }
 }
 

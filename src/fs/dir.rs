@@ -491,6 +491,22 @@ mod tests {
         );
     }
 
+    /// An entry deleted during the walk (its name already read by the kernel) is passed over, not an error.
+    #[test]
+    fn read_dir_passes_over_an_entry_gone_meanwhile() {
+        let (d, r) = setup();
+        for n in ["a", "b", "c"] {
+            r.atomic_write(&sp(n), &mut &b"x"[..]).unwrap();
+        }
+        let mut reader = r.read_dir(None).unwrap();
+        let (first, ..) = reader.next().unwrap().unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::remove_file(d.path().join(n)).unwrap();
+        }
+        assert!(["a", "b", "c"].contains(&first.as_str()));
+        assert!(reader.next().is_none());
+    }
+
     #[test]
     fn rescan_assigns_ids_and_renews_ancestors() {
         let (d, r) = setup();

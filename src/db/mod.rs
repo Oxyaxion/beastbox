@@ -1630,6 +1630,27 @@ mod tests {
         assert!(!db.user_reset_for_activation(&a, "ghost").unwrap());
     }
 
+    /// The last use of an app password is written at most once per hour.
+    #[test]
+    fn token_last_use_is_written_once_per_hour() {
+        let (reg, _a, _b) = two_tenants();
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("app.db")).unwrap();
+        db.sync_tenants(reg.all()).unwrap();
+        let a = reg.by_name("alpha").unwrap();
+        db.user_add(&a, "alice", "h", false).unwrap();
+        db.token_add(&a, "t", "alice", &[7; 32], "l").unwrap();
+        // Last use `ago` seconds ago, then a use: is it written again?
+        let rewritten = |ago: i64| {
+            let was = now() - ago;
+            db.exec_for_test(&format!("UPDATE app_token SET last_used_at = {was}"));
+            assert_eq!(db.token_user(&a, &[7; 32]).unwrap().as_deref(), Some("alice"));
+            db.token_list(&a, "alice").unwrap()[0].last_used_at != Some(was)
+        };
+        assert!(!rewritten(1000) && !rewritten(TOKEN_SEEN_EVERY - 60));
+        assert!(rewritten(TOKEN_SEEN_EVERY) && rewritten(2 * TOKEN_SEEN_EVERY));
+    }
+
     #[test]
     fn every_table_has_tenant_in_primary_key() {
         let d = tempfile::tempdir().unwrap();
@@ -1768,6 +1789,18 @@ mod tests {
         let left = |q: &str| -> i64 { db.conn().unwrap().query_row(q, [], |r| r.get(0)).unwrap() };
         assert_eq!(db.share_events_purge(&a, 365).unwrap(), 1);
         assert_eq!(left("SELECT count(*) FROM share_event WHERE path = 'x.pdf'"), 0);
+        // Within the retention: kept, up to its last day.
+        raw("UPDATE share_event SET at = at - 364 * 86400 WHERE tenant_id = 'alpha' AND path = 'y.pdf'");
+        assert_eq!(db.share_events_purge(&a, 365).unwrap(), 0);
+        // A visit is recorded on that link only, in that tenant only.
+        db.share_seen(&a, "s1").unwrap();
+        assert_eq!(
+            left(
+                "SELECT count(*) FROM share WHERE last_access_at IS NOT NULL AND tenant_id = 'alpha' AND share_id = 's1'"
+            ),
+            1
+        );
+        assert_eq!(left("SELECT count(*) FROM share WHERE last_access_at IS NOT NULL"), 1);
 
         // Per-user cap, whatever the mix of writes between the tenant's users: each one keeps
         // exactly its EVENTS_MAX newest.

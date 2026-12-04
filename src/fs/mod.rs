@@ -789,6 +789,10 @@ mod tests {
         let mut buf = [0u8; 2];
         srv.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"hi");
+        // SAFETY: plain call on an open descriptor.
+        let rc = unsafe { libc::fchmod(l.as_raw_fd(), 0o600) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOTCAPABLE));
     }
 
     /// `xattr_get`: stack fast path (< 256 B) and exact-length fallback (>= 256 B) agree at every boundary.

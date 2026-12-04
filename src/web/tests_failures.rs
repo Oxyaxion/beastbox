@@ -52,6 +52,52 @@ fn restore(e: &Env, table: &str) {
         .exec_for_test(&format!("ALTER TABLE hidden_{table} RENAME TO {table};"));
 }
 
+/// A link's last visit is written at most once per hour: public traffic does not cost a database write per page.
+#[tokio::test]
+async fn share_visits_are_written_once_per_hour() {
+    let e = env();
+    file(&e, "a.txt");
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    let tok = make_share(&e, &cookie, &csrf, "a.txt", "&perms=read").await;
+    let t = alpha(&e);
+    for (ago, rewritten) in [(1000, false), (3540, false), (3600, true), (7200, true)] {
+        let was = crate::db::now_secs() - ago;
+        e.state
+            .db
+            .exec_for_test(&format!("UPDATE share SET last_access_at = {was};"));
+        assert_eq!(
+            call(&e.app, "GET", &format!("/s/{tok}"), &[A], "").await.0,
+            StatusCode::OK
+        );
+        let seen = e.state.db.share_list(&t, "alice").unwrap()[0].last_access_at;
+        assert_eq!(seen != Some(was), rewritten, "{ago} s ago");
+    }
+}
+
+/// Every heavy operation slot taken: COPY waits then answers 503, MOVE (a rename) does not need one.
+#[tokio::test]
+async fn busy_disk_refuses_copies_not_moves() {
+    let e = env();
+    file(&e, "a.txt");
+    let auth = basic("alice", &token(&e, "alpha"));
+    let _busy = e
+        .state
+        .heavy_io
+        .acquire_many(e.state.heavy_io.available_permits() as u32)
+        .await
+        .unwrap();
+    let to = |name: &str| format!("https://files.alpha.example{DAV}/{name}");
+    for (method, name, want) in [("COPY", "b.txt", BUSY), ("MOVE", "c.txt", StatusCode::CREATED)] {
+        let dest = to(name);
+        let h = [A, ("authorization", auth.as_str()), ("destination", dest.as_str())];
+        assert_eq!(
+            call(&e.app, method, &format!("{DAV}/a.txt"), &h, "").await.0,
+            want,
+            "{method}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn unreadable_tables_close_the_door() {
     let e = env();

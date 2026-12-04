@@ -510,6 +510,7 @@ mod tests {
     fn defaults_and_refusals() {
         let c = parse(&format!("trusted_proxies=[\"127.0.0.1\"]\n{T}")).unwrap();
         assert!(c.listen.ip().is_loopback());
+        assert_eq!(c.blocking_threads, 16);
         assert!(parse(&format!("listen=\"0.0.0.0:80\"\ntrusted_proxies=[\"127.0.0.1\"]\n{T}")).is_err());
         assert!(parse(&format!("trusted_proxies=[]\n{T}")).is_err());
         assert!(parse(&format!("trusted_proxies=[\"127.0.0.1\"]\nfoo=1\n{T}")).is_err());

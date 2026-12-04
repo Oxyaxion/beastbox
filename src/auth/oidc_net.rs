@@ -421,6 +421,27 @@ mod tests {
         assert_eq!(c.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 
+    /// The channel opened from the configuration alone (what `serve` does): none without `[tenant.oidc]`.
+    #[test]
+    fn net_for_config_is_direct_without_oidc() {
+        if crate::fs::forked_elsewhere("auth::oidc_net::tests::net_for_config_is_direct_without_oidc") {
+            return;
+        }
+        let load = |oidc: &str| -> crate::config::Config {
+            toml::from_str(&format!(
+                "trusted_proxies=[\"127.0.0.1\"]\n[[tenant]]\nname=\"alpha\"\nhosts=[\"files.alpha.example\"]\ndata_root=\"/tmp/a\"\n{oidc}"
+            ))
+            .unwrap()
+        };
+        assert!(matches!(Net::for_config(&load("")).unwrap(), Net::Direct));
+        let oidc = "[tenant.oidc]\nissuer=\"https://auth.example\"\nclient_id=\"c\"\nclient_secret_file=\"/etc/s\"\n";
+        match Net::for_config(&load(oidc)) {
+            Ok(Net::Casper(_)) => {}
+            Ok(Net::Direct) => panic!("an OIDC tenant must not fall back to direct TCP"),
+            Err(e) => assert!(e.to_string().contains("Casper"), "{e}"),
+        }
+    }
+
     /// The channel the server opens at startup: `Direct` when no tenant has `[tenant.oidc]` (nothing to reach);
     /// with an OIDC tenant, the Casper channel — which fails closed when the `system.net` service cannot be
     /// opened or its limits read back.

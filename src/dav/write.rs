@@ -323,7 +323,16 @@ pub(super) async fn check_space(u: &UserCtx, h: &HeaderMap) -> Result<(), Respon
 
 /// Copies a request body into the writer, in batches, each batch in a short `spawn_blocking` (a slow
 /// client ties up no thread). Client gone or disk error: the writer is abandoned (temporary deleted).
-pub(crate) async fn stream_into(mut w: AtomicWriter, body: Body) -> Result<AtomicWriter, Response> {
+pub(crate) async fn stream_into(w: AtomicWriter, body: Body) -> Result<AtomicWriter, Response> {
+    in_batches(w, body, AtomicWriter::write).await
+}
+
+/// The loop of [`stream_into`], for any sink (also an upload's chunk).
+pub(super) async fn in_batches<W: Send + 'static>(
+    mut w: W,
+    body: Body,
+    write: fn(&mut W, &[u8]) -> io::Result<()>,
+) -> Result<W, Response> {
     let mut s = body.into_data_stream();
     let mut buf = Vec::with_capacity(WRITE_BATCH);
     loop {
@@ -335,7 +344,7 @@ pub(crate) async fn stream_into(mut w: AtomicWriter, body: Body) -> Result<Atomi
             None => {}
         }
         if buf.len() >= WRITE_BATCH || (end && !buf.is_empty()) {
-            let (nw, mut returned) = match blocking(move || w.write(&buf).map(|()| (w, buf))).await? {
+            let (nw, mut returned) = match blocking(move || write(&mut w, &buf).map(|()| (w, buf))).await? {
                 Ok(x) => x,
                 Err(e) => return Err(write_status(&e).into_response()),
             };
@@ -559,6 +568,25 @@ pub(super) async fn move_copy(d: &Dav, from: Option<SafePath>, h: &HeaderMap, is
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A full batch is written at once (never the whole body in memory), small frames are grouped, no empty write.
+    #[tokio::test]
+    async fn bodies_are_written_in_batches() {
+        let sizes = |frames: Vec<usize>| async move {
+            let frames = frames.into_iter().map(|n| Ok::<_, io::Error>(vec![b'x'; n]));
+            let body = Body::from_stream(futures_util::stream::iter(frames));
+            in_batches(Vec::new(), body, |w, b| {
+                w.push(b.len());
+                Ok(())
+            })
+            .await
+            .unwrap()
+        };
+        assert_eq!(sizes(vec![WRITE_BATCH, 100, 10]).await, [WRITE_BATCH, 110]);
+        assert_eq!(sizes(vec![WRITE_BATCH - 1, 1]).await, [WRITE_BATCH]);
+        assert_eq!(sizes(vec![WRITE_BATCH - 1]).await, [WRITE_BATCH - 1]);
+        assert!(sizes(vec![]).await.is_empty());
+    }
 
     /// Bodies sent by the Android app (`ToggleFavoriteRemoteOperation`, jackrabbit's PropPatchMethod).
     const FAV_ON: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><oc:favorite xmlns:oc="http://owncloud.org/ns">1</oc:favorite></D:prop></D:set></D:propertyupdate>"#;

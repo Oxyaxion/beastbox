@@ -419,6 +419,29 @@ mod tests {
         assert_eq!(super::text(f.as_fd(), XATTR_TRASH_TIME), Some(t.to_string()));
     }
 
+    /// What the server never puts in the trash (copied there by hand): a FIFO never blocks the listing, a file and a
+    /// link in the place of a slot are removed themselves.
+    #[test]
+    fn foreign_items_do_not_block_the_trash() {
+        let (d, r) = setup();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("keep"), b"k").unwrap();
+        let trash = d.path().join(TRASH_DIR);
+        let slot = trash.join("0".repeat(32));
+        std::fs::create_dir(&slot).unwrap();
+        let st = std::process::Command::new("mkfifo")
+            .arg(slot.join("p"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(r.trash_list().unwrap().iter().all(|t| !t.is_dir));
+        std::fs::write(trash.join("stray"), b"s").unwrap();
+        std::os::unix::fs::symlink(outside.path(), trash.join("link")).unwrap();
+        assert_eq!(r.trash_empty().unwrap(), 3);
+        assert_eq!(std::fs::read_dir(&trash).unwrap().count(), 0);
+        assert!(outside.path().join("keep").exists());
+    }
+
     /// Deep trees (> 64 levels, e.g. created outside the server or restored) are purged iteratively
     /// without recursion or holding one directory descriptor per level.
     #[test]

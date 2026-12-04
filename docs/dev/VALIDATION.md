@@ -348,6 +348,16 @@ and upload writes, `heavy_io` concurrency cap (2 permits) with `blocking_threads
 `web::guard` extraction. All 33 product modules now have individual coverage floors in `scripts/check.sh` and 27 proptests
 run in `check.sh --long`.
 
+**Mutation testing before 0.17.0** (2026-12-03/04, local CI, 441 mutants of the diff since 0.16.3). The first run stopped
+at its 4-hour limit after 300 mutants, with 58 survivors; the 141 left, plus the survivors, were then run in the dev VM
+(3 h). New tests for the real gaps: per-hour throttles of an app password's and a link's last use, the retention of link
+events, a full table of blocked IPs, the heavy-IO slot taken by COPY and not MOVE, the Capsicum rights of the listener and
+the journal (`ENOTCAPABLE`), an unreadable subfolder (index and move), an entry deleted during a folder walk, foreign
+items in the trash (FIFO, file, link), each field of the recorded SHA-1, the index keeping a known subfolder's slot, the
+discovery document kept, a blocked code refused on re-proof, `FRESH_SIGN_IN`, `GET_CHUNK`, the `blocking_threads`
+default, `Net::for_config`. The two copies of the batched body loop (PUT, chunk) became one (`in_batches`). The other
+survivors are equivalent (flags with `O_RDONLY` = 0, log-only arms, races, chunk sizes): `mutants-accepted.txt`.
+
 ## 3. Fuzzing
 
 cargo-fuzz 0.13.2, libFuzzer with AddressSanitizer, on FreeBSD 15.1. Targets in `fuzz/fuzz_targets/`, corpus committed in
