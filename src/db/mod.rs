@@ -194,6 +194,8 @@ CREATE INDEX share_by_user ON share(tenant_id, user_id, created_at DESC);
 CREATE INDEX app_token_by_user ON app_token(tenant_id, user_id);
 CREATE INDEX session_by_user ON session(tenant_id, user_id);
 ",
+    // Nextcloud Notes API v1: per-user notes folder inside the user's dataset (default "Notes").
+    "ALTER TABLE user ADD COLUMN notes_path TEXT NOT NULL DEFAULT 'Notes';",
 ];
 
 /// Precision of an app password's last use (seconds).
@@ -231,6 +233,9 @@ const Q_AUDIT_ADD: &str = "INSERT INTO audit (tenant_id, audit_id, at, actor, ac
      (SELECT coalesce(max(audit_id), 0) + 1 FROM audit WHERE tenant_id = ?1), ?2, ?3, ?4, ?5, ?6)";
 const Q_AUDIT_LIST: &str = "SELECT at, actor, action, result FROM audit WHERE tenant_id = ?1 ORDER BY audit_id";
 const Q_USER_ROLE: &str = "SELECT role FROM user WHERE tenant_id = ?1 AND user_id = ?2";
+const Q_USER_NOTES_PATH_GET: &str = "SELECT notes_path FROM user WHERE tenant_id = ?1 AND user_id = ?2 AND active = 1";
+const Q_USER_NOTES_PATH_SET: &str =
+    "UPDATE user SET notes_path = ?3 WHERE tenant_id = ?1 AND user_id = ?2 AND active = 1";
 const Q_USER_LIST: &str =
     "SELECT user_id, role, active, totp_secret IS NOT NULL FROM user WHERE tenant_id = ?1 ORDER BY user_id LIMIT ?2";
 const Q_USER_HASH: &str = "SELECT password_hash FROM user WHERE tenant_id = ?1 AND user_id = ?2 AND active = 1";
@@ -373,6 +378,8 @@ const QUERIES: &[&str] = &[
     Q_USER_ADD,
     Q_USER_LIST,
     Q_USER_ROLE,
+    Q_USER_NOTES_PATH_GET,
+    Q_USER_NOTES_PATH_SET,
     Q_USER_HASH,
     Q_USER_MUST_CHANGE,
     Q_TOTP_GET,
@@ -966,6 +973,23 @@ impl Db {
             .optional()?)
     }
 
+    /// Configured Notes folder of an active account (`"Notes"` by default).
+    pub fn user_notes_path(&self, t: &TenantCtx, user: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn()?
+            .query_row(Q_USER_NOTES_PATH_GET, params![t.name(), user], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Updates the Notes folder of an active account; `false` if unknown or disabled.
+    pub fn user_set_notes_path(&self, t: &TenantCtx, user: &str, notes_path: &str) -> Result<bool> {
+        Ok(self
+            .conn()?
+            .execute(Q_USER_NOTES_PATH_SET, params![t.name(), user, notes_path])?
+            > 0)
+    }
+
     pub fn user_list(&self, t: &TenantCtx, limit: u32) -> Result<Vec<UserRow>> {
         let conn = self.conn()?;
         let mut st = conn.prepare(Q_USER_LIST)?;
@@ -1525,6 +1549,33 @@ mod tests {
         for q in QUERIES {
             assert!(q.contains("tenant_id"), "query without tenant_id: {q}");
         }
+    }
+
+    #[test]
+    fn user_notes_path_roundtrip_and_isolation() {
+        let (reg, _a, _b) = two_tenants();
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("app.db")).unwrap();
+        db.sync_tenants(reg.all()).unwrap();
+        let (a, b) = (reg.by_name("alpha").unwrap(), reg.by_name("beta").unwrap());
+        db.user_add(&a, "alice", "h", false).unwrap();
+        db.user_add(&b, "alice", "h", false).unwrap();
+        // Default after migration.
+        assert_eq!(db.user_notes_path(&a, "alice").unwrap().as_deref(), Some("Notes"));
+        // Update alpha/alice only.
+        assert!(db.user_set_notes_path(&a, "alice", "Docs/Journal").unwrap());
+        assert_eq!(
+            db.user_notes_path(&a, "alice").unwrap().as_deref(),
+            Some("Docs/Journal")
+        );
+        // Tenant beta/alice untouched.
+        assert_eq!(db.user_notes_path(&b, "alice").unwrap().as_deref(), Some("Notes"));
+        // Unknown or disabled account returns None / false.
+        assert!(db.user_notes_path(&a, "nobody").unwrap().is_none());
+        assert!(!db.user_set_notes_path(&a, "nobody", "Notes").unwrap());
+        db.user_set_active(&a, "alice", false).unwrap();
+        assert!(db.user_notes_path(&a, "alice").unwrap().is_none());
+        assert!(!db.user_set_notes_path(&a, "alice", "Other").unwrap());
     }
 
     /// Activation links: one live link per account (a new one replaces it), found only in its tenant, before its end,
