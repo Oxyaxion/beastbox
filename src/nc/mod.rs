@@ -23,6 +23,7 @@ pub async fn status(State(app): State<Arc<App>>) -> Response {
     )
 }
 
+pub mod notes;
 pub mod share;
 #[cfg(test)]
 mod share_model;
