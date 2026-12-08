@@ -128,6 +128,13 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/index.php/login/v2/flow/x"),
     ("GET", "/index.php/core/preview"),
     ("GET", "/index.php/f/1"),
+    ("GET", "/index.php/apps/notes/api/v1/notes"),
+    ("POST", "/index.php/apps/notes/api/v1/notes"),
+    ("GET", "/index.php/apps/notes/api/v1/notes/1"),
+    ("PUT", "/index.php/apps/notes/api/v1/notes/1"),
+    ("DELETE", "/index.php/apps/notes/api/v1/notes/1"),
+    ("GET", "/index.php/apps/notes/api/v1/settings"),
+    ("PUT", "/index.php/apps/notes/api/v1/settings"),
     ("GET", "/ocs/v1.php/cloud/capabilities"),
     ("GET", "/ocs/v2.php/cloud/capabilities"),
     ("GET", "/ocs/v1.php/cloud/user"),
@@ -225,6 +232,18 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/index.php/core/preview", get(nc::preview))
         .route("/index.php/f/{id}", get(crate::web::private_link))
+        .route(
+            "/index.php/apps/notes/api/v1/notes",
+            get(nc::notes::list).post(nc::notes::create),
+        )
+        .route(
+            "/index.php/apps/notes/api/v1/notes/{id}",
+            get(nc::notes::get).put(nc::notes::update).delete(nc::notes::delete),
+        )
+        .route(
+            "/index.php/apps/notes/api/v1/settings",
+            get(nc::notes::get_settings).put(nc::notes::put_settings),
+        )
         .route("/ocs/v1.php/cloud/capabilities", get(nc::capabilities))
         .route("/ocs/v2.php/cloud/capabilities", get(nc::capabilities))
         .route("/ocs/v1.php/cloud/user", get(nc::cloud_user))
@@ -2866,5 +2885,587 @@ pub(crate) mod tests {
         );
         assert_eq!(form_field(b"a=1", "user"), None);
         assert_eq!(form_field(b"\xff", "user"), None);
+    }
+
+    #[tokio::test]
+    async fn notes_capabilities_authenticated_vs_anonymous() {
+        let e = env();
+        let app = &e.app;
+        let auth = basic("alice", &token(&e, "alpha"));
+
+        // Anonymous: notes advertised, notes_path is null.
+        let (s, _, b) = call(app, "GET", "/ocs/v2.php/cloud/capabilities?format=json", &[A], "").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let notes = &v["ocs"]["data"]["capabilities"]["notes"];
+        assert_eq!(notes["api_version"], serde_json::json!(["1.3"]));
+        assert_eq!(notes["version"], "4.11.0");
+        assert!(notes["notes_path"].is_null());
+
+        // Authenticated: user's configured notes_path returned.
+        let ah = [A, ("authorization", auth.as_str())];
+        let (s, _, b) = call(app, "GET", "/ocs/v2.php/cloud/capabilities?format=json", &ah, "").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["ocs"]["data"]["capabilities"]["notes"]["notes_path"], "Notes");
+
+        // Update via PUT /settings -> reflected immediately in capabilities.
+        let (s, _, _) = call(
+            app,
+            "PUT",
+            "/index.php/apps/notes/api/v1/settings",
+            &ah,
+            r#"{"notesPath":"/Docs/Journal/"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _, b) = call(app, "GET", "/ocs/v2.php/cloud/capabilities?format=json", &ah, "").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["ocs"]["data"]["capabilities"]["notes"]["notes_path"], "Docs/Journal");
+
+        // Bad credentials: still 200 with notes_path: null (never leaks user's setting).
+        let bad = basic("alice", "wrong-token");
+        let bh = [A, ("authorization", bad.as_str())];
+        let (s, _, b) = call(app, "GET", "/ocs/v2.php/cloud/capabilities?format=json", &bh, "").await;
+        assert_eq!(s, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert!(v["ocs"]["data"]["capabilities"]["notes"]["notes_path"].is_null());
+    }
+
+    #[tokio::test]
+    async fn notes_crud_streaming_etags_and_query_params() {
+        let e = env();
+        let app = &e.app;
+        let auth = basic("alice", &token(&e, "alpha"));
+        let ah = [A, ("authorization", auth.as_str())];
+
+        // Missing folder -> 200, [], header X-Notes-API-Versions: 1.3.
+        let (s, h, b) = call(app, "GET", "/index.php/apps/notes/api/v1/notes?pruneBefore=0", &ah, "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h.get("x-notes-api-versions").unwrap(), "1.3");
+        assert!(h.contains_key(header::ETAG));
+        assert_eq!(b, "[]");
+
+        // Stale migrated ID with trailing `?` -> 404 JSON + X-Notes-API-Versions.
+        let (s, h, b) = call(
+            app,
+            "PUT",
+            "/index.php/apps/notes/api/v1/notes/577203?",
+            &ah,
+            r#"{"title":"Old","content":"x"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(h.get("x-notes-api-versions").unwrap(), "1.3");
+        let err: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert!(err["message"].is_string());
+
+        // POST with trailing `?` creates note in nested category.
+        let (s, h, b) = call(
+            app,
+            "POST",
+            "/index.php/apps/notes/api/v1/notes?",
+            &ah,
+            r#"{"title":"Shopping","content":"- Milk","category":"Personal/Home","favorite":false}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h.get("x-notes-api-versions").unwrap(), "1.3");
+        let n1: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let id1 = n1["id"].as_u64().unwrap();
+        let etag1 = n1["etag"].as_str().unwrap().to_owned();
+        assert_eq!(n1["title"], "Shopping");
+        assert_eq!(n1["content"], "- Milk");
+        assert_eq!(n1["category"], "Personal/Home");
+        assert_eq!(n1["favorite"], false);
+        assert_eq!(n1["readonly"], false);
+        assert_eq!(n1["error"], false);
+        assert_eq!(n1["errorType"], "");
+
+        // Re-sending unchanged title + category on PUT updates in place (no `(2)` rename).
+        let put_ok = [
+            A,
+            ("authorization", auth.as_str()),
+            ("if-match", &format!("\"{etag1}\"")),
+        ];
+        let (s, _, b) = call(
+            app,
+            "PUT",
+            &format!("/index.php/apps/notes/api/v1/notes/{id1}?"),
+            &put_ok,
+            r#"{"title":"Shopping","content":"- Milk\n- Bread","category":"Personal/Home","favorite":false}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let n1b: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(n1b["id"], id1);
+        assert_eq!(n1b["title"], "Shopping");
+        assert_eq!(n1b["content"], "- Milk\n- Bread");
+        let etag1b = n1b["etag"].as_str().unwrap().to_owned();
+        assert_ne!(etag1b, etag1);
+
+        // Wrong If-Match -> 412.
+        let put_bad = [A, ("authorization", auth.as_str()), ("if-match", "\"stale\"")];
+        let (s, _, _) = call(
+            app,
+            "PUT",
+            &format!("/index.php/apps/notes/api/v1/notes/{id1}"),
+            &put_bad,
+            r#"{"content":"nope"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::PRECONDITION_FAILED);
+
+        // Create second note in root category.
+        let (s, _, b) = call(
+            app,
+            "POST",
+            "/index.php/apps/notes/api/v1/notes",
+            &ah,
+            r##"{"content":"# Second\nBody"}"##,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let n2: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let id2 = n2["id"].as_u64().unwrap();
+        assert_eq!(n2["title"], "Second");
+        assert_eq!(n2["category"], "");
+
+        // GET /notes full list + If-None-Match -> 304.
+        let (s, h, b) = call(app, "GET", "/index.php/apps/notes/api/v1/notes", &ah, "").await;
+        assert_eq!(s, StatusCode::OK);
+        let list_etag = h.get(header::ETAG).unwrap().to_str().unwrap().to_owned();
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&b).unwrap();
+        assert_eq!(arr.len(), 2);
+
+        let inm = [
+            A,
+            ("authorization", auth.as_str()),
+            ("if-none-match", list_etag.as_str()),
+        ];
+        let (s, _, b) = call(app, "GET", "/index.php/apps/notes/api/v1/notes", &inm, "").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED);
+        assert!(b.is_empty());
+
+        // Single note exclude changes HTTP ETag so full GET does not falsely 304.
+        let (s, h_ex, b_ex) = call(
+            app,
+            "GET",
+            &format!("/index.php/apps/notes/api/v1/notes/{id1}?exclude=content"),
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let ex_v: serde_json::Value = serde_json::from_str(&b_ex).unwrap();
+        assert!(ex_v.get("content").is_none());
+        assert_eq!(ex_v["etag"], etag1b);
+        let ex_etag = h_ex.get(header::ETAG).unwrap().to_str().unwrap().to_owned();
+        assert_ne!(ex_etag, format!("\"{etag1b}\""));
+        let inm_ex = [A, ("authorization", auth.as_str()), ("if-none-match", ex_etag.as_str())];
+        let (s, _, _) = call(
+            app,
+            "GET",
+            &format!("/index.php/apps/notes/api/v1/notes/{id1}"),
+            &inm_ex,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+
+        // Chunking: chunkSize=1 returns first item + X-Notes-Chunk-Cursor: 1 + honors If-None-Match on cursor 0.
+        let (s, h_c1, b_c1) = call(app, "GET", "/index.php/apps/notes/api/v1/notes?chunkSize=1", &ah, "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h_c1.get("x-notes-chunk-cursor").unwrap(), "1");
+        let c1_etag = h_c1.get(header::ETAG).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&b_c1).unwrap().len(), 1);
+        let inm_c = [A, ("authorization", auth.as_str()), ("if-none-match", c1_etag.as_str())];
+        assert_eq!(
+            call(app, "GET", "/index.php/apps/notes/api/v1/notes?chunkSize=1", &inm_c, "")
+                .await
+                .0,
+            StatusCode::NOT_MODIFIED
+        );
+        // Continuation page (chunkCursor=1) ignores If-None-Match and omits cursor header.
+        let (s, h_c2, b_c2) = call(
+            app,
+            "GET",
+            "/index.php/apps/notes/api/v1/notes?chunkSize=1&chunkCursor=1",
+            &inm_c,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!h_c2.contains_key("x-notes-chunk-cursor"));
+        assert_eq!(serde_json::from_str::<Vec<serde_json::Value>>(&b_c2).unwrap().len(), 1);
+
+        // Category filter + pruneBefore.
+        let (s, _, b_cat) = call(
+            app,
+            "GET",
+            "/index.php/apps/notes/api/v1/notes?category=Personal%2FHome",
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let cat_arr: Vec<serde_json::Value> = serde_json::from_str(&b_cat).unwrap();
+        assert_eq!(cat_arr.len(), 1);
+        assert_eq!(cat_arr[0]["id"], id1);
+
+        let future = n1b["modified"].as_i64().unwrap() + 1000;
+        let (s, _, b_pruned) = call(
+            app,
+            "GET",
+            &format!("/index.php/apps/notes/api/v1/notes?pruneBefore={future}"),
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let pruned: Vec<serde_json::Value> = serde_json::from_str(&b_pruned).unwrap();
+        assert_eq!(pruned.len(), 2);
+        for item in &pruned {
+            assert!(item.get("id").is_some());
+            assert!(item.get("content").is_none());
+            assert!(item.get("title").is_none());
+        }
+
+        // DELETE moves to .trash/ (not permanent delete).
+        let (s, _, _) = call(
+            app,
+            "DELETE",
+            &format!("/index.php/apps/notes/api/v1/notes/{id2}"),
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            call(
+                app,
+                "GET",
+                &format!("/index.php/apps/notes/api/v1/notes/{id2}"),
+                &ah,
+                ""
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let d1 = [A, ("authorization", auth.as_str()), ("depth", "1")];
+        let (s, _, trash_xml) = call(app, "PROPFIND", "/remote.php/dav/trashbin/alice/trash/", &d1, "").await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        assert!(trash_xml.contains("Second.md"), "{trash_xml}");
+    }
+
+    #[tokio::test]
+    async fn notes_webdav_favorites_and_etag_interop() {
+        let e = env();
+        let app = &e.app;
+        let auth = basic("alice", &token(&e, "alpha"));
+        let ah = [A, ("authorization", auth.as_str())];
+        let d0 = [A, ("authorization", auth.as_str()), ("depth", "0")];
+
+        let (s, _, b) = call(
+            app,
+            "POST",
+            "/index.php/apps/notes/api/v1/notes",
+            &ah,
+            r#"{"title":"Star","content":"hi","favorite":true}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let created: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let id = created["id"].as_u64().unwrap();
+        let mod_before = created["modified"].as_i64().unwrap();
+
+        let dav_file = "/remote.php/dav/files/alice/Notes/Star.md";
+        let ask = r#"<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:favorite/><d:getetag/></d:prop></d:propfind>"#;
+        let (s, _, pf1) = call(app, "PROPFIND", dav_file, &d0, ask).await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        assert!(pf1.contains("<oc:favorite>1</oc:favorite>"), "{pf1}");
+        let dav_etag_before = pf1
+            .split("<d:getetag>")
+            .nth(1)
+            .unwrap()
+            .split("</d:getetag>")
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // Unfavorite via WebDAV PROPPATCH -> WebDAV file ETag stays stable, Notes sees favorite=false.
+        let remove = r#"<D:propertyupdate xmlns:D="DAV:"><D:remove><D:prop><oc:favorite xmlns:oc="http://owncloud.org/ns"/></D:prop></D:remove></D:propertyupdate>"#;
+        let (s, _, _) = call(app, "PROPPATCH", dav_file, &ah, remove).await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+
+        let (_, _, pf2) = call(app, "PROPFIND", dav_file, &d0, ask).await;
+        assert!(pf2.contains("<oc:favorite>0</oc:favorite>"), "{pf2}");
+        let dav_etag_after = pf2
+            .split("<d:getetag>")
+            .nth(1)
+            .unwrap()
+            .split("</d:getetag>")
+            .next()
+            .unwrap();
+        assert_eq!(dav_etag_after, dav_etag_before);
+
+        // Notes GET with pruneBefore = mod_before - 1 sees the updated note with favorite=false and new note ETag.
+        let (s, _, b) = call(
+            app,
+            "GET",
+            &format!("/index.php/apps/notes/api/v1/notes?pruneBefore={}", mod_before - 1),
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&b).unwrap();
+        assert_eq!(arr[0]["id"], id);
+        assert_eq!(arr[0]["favorite"], false);
+        assert_ne!(arr[0]["etag"], created["etag"]);
+
+        // Creating another note renews root folder ETag visible over WebDAV.
+        let (_, _, root1) = call(app, "PROPFIND", "/remote.php/dav/files/alice/", &d0, ask).await;
+        let (s, _, _) = call(
+            app,
+            "POST",
+            "/index.php/apps/notes/api/v1/notes",
+            &ah,
+            r#"{"title":"Other","content":"x"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, _, root2) = call(app, "PROPFIND", "/remote.php/dav/files/alice/", &d0, ask).await;
+        assert_ne!(root1, root2);
+    }
+
+    #[tokio::test]
+    async fn notes_refusals_and_cross_tenant_isolation() {
+        let e = env();
+        let app = &e.app;
+        let ta = e.state.registry.by_name("alpha").unwrap();
+        std::fs::create_dir(e.a_root.path().join("bob")).unwrap();
+        crate::fs::Root::open_dir(&e.a_root.path().join("bob"))
+            .unwrap()
+            .ensure_layout()
+            .unwrap();
+        e.state.db.user_add(&ta, "bob", "h", false).unwrap();
+
+        let alice_a = basic("alice", &token(&e, "alpha"));
+        let bob_tok = auth::new_app_password(&e.state.db, &ta, "bob", "test").unwrap();
+        let bob_a = basic("bob", &bob_tok);
+        let alice_b = basic("alice", &token(&e, "beta"));
+        let b_host = ("host", "cloud.beta.example");
+
+        // Auth refusals: unauthenticated, human password, web session cookie.
+        assert_eq!(
+            status(app, "GET", "/index.php/apps/notes/api/v1/notes", &[A]).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let human = basic("alice", "secret");
+        assert_eq!(
+            status(
+                app,
+                "GET",
+                "/index.php/apps/notes/api/v1/notes",
+                &[A, ("authorization", human.as_str())]
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Alice creates a note on alpha.
+        let ah = [A, ("authorization", alice_a.as_str())];
+        let (s, _, b) = call(
+            app,
+            "POST",
+            "/index.php/apps/notes/api/v1/notes",
+            &ah,
+            r#"{"title":"Private","content":"secret"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+
+        // Bob (same tenant) and beta/alice (other tenant) cannot read, update or delete Alice's note.
+        for hdrs in [
+            [A, ("authorization", bob_a.as_str())],
+            [b_host, ("authorization", alice_b.as_str())],
+        ] {
+            assert_eq!(
+                status(app, "GET", &format!("/index.php/apps/notes/api/v1/notes/{id}"), &hdrs).await,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                call(
+                    app,
+                    "PUT",
+                    &format!("/index.php/apps/notes/api/v1/notes/{id}"),
+                    &hdrs,
+                    r#"{"content":"hijack"}"#,
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(
+                status(
+                    app,
+                    "DELETE",
+                    &format!("/index.php/apps/notes/api/v1/notes/{id}"),
+                    &hdrs
+                )
+                .await,
+                StatusCode::NOT_FOUND
+            );
+        }
+
+        // Oversized body (> 1 MiB) and oversized content (> 512 KiB) -> 413.
+        let huge_body = format!(
+            r#"{{"content":"{}"}}"#,
+            "a".repeat(crate::nc::notes::NOTES_BODY_MAX + 16)
+        );
+        assert_eq!(
+            call(app, "POST", "/index.php/apps/notes/api/v1/notes", &ah, &huge_body)
+                .await
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let big_content = format!(
+            r#"{{"content":"{}"}}"#,
+            "a".repeat(crate::nc::notes::NOTE_MAX_BYTES + 1)
+        );
+        assert_eq!(
+            call(app, "POST", "/index.php/apps/notes/api/v1/notes", &ah, &big_content)
+                .await
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        // Non-UTF-8 .md file: GET returns error=true + readonly=true, PUT -> 415.
+        std::fs::write(e.a_root.path().join("alice/Notes/bad.md"), [0xff, 0xfe, 0x01]).unwrap();
+        let (s, _, b) = call(app, "GET", "/index.php/apps/notes/api/v1/notes", &ah, "").await;
+        assert_eq!(s, StatusCode::OK);
+        let arr: Vec<serde_json::Value> = serde_json::from_str(&b).unwrap();
+        let bad_note = arr.iter().find(|n| n["title"] == "bad").unwrap();
+        assert_eq!(bad_note["readonly"], true);
+        assert_eq!(bad_note["error"], true);
+        assert_eq!(bad_note["errorType"], "not_utf8");
+        assert_eq!(bad_note["content"], "");
+        let bad_id = bad_note["id"].as_u64().unwrap();
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                &format!("/index.php/apps/notes/api/v1/notes/{bad_id}"),
+                &ah,
+                r#"{"content":"fix"}"#,
+            )
+            .await
+            .0,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+
+        // PUT /settings refusals & normalization.
+        for bad_json in [
+            r#"{"notesPath":""}"#,
+            r#"{"notesPath":"../etc"}"#,
+            r#"{"notesPath":".trash"}"#,
+            r#"{"notesPath":".hidden"}"#,
+            r#"{"fileSuffix":".txt"}"#,
+            r#"{"fileSuffix":".html"}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                call(app, "PUT", "/index.php/apps/notes/api/v1/settings", &ah, bad_json)
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "{bad_json}"
+            );
+        }
+        // notes_path pointing to a regular file -> 409.
+        std::fs::write(e.a_root.path().join("alice/blocker"), b"file").unwrap();
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                "/index.php/apps/notes/api/v1/settings",
+                &ah,
+                r#"{"notesPath":"/blocker/","fileSuffix":".md"}"#,
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(app, "GET", "/index.php/apps/notes/api/v1/notes", &ah).await,
+            StatusCode::CONFLICT
+        );
+
+        // Read-only server -> writes 503, reads return readonly: true.
+        let e_ro = env_with(Settings {
+            read_only: true,
+            ..Settings::default()
+        });
+        std::fs::create_dir_all(e_ro.a_root.path().join("alice/Notes")).unwrap();
+        std::fs::write(e_ro.a_root.path().join("alice/Notes/r.md"), b"hello").unwrap();
+        let ro_auth = basic("alice", &token(&e_ro, "alpha"));
+        let roh = [A, ("authorization", ro_auth.as_str())];
+        let (s, _, b) = call(&e_ro.app, "GET", "/index.php/apps/notes/api/v1/notes", &roh, "").await;
+        assert_eq!(s, StatusCode::OK);
+        let ro_arr: Vec<serde_json::Value> = serde_json::from_str(&b).unwrap();
+        assert_eq!(ro_arr[0]["readonly"], true);
+        let ro_id = ro_arr[0]["id"].as_u64().unwrap();
+        assert_eq!(
+            call(
+                &e_ro.app,
+                "POST",
+                "/index.php/apps/notes/api/v1/notes",
+                &roh,
+                r#"{"content":"x"}"#
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            call(
+                &e_ro.app,
+                "PUT",
+                &format!("/index.php/apps/notes/api/v1/notes/{ro_id}"),
+                &roh,
+                r#"{"content":"x"}"#,
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status(
+                &e_ro.app,
+                "DELETE",
+                &format!("/index.php/apps/notes/api/v1/notes/{ro_id}"),
+                &roh
+            )
+            .await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            call(
+                &e_ro.app,
+                "PUT",
+                "/index.php/apps/notes/api/v1/settings",
+                &roh,
+                r#"{"notesPath":"Other"}"#,
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

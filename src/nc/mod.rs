@@ -162,14 +162,40 @@ fn is_v2(uri: &Uri) -> bool {
     uri.path().starts_with("/ocs/v2.php/")
 }
 
-/// Capabilities: only what is really implemented (§7): chunked upload v2, SHA-1 sums.
-pub async fn capabilities(State(app): State<Arc<App>>, uri: Uri) -> Response {
+/// Capabilities: only what is really implemented (§7): chunked upload v2, SHA-1 sums, public shares, Notes API v1.3.
+pub async fn capabilities(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(ip): Extension<ClientIp>,
+    uri: Uri,
+    h: HeaderMap,
+) -> Response {
+    let notes_path = if h.contains_key(header::AUTHORIZATION) {
+        if let Ok(u) = require_user(&app, &t, ip, &h).await {
+            let app2 = app.clone();
+            blocking(move || app2.db.user_notes_path(u.tenant(), u.user()))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let notes_path_json = match notes_path {
+        Some(ref p) => serde_json::to_string(p).unwrap_or_else(|_| "null".to_owned()),
+        None => "null".to_owned(),
+    };
     let [ma, mi, mc] = app.settings.nc_version;
     ocs(
         is_v2(&uri),
         StatusCode::OK,
         &format!(
-            r#"{{"version":{{"major":{ma},"minor":{mi},"micro":{mc},"string":"{ma}.{mi}.{mc}","edition":"","extendedSupport":false}},"capabilities":{{"core":{{"pollinterval":60,"webdav-root":"remote.php/webdav"}},"dav":{{"chunking":"1.0"}},"files":{{"undelete":true}},"checksums":{{"supportedTypes":["SHA1"],"preferredUpdateType":"SHA1"}},{sharing}}}}}"#,
+            r#"{{"version":{{"major":{ma},"minor":{mi},"micro":{mc},"string":"{ma}.{mi}.{mc}","edition":"","extendedSupport":false}},"capabilities":{{"core":{{"pollinterval":60,"webdav-root":"remote.php/webdav"}},"dav":{{"chunking":"1.0"}},"files":{{"undelete":true}},"checksums":{{"supportedTypes":["SHA1"],"preferredUpdateType":"SHA1"}},"notes":{{"api_version":["{api}"],"version":"{ver}","notes_path":{notes_path_json}}},{sharing}}}}}"#,
+            api = notes::API_VERSION,
+            ver = notes::APP_VERSION,
             sharing = share::CAPABILITIES
         ),
     )

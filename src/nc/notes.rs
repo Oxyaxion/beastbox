@@ -2,12 +2,22 @@
 //! user's configured folder.
 
 use crate::auth::UserCtx;
-use crate::dav::write::{journaled, write_status};
+use crate::dav::write::{journaled, writable_tenant, write_status};
 use crate::etag;
 use crate::fs::{Meta, Root, SafePath};
-use axum::http::StatusCode;
+use crate::http::{App, ClientIp, blocking, require_user};
+use crate::tenant::TenantCtx;
+use axum::Extension;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
+use axum::response::Response;
+use futures_util::stream;
+use http_body_util::BodyExt;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 pub const API_VERSION: &str = "1.3";
@@ -124,7 +134,6 @@ pub fn sanitize_title(title: Option<&str>, content: &str) -> String {
 }
 
 /// Returns the `.md` suffix slice (case-insensitive) of a non-hidden note filename, or `None`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn note_ext(name: &str) -> Option<&str> {
     if name.starts_with('.') || name.len() <= 3 {
         return None;
@@ -142,7 +151,6 @@ fn sha256_hex16(update: impl FnOnce(&mut Sha256)) -> String {
 }
 
 /// Deterministic Notes ETag (32 hex chars): tracks file ETag, relative path in notes folder, and favorite flag.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn note_etag(rel_path: &str, meta: &Meta) -> String {
     let file_etag = etag::of(meta);
     sha256_hex16(|h| {
@@ -155,7 +163,6 @@ pub(crate) fn note_etag(rel_path: &str, meta: &Meta) -> String {
 }
 
 /// HTTP `ETag` value for a single note: folds non-zero `exclude` bitmask so partial responses never cause false 304s.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn http_note_etag(etag: &str, exclude: u16) -> String {
     if exclude == 0 {
         return etag.to_owned();
@@ -168,7 +175,6 @@ pub(crate) fn http_note_etag(etag: &str, exclude: u16) -> String {
 }
 
 /// Deterministic collection ETag for `GET /notes` over all matched entries sorted by `(id, rel_path)`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn collection_etag(
     category: Option<&str>,
     exclude: u16,
@@ -200,7 +206,6 @@ pub(crate) fn collection_etag(
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ListQuery {
     pub category: Option<String>,
     pub exclude: u16,
@@ -218,7 +223,6 @@ fn decode_query_part(s: &str) -> Option<String> {
 }
 
 impl ListQuery {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn parse(raw_query: &str) -> Self {
         let mut out = Self::default();
         for pair in raw_query.split('&') {
@@ -275,7 +279,6 @@ impl ListQuery {
 }
 
 #[derive(Clone, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct NoteEntry {
     pub id: u64,
     pub full_path: SafePath,
@@ -288,7 +291,6 @@ pub(crate) struct NoteEntry {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum WalkError {
     NotADir,
     LimitExceeded,
@@ -305,7 +307,6 @@ pub(crate) enum FolderState {
 }
 
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct NotePatch {
     pub title: Option<String>,
     pub content: Option<String>,
@@ -326,7 +327,6 @@ fn valid_modified(ts: Option<i64>) -> Option<i64> {
     ts.filter(|t| (1..=crate::dav::MAX_MTIME).contains(t))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn etag_matches(header: &str, raw_etag: &str) -> bool {
     let quoted = format!("\"{raw_etag}\"");
     header.split(',').map(str::trim).any(|item| {
@@ -367,7 +367,6 @@ fn build_entry(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn walk_notes(root: &Root, notes_path: &SafePath) -> std::result::Result<Vec<NoteEntry>, WalkError> {
     walk_notes_bounded(root, notes_path, MAX_NOTES, MAX_DIRS)
 }
@@ -447,7 +446,6 @@ pub(crate) fn inspect_notes_folder(root: &Root, notes_path: &SafePath) -> Folder
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn read_note_content(root: &Root, path: &SafePath) -> io::Result<std::result::Result<String, ()>> {
     let (file, meta) = root.open_file(path)?;
     if !meta.is_file || meta.size > NOTE_MAX_BYTES as u64 {
@@ -524,7 +522,6 @@ fn collect_parent_dirs(paths: &[&SafePath]) -> Vec<Option<SafePath>> {
     dirs
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn create_note_fs(
     u: &UserCtx,
     notes_path: &SafePath,
@@ -588,7 +585,6 @@ pub(crate) fn create_note_fs(
     Ok((entry, content.to_owned()))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn update_note_fs(
     u: &UserCtx,
     notes_path: &SafePath,
@@ -702,7 +698,6 @@ pub(crate) fn update_note_fs(
     Ok((entry, final_content))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn delete_note_fs(u: &UserCtx, notes_path: &SafePath, id: u64) -> std::result::Result<(), StatusCode> {
     let root = u.root().map_err(|e| write_status(&e))?;
     let notes = walk_notes(&root, notes_path).map_err(walk_status)?;
@@ -714,6 +709,594 @@ pub(crate) fn delete_note_fs(u: &UserCtx, notes_path: &SafePath, id: u64) -> std
         root.trash(&current.full_path, u.user())
     })
     .map_err(|e| write_status(&e))
+}
+
+// ---------------------------------------------------------------- HTTP layer
+
+const H_VERSIONS: HeaderName = HeaderName::from_static("x-notes-api-versions");
+const H_CURSOR: HeaderName = HeaderName::from_static("x-notes-chunk-cursor");
+
+fn notes_headers(code: StatusCode, etag: Option<&str>, cursor: Option<usize>, body: Body) -> Response {
+    let mut res = Response::new(body);
+    *res.status_mut() = code;
+    let h = res.headers_mut();
+    h.insert(H_VERSIONS, HeaderValue::from_static(API_VERSION));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if code != StatusCode::NOT_MODIFIED {
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+    }
+    if let Some(tag) = etag
+        && let Ok(v) = HeaderValue::from_str(&format!("\"{tag}\""))
+    {
+        h.insert(header::ETAG, v);
+    }
+    if let Some(next) = cursor
+        && let Ok(v) = HeaderValue::from_str(&next.to_string())
+    {
+        h.insert(H_CURSOR, v);
+    }
+    res
+}
+
+fn json_err(code: StatusCode, msg: &str) -> Response {
+    let body = serde_json::json!({ "message": msg }).to_string();
+    notes_headers(code, None, None, Body::from(body))
+}
+
+fn status_err(code: StatusCode) -> Response {
+    let msg = match code {
+        StatusCode::BAD_REQUEST => "Invalid request",
+        StatusCode::NOT_FOUND => "Note not found",
+        StatusCode::CONFLICT => "Conflict",
+        StatusCode::PRECONDITION_FAILED => "Precondition failed",
+        StatusCode::PAYLOAD_TOO_LARGE => "Note too large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "Note is not valid UTF-8",
+        StatusCode::INSUFFICIENT_STORAGE => "Insufficient storage",
+        StatusCode::SERVICE_UNAVAILABLE => "Service unavailable",
+        _ => "Request failed",
+    };
+    json_err(code, msg)
+}
+
+fn serialize_note(entry: &NoteEntry, content: &str, non_utf8: bool, server_ro: bool, exclude: u16) -> String {
+    let mut m = serde_json::Map::with_capacity(10);
+    m.insert("id".into(), serde_json::Value::from(entry.id));
+    if exclude & EX_ETAG == 0 {
+        m.insert("etag".into(), serde_json::Value::from(entry.etag.as_str()));
+    }
+    if exclude & EX_READONLY == 0 {
+        m.insert("readonly".into(), serde_json::Value::from(server_ro || non_utf8));
+    }
+    if exclude & EX_CONTENT == 0 {
+        m.insert("content".into(), serde_json::Value::from(content));
+    }
+    if exclude & EX_TITLE == 0 {
+        m.insert("title".into(), serde_json::Value::from(entry.title.as_str()));
+    }
+    if exclude & EX_CATEGORY == 0 {
+        m.insert("category".into(), serde_json::Value::from(entry.category.as_str()));
+    }
+    if exclude & EX_FAVORITE == 0 {
+        m.insert("favorite".into(), serde_json::Value::from(entry.meta.favorite));
+    }
+    if exclude & EX_MODIFIED == 0 {
+        m.insert("modified".into(), serde_json::Value::from(entry.modified));
+    }
+    if exclude & EX_ERROR == 0 {
+        m.insert("error".into(), serde_json::Value::from(non_utf8));
+    }
+    if exclude & EX_ERROR_TYPE == 0 {
+        m.insert(
+            "errorType".into(),
+            serde_json::Value::from(if non_utf8 { "not_utf8" } else { "" }),
+        );
+    }
+    serde_json::Value::Object(m).to_string()
+}
+
+fn settings_json(notes_path: &str) -> String {
+    serde_json::json!({
+        "notesPath": notes_path,
+        "fileSuffix": ".md",
+        "noteMode": "edit",
+    })
+    .to_string()
+}
+
+async fn read_json_body(mut body: Body, max: usize) -> std::result::Result<Bytes, Response> {
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| json_err(StatusCode::BAD_REQUEST, "Unreadable body"))?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > max {
+                return Err(status_err(StatusCode::PAYLOAD_TOO_LARGE));
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
+async fn user_notes_safe_path(app: &Arc<App>, u: &UserCtx) -> std::result::Result<SafePath, Response> {
+    let app2 = app.clone();
+    let u2 = u.clone();
+    let raw = blocking(move || app2.db.user_notes_path(u2.tenant(), u2.user()))
+        .await?
+        .map_err(|_| status_err(StatusCode::SERVICE_UNAVAILABLE))?
+        .unwrap_or_else(|| "Notes".to_owned());
+    validate_notes_path(&raw).map_err(|_| status_err(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn parse_id(raw: &str) -> Option<u64> {
+    raw.parse::<u64>().ok()
+}
+
+struct StreamState {
+    root: Root,
+    entries: Vec<NoteEntry>,
+    idx: usize,
+    wrote_any: bool,
+    done: bool,
+    prune_before: Option<i64>,
+    exclude: u16,
+    read_only: bool,
+}
+
+fn stream_notes_body(
+    root: Root,
+    entries: Vec<NoteEntry>,
+    prune_before: Option<i64>,
+    exclude: u16,
+    read_only: bool,
+) -> Body {
+    let init = StreamState {
+        root,
+        entries,
+        idx: 0,
+        wrote_any: false,
+        done: false,
+        prune_before,
+        exclude,
+        read_only,
+    };
+    let s = stream::unfold(init, |mut st| async move {
+        loop {
+            if st.done {
+                return None;
+            }
+            let Some(entry) = st.entries.get(st.idx).cloned() else {
+                st.done = true;
+                let tail = if st.wrote_any { "]" } else { "[]" };
+                return Some((Ok::<Bytes, io::Error>(Bytes::from_static(tail.as_bytes())), st));
+            };
+            st.idx += 1;
+            let item_json = if st.prune_before.is_some_and(|t| entry.modified <= t) {
+                format!(r#"{{"id":{}}}"#, entry.id)
+            } else if st.exclude & EX_CONTENT != 0 {
+                // Content excluded: skip disk read (still check UTF-8 only when content is requested).
+                serialize_note(&entry, "", false, st.read_only, st.exclude)
+            } else {
+                let Ok(root_clone) = st.root.try_clone() else {
+                    continue;
+                };
+                let path = entry.full_path.clone();
+                match blocking(move || read_note_content(&root_clone, &path)).await {
+                    Ok(Ok(Ok(text))) => serialize_note(&entry, &text, false, st.read_only, st.exclude),
+                    Ok(Ok(Err(()))) => serialize_note(&entry, "", true, true, st.exclude),
+                    Ok(Err(_)) | Err(_) => continue,
+                }
+            };
+            let prefix = if st.wrote_any { "," } else { "[" };
+            st.wrote_any = true;
+            let mut chunk = String::with_capacity(prefix.len() + item_json.len());
+            chunk.push_str(prefix);
+            chunk.push_str(&item_json);
+            return Some((Ok::<Bytes, io::Error>(Bytes::from(chunk)), st));
+        }
+    });
+    Body::from_stream(s)
+}
+
+/// `GET /index.php/apps/notes/api/v1/notes`
+pub async fn list(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(ip): Extension<ClientIp>,
+    uri: Uri,
+    h: HeaderMap,
+) -> Response {
+    let u = match require_user(&app, &t, ip, &h).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let q = ListQuery::parse(uri.query().unwrap_or(""));
+    let cat_filter = match &q.category {
+        Some(raw) => match validate_category(raw) {
+            Ok(Some(p)) => Some(p.as_str().to_owned()),
+            Ok(None) => Some(String::new()),
+            Err(m) => return json_err(StatusCode::BAD_REQUEST, m),
+        },
+        None => None,
+    };
+    let inm = h
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let u2 = u.clone();
+    let walked = blocking(move || -> std::result::Result<(Root, Vec<NoteEntry>), WalkError> {
+        let root = u2.root().map_err(WalkError::Io)?;
+        let entries = walk_notes(&root, &np)?;
+        Ok((root, entries))
+    })
+    .await;
+    let (root, mut entries) = match walked {
+        Ok(Ok(x)) => x,
+        Ok(Err(e)) => {
+            if matches!(e, WalkError::LimitExceeded) {
+                tracing::warn!(tenant = t.name(), user = u.user(), "notes folder exceeds limits");
+            }
+            return status_err(walk_status(e));
+        }
+        Err(r) => return r,
+    };
+    if let Some(ref cat) = cat_filter {
+        entries.retain(|e| &e.category == cat);
+    }
+    entries.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.rel_path.cmp(&b.rel_path)));
+    let etag_inputs: Vec<(u64, &str, i64)> = entries.iter().map(|e| (e.id, e.etag.as_str(), e.modified)).collect();
+    let col_etag = collection_etag(cat_filter.as_deref(), q.exclude, q.prune_before, &etag_inputs);
+    if q.chunk_cursor == 0
+        && let Some(ref hdr) = inm
+        && etag_matches(hdr, &col_etag)
+    {
+        return notes_headers(StatusCode::NOT_MODIFIED, Some(&col_etag), None, Body::empty());
+    }
+    let total = entries.len();
+    let (slice, next_cursor) = match q.chunk_size {
+        Some(sz) => {
+            let start = q.chunk_cursor.min(total);
+            let end = start.saturating_add(sz).min(total);
+            let next = (end < total).then_some(end);
+            (entries.get(start..end).unwrap_or(&[]).to_vec(), next)
+        }
+        None => (entries, None),
+    };
+    let body = stream_notes_body(root, slice, q.prune_before, q.exclude, app.settings.read_only);
+    notes_headers(StatusCode::OK, Some(&col_etag), next_cursor, body)
+}
+
+/// `GET /index.php/apps/notes/api/v1/notes/{id}`
+pub async fn get(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(ip): Extension<ClientIp>,
+    Path(raw_id): Path<String>,
+    uri: Uri,
+    h: HeaderMap,
+) -> Response {
+    let u = match require_user(&app, &t, ip, &h).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let Some(id) = parse_id(&raw_id) else {
+        return json_err(StatusCode::BAD_REQUEST, "Invalid note id");
+    };
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let q = ListQuery::parse(uri.query().unwrap_or(""));
+    let inm = h
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let read_only = app.settings.read_only;
+
+    let res = blocking(
+        move || -> std::result::Result<(NoteEntry, Option<std::result::Result<String, ()>>), StatusCode> {
+            let root = u.root().map_err(|e| write_status(&e))?;
+            let notes = walk_notes(&root, &np).map_err(walk_status)?;
+            let Some(entry) = notes.into_iter().find(|n| n.id == id) else {
+                return Err(StatusCode::NOT_FOUND);
+            };
+            let tag = http_note_etag(&entry.etag, q.exclude);
+            if inm.as_deref().is_some_and(|hdr| etag_matches(hdr, &tag)) {
+                return Ok((entry, None));
+            }
+            let body = if q.exclude & EX_CONTENT != 0 {
+                Ok(String::new())
+            } else {
+                read_note_content(&root, &entry.full_path).map_err(|e| write_status(&e))?
+            };
+            Ok((entry, Some(body)))
+        },
+    )
+    .await;
+    match res {
+        Ok(Ok((entry, None))) => {
+            let tag = http_note_etag(&entry.etag, q.exclude);
+            notes_headers(StatusCode::NOT_MODIFIED, Some(&tag), None, Body::empty())
+        }
+        Ok(Ok((entry, Some(Ok(text))))) => {
+            let tag = http_note_etag(&entry.etag, q.exclude);
+            let json = serialize_note(&entry, &text, false, read_only, q.exclude);
+            notes_headers(StatusCode::OK, Some(&tag), None, Body::from(json))
+        }
+        Ok(Ok((entry, Some(Err(()))))) => {
+            let tag = http_note_etag(&entry.etag, q.exclude);
+            let json = serialize_note(&entry, "", true, true, q.exclude);
+            notes_headers(StatusCode::OK, Some(&tag), None, Body::from(json))
+        }
+        Ok(Err(code)) => status_err(code),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateBody {
+    title: Option<String>,
+    content: Option<String>,
+    category: Option<String>,
+    favorite: Option<bool>,
+    modified: Option<i64>,
+}
+
+/// `POST /index.php/apps/notes/api/v1/notes`
+pub async fn create(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(ip): Extension<ClientIp>,
+    h: HeaderMap,
+    body: Body,
+) -> Response {
+    let u = match require_user(&app, &t, ip, &h).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = writable_tenant(&app, u.tenant()).await {
+        return r;
+    }
+    let raw = match read_json_body(body, NOTES_BODY_MAX).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let req: CreateBody = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "Invalid JSON"),
+    };
+    let content = req.content.unwrap_or_default();
+    if content.len() > NOTE_MAX_BYTES {
+        return status_err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let category = match req.category.as_deref() {
+        Some(c) => match validate_category(c) {
+            Ok(p) => p,
+            Err(m) => return json_err(StatusCode::BAD_REQUEST, m),
+        },
+        None => None,
+    };
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let title = req.title;
+    let favorite = req.favorite.unwrap_or(false);
+    let modified = req.modified;
+    let res = blocking(move || {
+        create_note_fs(
+            &u,
+            &np,
+            title.as_deref(),
+            &content,
+            category.as_ref(),
+            favorite,
+            modified,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok((entry, text))) => {
+            let json = serialize_note(&entry, &text, false, false, 0);
+            notes_headers(StatusCode::OK, Some(&entry.etag), None, Body::from(json))
+        }
+        Ok(Err(code)) => status_err(code),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateBody {
+    title: Option<String>,
+    content: Option<String>,
+    category: Option<String>,
+    favorite: Option<bool>,
+    modified: Option<i64>,
+}
+
+/// `PUT /index.php/apps/notes/api/v1/notes/{id}`
+pub async fn update(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(ip): Extension<ClientIp>,
+    Path(raw_id): Path<String>,
+    h: HeaderMap,
+    body: Body,
+) -> Response {
+    let u = match require_user(&app, &t, ip, &h).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = writable_tenant(&app, u.tenant()).await {
+        return r;
+    }
+    let Some(id) = parse_id(&raw_id) else {
+        return json_err(StatusCode::BAD_REQUEST, "Invalid note id");
+    };
+    let raw = match read_json_body(body, NOTES_BODY_MAX).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let req: UpdateBody = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "Invalid JSON"),
+    };
+    if req.content.as_ref().is_some_and(|c| c.len() > NOTE_MAX_BYTES) {
+        return status_err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let category = match req.category.as_deref() {
+        Some(c) => match validate_category(c) {
+            Ok(p) => Some(p),
+            Err(m) => return json_err(StatusCode::BAD_REQUEST, m),
+        },
+        None => None,
+    };
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let if_match = h.get(header::IF_MATCH).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let patch = NotePatch {
+        title: req.title,
+        content: req.content,
+        category,
+        favorite: req.favorite,
+        modified: req.modified,
+    };
+    let res = blocking(move || update_note_fs(&u, &np, id, if_match.as_deref(), patch)).await;
+    match res {
+        Ok(Ok((entry, text))) => {
+            let json = serialize_note(&entry, &text, false, false, 0);
+            notes_headers(StatusCode::OK, Some(&entry.etag), None, Body::from(json))
+        }
+        Ok(Err(code)) => status_err(code),
+        Err(r) => r,
+    }
+}
+
+/// `DELETE /index.php/apps/notes/api/v1/notes/{id}`
+pub async fn delete(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(ip): Extension<ClientIp>,
+    Path(raw_id): Path<String>,
+    h: HeaderMap,
+) -> Response {
+    let u = match require_user(&app, &t, ip, &h).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if let Err(r) = writable_tenant(&app, u.tenant()).await {
+        return r;
+    }
+    let Some(id) = parse_id(&raw_id) else {
+        return json_err(StatusCode::BAD_REQUEST, "Invalid note id");
+    };
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    match blocking(move || delete_note_fs(&u, &np, id)).await {
+        Ok(Ok(())) => notes_headers(StatusCode::OK, None, None, Body::from("\"\"")),
+        Ok(Err(code)) => status_err(code),
+        Err(r) => r,
+    }
+}
+
+/// `GET /index.php/apps/notes/api/v1/settings`
+pub async fn get_settings(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(ip): Extension<ClientIp>,
+    h: HeaderMap,
+) -> Response {
+    let u = match require_user(&app, &t, ip, &h).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    notes_headers(StatusCode::OK, None, None, Body::from(settings_json(np.as_str())))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsBody {
+    notes_path: Option<String>,
+    file_suffix: Option<String>,
+    note_mode: Option<String>,
+}
+
+/// `PUT /index.php/apps/notes/api/v1/settings`
+pub async fn put_settings(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(ip): Extension<ClientIp>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let u = match require_user(&app, &t, ip, &h).await {
+        Ok(u) => u,
+        Err(r) => return r,
+    };
+    if app.settings.read_only {
+        return status_err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let req: SettingsBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return json_err(StatusCode::BAD_REQUEST, "Invalid JSON"),
+    };
+    if let Some(ref suf) = req.file_suffix
+        && suf != ".md"
+    {
+        return json_err(StatusCode::BAD_REQUEST, "Only .md notes are supported");
+    }
+    if let Some(ref mode) = req.note_mode
+        && !matches!(mode.as_str(), "edit" | "preview" | "rich")
+    {
+        return json_err(StatusCode::BAD_REQUEST, "Invalid noteMode");
+    }
+    let new_path = match req.notes_path.as_deref() {
+        Some(raw) => match validate_notes_path(raw) {
+            Ok(p) => Some(p),
+            Err(m) => return json_err(StatusCode::BAD_REQUEST, m),
+        },
+        None => None,
+    };
+    let current_path = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let final_path = match new_path {
+        Some(p) => {
+            let app2 = app.clone();
+            let u2 = u.clone();
+            let p_str = p.as_str().to_owned();
+            let saved = blocking(move || app2.db.user_set_notes_path(u2.tenant(), u2.user(), &p_str)).await;
+            match saved {
+                Ok(Ok(true)) => p,
+                Ok(Ok(false)) => return status_err(StatusCode::NOT_FOUND),
+                Ok(Err(_)) => return status_err(StatusCode::SERVICE_UNAVAILABLE),
+                Err(r) => return r,
+            }
+        }
+        None => current_path,
+    };
+    notes_headers(
+        StatusCode::OK,
+        None,
+        None,
+        Body::from(settings_json(final_path.as_str())),
+    )
 }
 
 #[cfg(test)]
@@ -1115,5 +1698,29 @@ mod fs_tests {
         assert_eq!(back[0].id, created.id);
         assert_eq!(back[0].full_path, restored);
         assert!(back[0].meta.favorite);
+    }
+
+    #[tokio::test]
+    async fn stream_handles_concurrent_deletion_with_valid_json() {
+        let e = env();
+        let (u, disk) = alice(&e);
+        let np = SafePath::new("Notes").unwrap();
+        let (n1, _) = create_note_fs(&u, &np, Some("First"), "one", None, false, None).unwrap();
+        let (n2, _) = create_note_fs(&u, &np, Some("Second"), "two", None, false, None).unwrap();
+        let entries = vec![n1.clone(), n2.clone()];
+
+        // First vanishes between pass 1 and pass 2 -> valid 1-element array, no leading comma.
+        std::fs::remove_file(disk.join(n1.full_path.as_str())).unwrap();
+        let body = stream_notes_body(u.root().unwrap(), entries.clone(), None, 0, false);
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["id"], n2.id);
+
+        // Both vanish -> valid empty array `[]`.
+        std::fs::remove_file(disk.join(n2.full_path.as_str())).unwrap();
+        let body = stream_notes_body(u.root().unwrap(), entries, None, 0, false);
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        assert_eq!(&bytes[..], b"[]");
     }
 }
