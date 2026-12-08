@@ -4,6 +4,32 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## 0.17.2 — 2026-12-08
+
+### Added
+- **Client thumbnails for PNG, WebP and GIF** (`/index.php/core/preview` and `nc:has-preview`): extends thumbnail
+  generation beyond JPEG using pure-Rust `image-rs` decoders (`png`, `image-webp`, `gif`, all `forbid(unsafe_code)`),
+  bounded at 64 MiB read and 32 MiB decoded before allocation, with alpha channels composited onto white and EXIF
+  orientation preserved.
+
+### Fixed
+- **Thumbnail bursts returning 503**: `/index.php/core/preview` now looks up the file, checks supported formats and
+  handles `If-None-Match` (`304 Not Modified`) before acquiring a `THUMB_CONCURRENCY` slot, so bursts of unsupported
+  files (e.g. videos or PDFs from Nextcloud Android) or cached thumbnails no longer starve JPEG/PNG decoding.
+- **Reverse proxy documentation**: updated the nginx example (`docs/admin/installation.md`, `docs/dev/SURFACE.md`) with
+  upstream `keepalive_timeout 10s` (strictly below Beastbox's 20 s `HEADER_TIMEOUT` to avoid 502 on `POST /login/code`
+  and `PROPFIND`), aligned upload/download timeouts (`60s`), 256 KiB streaming body buffer and targeted gzip.
+
+### Security
+- Updated `serde_json` to `1.0.157` (addresses `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`) and
+  `pin-project-lite` to `0.2.19` (yanked `0.2.17`).
+
+### Tests
+- Unit tests for PNG (RGB, RGBA, Grayscale, GrayscaleAlpha), WebP (RGB, RGBA), GIF (full and offset sub-frames), alpha
+  compositing, truncations and oversized header rejection (`nc::thumb::tests`); end-to-end tests for PNG/WebP/GIF
+  previews and `app.thumbs` saturation regression (`http::tests::client_thumbnails`); `thumb` fuzz target extended to
+  all four decoders.
+
 ## 0.17.1 — 2026-12-05
 
 ### Changed
