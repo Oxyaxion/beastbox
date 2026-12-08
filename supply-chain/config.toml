@@ -67,6 +67,10 @@ criteria = "safe-to-deploy"
 version = "0.12.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.byteorder-lite]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.bytes]]
 version = "1.12.1"
 criteria = "safe-to-deploy"
@@ -115,6 +119,10 @@ criteria = "safe-to-run"
 version = "0.1.15"
 criteria = "safe-to-deploy"
 
+[[exemptions.flate2]]
+version = "1.1.8"
+criteria = "safe-to-deploy"
+
 [[exemptions.futures-task]]
 version = "0.3.34"
 criteria = "safe-to-deploy"
@@ -129,6 +137,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.getrandom]]
 version = "0.4.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.gif]]
+version = "0.14.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.hashbrown]]
@@ -169,6 +181,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.hyper-util]]
 version = "0.1.21"
+criteria = "safe-to-deploy"
+
+[[exemptions.image-webp]]
+version = "0.2.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.itoa]]
@@ -228,7 +244,11 @@ version = "0.6.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.pin-project-lite]]
-version = "0.2.17"
+version = "0.2.19"
+criteria = "safe-to-deploy"
+
+[[exemptions.png]]
+version = "0.18.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.proc-macro2]]
@@ -249,6 +269,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.qrcode]]
 version = "0.14.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.quick-error]]
+version = "2.0.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.quick-xml]]
@@ -316,7 +340,7 @@ version = "1.0.229"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json]]
-version = "1.0.154"
+version = "1.0.149"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_spanned]]
@@ -333,6 +357,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.signal-hook-registry]]
 version = "1.4.8"
+criteria = "safe-to-deploy"
+
+[[exemptions.simd-adler32]]
+version = "0.3.10"
 criteria = "safe-to-deploy"
 
 [[exemptions.slab]]
@@ -433,6 +461,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.wasi]]
 version = "0.11.1+wasi-snapshot-preview1"
+criteria = "safe-to-deploy"
+
+[[exemptions.weezl]]
+version = "0.1.12"
 criteria = "safe-to-deploy"
 
 [[exemptions.windows-sys]]

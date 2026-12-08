@@ -407,10 +407,9 @@ fn render(out: &mut String, href: &str, m: &Meta, want: &Want, space: Option<&Sp
     });
 }
 
-/// `nc:has-preview`: JPEG files get a thumbnail (`nc::thumb`); a corrupt one gives a 404 and the client's icon.
+/// `nc:has-preview`: supported image formats get a thumbnail (`nc::thumb`); a corrupt one gives a 404 and the client's icon.
 pub(crate) fn has_preview(name: &str, m: &Meta) -> String {
-    let n = name.to_ascii_lowercase();
-    let yes = m.is_file && (n.ends_with(".jpg") || n.ends_with(".jpeg"));
+    let yes = m.is_file && crate::nc::thumb::Format::from_name(name).is_some();
     format!("<nc:has-preview>{yes}</nc:has-preview>")
 }
 

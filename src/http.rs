@@ -2353,13 +2353,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn client_thumbnails() {
-        use crate::nc::thumb::tests::{photo, size};
+        use crate::nc::thumb::tests::{gif_img, photo, png_rgba, size, webp_img};
         let e = env();
         let app = &e.app;
         let auth = basic("alice", &token(&e, "alpha"));
         let a = [A, ("authorization", auth.as_str())];
         let f = "/remote.php/dav/files/alice";
         send(app, "PUT", &format!("{f}/plage.JPG"), &a, &photo(800, 400, 6)).await;
+        send(app, "PUT", &format!("{f}/shot.png"), &a, &png_rgba(200, 100)).await;
+        send(app, "PUT", &format!("{f}/pic.webp"), &a, &webp_img(200, 100, true)).await;
+        send(
+            app,
+            "PUT",
+            &format!("{f}/anim.gif"),
+            &a,
+            &gif_img(120, 60, 0, 0, 120, 60),
+        )
+        .await;
         send(app, "PUT", &format!("{f}/notes.txt"), &a, b"x").await;
         let props = r#"<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><oc:fileid/><nc:has-preview/></d:prop></d:propfind>"#;
         let auth = auth.as_str();
@@ -2377,6 +2387,12 @@ pub(crate) mod tests {
             (id, b.contains("<nc:has-preview>true</nc:has-preview>"))
         };
         let (jpg, yes) = find("plage.JPG").await;
+        assert!(yes);
+        let (png_id, yes) = find("shot.png").await;
+        assert!(yes);
+        let (webp_id, yes) = find("pic.webp").await;
+        assert!(yes);
+        let (gif_id, yes) = find("anim.gif").await;
         assert!(yes);
         let (txt, no) = find("notes.txt").await;
         assert!(!no);
@@ -2400,6 +2416,17 @@ pub(crate) mod tests {
         // Short side 96, turned upright (taken in portrait).
         let (w, h, _) = size(&body);
         assert_eq!((w, h), (96, 192));
+        // PNG, WebP and GIF: served as JPEG thumbnails too.
+        for (id, want, expected) in [
+            (&png_id, 50, (100, 50)),
+            (&webp_id, 50, (100, 50)),
+            (&gif_id, 30, (60, 30)),
+        ] {
+            let (s, ct, b) = get(url(id, want)).await;
+            assert_eq!((s, ct.unwrap()), (StatusCode::OK, "image/jpeg".parse().unwrap()));
+            let (w, h, _) = size(&b);
+            assert_eq!((w, h), expected);
+        }
         // Side above the cap: capped, still served.
         let (_, _, big) = get(url(&jpg, 5000)).await;
         assert_eq!(size(&big).0, 400);
@@ -2412,6 +2439,12 @@ pub(crate) mod tests {
             StatusCode::NOT_MODIFIED
         );
         assert_eq!(status(app, "GET", &url(&jpg, 96), &inm).await, StatusCode::NOT_MODIFIED);
+        // Unsupported formats, unknown ids and 304 never wait on `app.thumbs` (regression: Android bursts caused 503).
+        let _held = e.state.thumbs.acquire_many(THUMB_CONCURRENCY as u32).await.unwrap();
+        assert_eq!(status(app, "GET", &url(&txt, 96), &a).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(app, "GET", &url("123", 96), &a).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(app, "GET", &url(&jpg, 96), &inm).await, StatusCode::NOT_MODIFIED);
+        drop(_held);
         let miss = [A, ("authorization", auth), ("if-none-match", "\"other\"")];
         assert_eq!(
             status(app, "GET", &format!("{f}/plage.JPG"), &miss).await,
@@ -2419,7 +2452,7 @@ pub(crate) mod tests {
         );
         assert_eq!(status(app, "GET", &url(&jpg, 96), &miss).await, StatusCode::OK);
         assert_eq!(status(app, "GET", &url(&jpg, 96), &[A]).await, StatusCode::UNAUTHORIZED);
-        // Not a JPEG, unknown, malformed, no size: 404.
+        // Unsupported, unknown, malformed, no size: 404.
         for u in [
             url(&jpg, 0),
             url(&txt, 96),

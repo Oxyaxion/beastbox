@@ -40,7 +40,7 @@ before any routing) → explicit route, otherwise 404; unlisted method 405.
 | (b) authenticated | GET | `/ocs/v{1,2}.php/cloud/user` | app password |
 | (b) authenticated | POST | `/web/account/qr` (connect the mobile app) | web session + CSRF + **reproof** (as the Login Flow); creates an app password **waiting for its first use**: gone after 10 minutes if unused, kept once used, a new QR code cancels the previous one not used yet; shown once in the page (`no-store`), never again; QR content `nc://login/user:…&password:…&server:…` (property-tested) |
 | (b) authenticated | GET | `/index.php/f/<fileid>` (clients' "open in the browser") | web session, otherwise to `/login?next=`; the identifier is looked up in the user's own index only, then checked on disk; redirect to the item's web page. The login's return address only accepts `/index.php/f/<digits>` (never another site: **property-tested**) |
-| (b) authenticated | GET | `/index.php/core/preview?fileId=&x=&y=` (client thumbnails) | app password; `fileId` looked up in the user's own index only; `.jpg`/`.jpeg` only; supports `If-None-Match` (`304 Not Modified`); thumbnail decoded on request, never stored: side capped at 1,280 px, ≤ 64 MiB read, ≤ 100 Mpx (progressive ≤ 12 Mpx) and decoded buffer ≤ 32 MiB checked **before** decoding, 2 decodings at once (10 s wait, then 503); decoder and our code **fuzzed** (`fuzz/fuzz_targets/thumb.rs`) |
+| (b) authenticated | GET | `/index.php/core/preview?fileId=&x=&y=` (client thumbnails) | app password; `fileId` looked up in the user's own index only; `.jpg`/`.jpeg`/`.png`/`.webp`/`.gif` only; supports `If-None-Match` (`304 Not Modified`); unsupported formats, unknown ids and `304` never take a concurrency slot; thumbnail decoded on request, never stored: side capped at 1,280 px, ≤ 64 MiB read, ≤ 100 Mpx (progressive JPEG ≤ 12 Mpx) and decoded buffer ≤ 32 MiB checked **before** decoding, 2 decodings at once (10 s wait, then 503); decoders and our code **fuzzed** (`fuzz/fuzz_targets/thumb.rs`) |
 | (b) authenticated | OPTIONS, PROPFIND (Depth 0/1), PROPPATCH (`oc:favorite` only, all or nothing), GET, HEAD, PUT, MKCOL, MOVE, COPY, DELETE | `/remote.php/dav/files/{user}/…`, `/remote.php/webdav/…` | app password; `{user}` = the authenticated one, otherwise 404; PROPPATCH body ≤ 64 KiB, **fuzzed** (`fuzz/fuzz_targets/proppatch.rs`) |
 | (b) authenticated | MKCOL, PUT, MOVE (`.file`), DELETE, PROPFIND | `/remote.php/dav/uploads/{user}/{id}/…` (upload v2) | same; `id` = `[A-Za-z0-9_.-]{1,128}`; chunks 1 to 10,000 |
 | (b) authenticated | GET, POST | `/ocs/v{1,2}.php/apps/files_sharing/api/v1/shares` (client links) | app password; only public links (type 3); permissions mapped to the closest access **never above what is asked and never refused** (a refusal leaves the desktop client stuck): read+create → read and upload (folders; a file gets read only), create → drop (folders), read without create → read only; same rules as the web page (`web::share::create_link`): password ≥ 8 (argon2id, bounded), future expiry, label ≤ 100 and note ≤ 1,000 characters without control characters (shown escaped), persistent identity; listing limited to the user's own live links whose target is still in place; answer in JSON (`format=json` or `Accept`, desktop client) or XML (default, Android app), every value escaped; **fuzzed** (`http` target), **model-based test** (`nc::share_model`). PROPFIND: `oc:share-types` (the user's own live links, read only when asked) and `ocs:share-permissions` (17 file, 21 folder) |
@@ -147,7 +147,9 @@ revoked, deleted with the account. Visible only to the link's owner.
 
 **Required proxy settings**: `proxy_request_buffering off; proxy_buffering off;` (measured: `VALIDATION.md` §7);
 `proxy_set_header X-Real-IP $remote_addr;` (overwrites the client's value: it is the IP used by the failure limits; without
-it, every request counts against the proxy's IP).
+it, every request counts against the proxy's IP); with upstream HTTP/1.1 keep-alive, set the proxy's upstream
+`keepalive_timeout` strictly below Beastbox's 20 s `HEADER_TIMEOUT` (e.g. `10s`) to prevent 502 on non-idempotent requests
+(`POST /login/code`, `PROPFIND`).
 
 ## Files read and written
 | Path | Access | Note |
@@ -177,10 +179,10 @@ it, every request counts against the proxy's IP).
 - `serde_json` — **risk area** (OIDC): the provider's discovery document (≤ 256 KiB) and the `id_token` payload (≤ 64 KiB), both
   size-bounded **before** parsing. Fuzzed: `fuzz/fuzz_targets/oidc_url.rs` (destination grammar) and `oidc_provider.rs`
   (arbitrary bytes as a discovery document, a token response and an `id_token`).
-- `jpeg-decoder` — **risk area**: decodes the user's own JPEG files for thumbnails (`platform_independent`:
-  `forbid(unsafe_code)`, no dependency). Its size limit is checked after decoding: Beastbox checks the dimensions before.
-  `jpeg-encoder` writes the thumbnail (`forbid(unsafe_code)` without `simd`, no dependency). EXIF orientation read by
-  Beastbox (`orientation`). All fuzzed (`fuzz/fuzz_targets/thumb.rs`).
+- `jpeg-decoder`, `png`, `image-webp`, `gif` — **risk area**: decode the user's own JPEG, PNG, WebP and GIF files for
+  thumbnails (all `image-rs`, `forbid(unsafe_code)`). Dimensions and decoded buffer size (≤ 32 MiB) are checked before
+  allocating; alpha channels are composited onto white. `jpeg-encoder` writes the thumbnail (`forbid(unsafe_code)`
+  without `simd`, no dependency). EXIF orientation read by Beastbox (`orientation`). All fuzzed (`fuzz/fuzz_targets/thumb.rs`).
 
 ## Known limits
 - Header timeout (20 s) and connection count bounded; a request body that stops arriving is cut after 60 s of silence

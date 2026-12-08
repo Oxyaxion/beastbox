@@ -32,15 +32,43 @@ sysrc beastbox_enable=YES && service beastbox start                             
 
 ## Reverse proxy (nginx)
 ```nginx
-location / {
-    proxy_pass http://127.0.0.1:8080;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_set_header X-Real-IP $remote_addr;      # overwrites the client's value
-    proxy_set_header X-Forwarded-Host "";
-    proxy_request_buffering off;
-    proxy_buffering off;
-    client_max_body_size 0;
+upstream beastbox {
+    server 127.0.0.1:8080;
+    keepalive 8;
+    keepalive_timeout 10s;                        # strictly below Beastbox's 20 s HEADER_TIMEOUT
+}
+
+server {
+    # TLS, server_name, logs, HSTS …
+    keepalive_timeout 65s;                        # keep client sessions warm across 2FA & 30 s polls
+    client_body_timeout 60s;                      # aligned with Beastbox's 60 s BODY_IDLE
+    send_timeout 60s;
+
+    # WebDAV GET serves files as application/octet-stream (never compressed);
+    # compress UI assets, PROPFIND XML and OCS JSON.
+    gzip on;
+    gzip_types text/css text/javascript application/javascript image/svg+xml application/xml application/json;
+    gzip_min_length 1024;
+    gzip_proxied any;
+    gzip_vary on;
+
+    location / {
+        proxy_pass http://beastbox;
+        proxy_http_version 1.1;
+        proxy_redirect off;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;  # overwrites the client's value
+        proxy_set_header X-Forwarded-Host "";
+        proxy_request_buffering off;
+        proxy_buffering off;
+        client_max_body_size 0;
+        client_body_buffer_size 256k;             # matches Beastbox's 256 KiB write batch
+        proxy_connect_timeout 5s;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 6000s;                 # large chunked-upload MOVE assembly
+    }
 }
 ```
 Behind an SSO, exempt: `/status.php`, `/index.php/204`, `/index.php/login/v2`, `/index.php/core/preview`, `/remote.php/`, `/ocs/`, `/s/`.

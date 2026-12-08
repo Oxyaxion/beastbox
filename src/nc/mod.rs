@@ -28,10 +28,11 @@ pub mod share;
 mod share_model;
 pub mod thumb;
 
-/// `GET /index.php/core/preview?fileId=…&x=…&y=…` (desktop and Android clients): a thumbnail of a JPEG photo, computed
-/// on request and never stored (`thumb`), found by `oc:fileid` in the user's own index. At most `THUMB_CONCURRENCY`
-/// decodings at once; beyond 10 s of waiting, 503 (the client asks again later). Anything else (other type, unknown
-/// or stale `fileId`, corrupt or too big image): 404, the client keeps its icon.
+/// `GET /index.php/core/preview?fileId=…&x=…&y=…` (desktop and Android clients): a thumbnail of a JPEG, PNG, WebP or
+/// GIF image, computed on request and never stored (`thumb`), found by `oc:fileid` in the user's own index. Lookup,
+/// unsupported formats and `304 Not Modified` never take a `THUMB_CONCURRENCY` slot: at most `THUMB_CONCURRENCY`
+/// decodings run at once; beyond 10 s of waiting, 503 (the client asks again later). Anything else (other type,
+/// unknown or stale `fileId`, corrupt or too big image): 404, the client keeps its icon.
 pub async fn preview(
     State(app): State<Arc<App>>,
     Extension(t): Extension<TenantCtx>,
@@ -57,49 +58,66 @@ pub async fn preview(
     let Some(id) = id.filter(|_| side > 0) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(10), app.thumbs.acquire()).await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
     let inm = h
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    enum Preview {
-        Image(Vec<u8>, String),
+    enum Lookup {
+        Decode(std::fs::File, thumb::Format, String),
         NotModified(String),
         NotFound,
     }
-    let found = blocking(move || -> std::io::Result<Preview> {
+    let lookup = blocking(move || -> std::io::Result<Lookup> {
         let root = u.root()?;
         let q = crate::index::Query {
             fileid: Some(id),
-            files_named: Some(|n| {
-                let n = n.to_ascii_lowercase();
-                n.ends_with(".jpg") || n.ends_with(".jpeg")
-            }),
+            files_named: Some(|n| thumb::Format::from_name(n).is_some()),
             ..Default::default()
         };
         let hits = u.tenant().index().search(u.user(), &root, &q)?.hits;
-        let Some(p) = hits.first().and_then(|h| crate::fs::SafePath::new(&h.path).ok()) else {
-            return Ok(Preview::NotFound);
+        let Some((p, fmt)) = hits.first().and_then(|h| {
+            let fmt = thumb::Format::from_name(&h.name)?;
+            Some((crate::fs::SafePath::new(&h.path).ok()?, fmt))
+        }) else {
+            return Ok(Lookup::NotFound);
         };
         let (f, m) = root.open_file(&p)?;
         // Replaced since indexing: never another file's thumbnail.
         if crate::etag::fileid(&m) != id {
-            return Ok(Preview::NotFound);
+            return Ok(Lookup::NotFound);
         }
         let tag = format!("\"{}\"", crate::etag::of(&m));
         if crate::dav::if_none_match(inm.as_deref(), &tag) {
-            return Ok(Preview::NotModified(tag));
+            return Ok(Lookup::NotModified(tag));
         }
-        Ok(match thumb::make(f, side) {
-            Some(t) => Preview::Image(t, tag),
-            None => Preview::NotFound,
-        })
+        Ok(Lookup::Decode(f, fmt, tag))
     })
     .await;
-    match found {
-        Ok(Ok(Preview::Image(jpeg, tag))) => (
+    let (f, fmt, tag) = match lookup {
+        Ok(Ok(Lookup::Decode(f, fmt, tag))) => (f, fmt, tag),
+        Ok(Ok(Lookup::NotModified(tag))) => {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, tag),
+                    (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),
+                ],
+            )
+                .into_response();
+        }
+        Ok(Ok(Lookup::NotFound)) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(tenant = t.name(), "preview: {e}");
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(r) => return r,
+    };
+    let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(10), app.thumbs.acquire()).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match blocking(move || thumb::make(f, fmt, side)).await {
+        Ok(Some(jpeg)) => (
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "image/jpeg".to_owned()),
@@ -109,20 +127,7 @@ pub async fn preview(
             jpeg,
         )
             .into_response(),
-        Ok(Ok(Preview::NotModified(tag))) => (
-            StatusCode::NOT_MODIFIED,
-            [
-                (header::ETAG, tag),
-                (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),
-            ],
-        )
-            .into_response(),
-        Ok(Ok(Preview::NotFound)) => StatusCode::NOT_FOUND.into_response(),
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND.into_response(),
-        Ok(Err(e)) => {
-            tracing::warn!(tenant = t.name(), "preview: {e}");
-            StatusCode::NOT_FOUND.into_response()
-        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(r) => r,
     }
 }

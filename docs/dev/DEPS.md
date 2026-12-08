@@ -28,6 +28,9 @@ MSRV: Rust 1.95 (edition 2024, `let` chains). `Cargo.lock` committed.
 | tower-service | 0.3 | — | calling the axum router from the accept loop (already pulled by axum) | tower-rs | — |
 | askama | 0.16.1 | 2026-09 | HTML templates of the web interface (J3), automatic escaping at compile time | askama-rs | maud (last release 2025-02, 9 M downloads: less solid) |
 | jpeg-decoder | 0.3.2 | 2025-06 | client thumbnails: JPEG decoded at 1/2, 1/4 or 1/8 of the size (scaled IDCT); `platform_independent` = `forbid(unsafe_code)`, no dependency; maintenance mode but 99 M downloads | image-rs | `image` (pulls zune-jpeg with SIMD `unsafe`, no scaled decoding: 36 MB for a 12 Mpx photo); zune-jpeg alone (same) |
+| png | 0.18.1 | 2026 | client thumbnails: PNG decoding (`forbid(unsafe_code)`), bounded by `Limits { bytes }` before allocation; reuses `bitflags` and `crc32fast` | image-rs | `image` (pulls unused formats and `unsafe` SIMD decoders) |
+| image-webp | 0.2.5 | 2026 | client thumbnails: WebP decoding (`forbid(unsafe_code)`), tiny dependency tree (`byteorder-lite`, `quick-error`) | image-rs | `libwebp` (C library, incompatible with zero-C policy) |
+| gif | 0.14.2 | 2026 | client thumbnails: first-frame GIF decoding (`forbid(unsafe_code)`), without `color_quant` (`weezl` only) | image-rs | `image` |
 | jpeg-encoder | 0.7.1 | 2026-07 | client thumbnails: writing the JPEG; without `simd` = `forbid(unsafe_code)`, no dependency; the JPEG encoder of `image` | vstroebel | — |
 | pulldown-cmark | 0.13.6 | 2026-10 | Markdown preview (§8.7), no options; raw HTML and non-http(s)/mailto links dropped by Beastbox | raphlinus | + ammonia (~20 crates of html5ever): rejected, CSP and filtering are enough |
 | qrcode | 0.14.1 | 2024 | QR code to connect the mobile app (account page), drawn as inline SVG; without default features (`svg` only): no dependency, no `unsafe` (checked) | kennytm | fast_qr (younger, less used) |
@@ -35,7 +38,7 @@ MSRV: Rust 1.95 (edition 2024, `let` chains). `Cargo.lock` committed.
 | rustls | 0.23.46 | — | TLS client of the OIDC back channel (token endpoint), `ring` provider, `std`, `tls12` | rustls-org | OpenSSL bindings (not in the base system, C build), `ureq` (own stack) |
 | tokio-rustls | 0.26.6 | — | that TLS stack on tokio | rustls-org | handling `TlsStream` by hand |
 | rustls-pki-types | 1.16 | — | certificate and key types of rustls; `std` reads the CA file | rustls-org | webpki-roots (the configured CA file replaces it) |
-| serde_json | 1.0.154 | — | **risk area**: provider discovery document and `id_token` payload (size-bounded before parsing, fuzzed) | dtolnay | simd-json (`unsafe`), `json` (unmaintained) |
+| serde_json | 1.0.157 | — | **risk area**: provider discovery document and `id_token` payload (size-bounded before parsing, fuzzed) | dtolnay | simd-json (`unsafe`), `json` (unmaintained) |
 | subtle | 2.6.1 | — | constant-time comparison of `state` and `nonce` | dalek-cryptography | a hand-written compare (optimized away) |
 | http-body-util | 0.1.5 | — | collecting the bounded response body of the back channel (already in the tree through axum) | hyperium | matching `Frame` by hand |
 | bytes | 1.12.1 | — | buffers of that exchange (already in the tree through axum/hyper) | tokio-rs | `Vec<u8>` copies |

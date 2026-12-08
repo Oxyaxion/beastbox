@@ -43,7 +43,10 @@ src/fs/trash.rs: replace < with <= in remove_tree  # the cache of open folders h
 src/fs/trash.rs: replace | with ^ in Root::read_slot  # O_RDONLY is 0: or and xor give the same flags (the `&` mutant hangs on a FIFO and is caught)
 src/fs/write.rs: delete ! in Root::rename  # the second fsync (old parent of a move) only matters after a power cut: nothing a test can observe
 src/fs/write.rs: replace | with ^ in Root::subtree_exceeds_depth  # O_RDONLY is 0: or and xor give the same flags
-src/nc/thumb.rs: replace > with >= in make  # differs only for an image decoding to exactly the 32 MiB cap: both answers are safe (the cap bounds memory)
+src/nc/thumb.rs: replace > with >= in decode_jpeg  # differs only for an image decoding to exactly the 32 MiB cap: both answers are safe (the cap bounds memory)
+src/nc/thumb.rs: replace > with >= in bounded_reader  # differs only at exactly 64 MiB: both answers are safe (the cap bounds CPU/IO)
+src/nc/thumb.rs: replace > with >= in decode_webp  # differs only at exactly 32 MiB: both answers are safe (the cap bounds memory)
+src/nc/thumb.rs: replace > with >= in decode_gif  # differs only at exactly 32 MiB: both answers are safe (the cap bounds memory)
 src/nc/thumb.rs: replace < with > in shrink  # the decoder returns exactly width x height x channels bytes, so the guard is never true either way
 src/web/guard.rs: delete match arm Ok(Err(e)) in session_any  # the arm only writes a log line; the next arm gives the same `None`
 src/web/zip.rs: replace - with + in Zip::step  # only the size of each read changes: the archive's bytes are the same (zip_roundtrip_with_unzip)

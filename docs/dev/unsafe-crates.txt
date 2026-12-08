@@ -16,6 +16,7 @@ cmov  # baseline 2026-11-20
 const-oid  # baseline 2026-11-20
 crc32fast  # baseline 2026-11-20
 errno  # baseline 2026-11-20
+flate2  # png (client thumbnails): MaybeUninit buffer handling for deflate/inflate streams (rust-lang)
 foldhash  # baseline 2026-11-20
 futures-core  # baseline 2026-11-20
 futures-task  # baseline 2026-11-20
@@ -53,6 +54,7 @@ sha1  # baseline 2026-11-20
 sha2  # baseline 2026-11-20
 sharded-slab  # baseline 2026-11-20
 signal-hook-registry  # baseline 2026-11-20
+simd-adler32  # png (via miniz_oxide/fdeflate): x86 SIMD intrinsics for Adler-32 checksums
 slab  # baseline 2026-11-20
 smallvec  # baseline 2026-11-20
 socket2  # baseline 2026-11-20
