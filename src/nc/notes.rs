@@ -90,7 +90,9 @@ fn clean_title_stem(raw: &str) -> Option<String> {
             prev_space = false;
         }
     }
-    let trimmed = out.trim().trim_start_matches('.').trim();
+    let trimmed = out
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
     if trimmed.is_empty() {
         return None;
     }
@@ -102,7 +104,11 @@ fn clean_title_stem(raw: &str) -> Option<String> {
         }
         cut = next;
     }
-    let final_stem = trimmed.get(..cut).unwrap_or("").trim().trim_start_matches('.').trim();
+    let final_stem = trimmed
+        .get(..cut)
+        .unwrap_or("")
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
     if final_stem.is_empty() {
         None
     } else {
@@ -414,6 +420,9 @@ fn walk_notes_bounded(
             };
             if meta.is_dir {
                 if depth < MAX_CATEGORY_DEPTH {
+                    if dirs_seen.saturating_add(stack.len()) >= max_dirs {
+                        return Err(WalkError::LimitExceeded);
+                    }
                     stack.push((full_path, rel_path, depth + 1));
                 }
             } else if meta.is_file
@@ -1059,8 +1068,8 @@ pub async fn create(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if let Err(r) = writable_tenant(&app, u.tenant()).await {
-        return r;
+    if writable_tenant(&app, u.tenant()).await.is_err() {
+        return status_err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let raw = match read_json_body(body, NOTES_BODY_MAX).await {
         Ok(b) => b,
@@ -1132,8 +1141,8 @@ pub async fn update(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if let Err(r) = writable_tenant(&app, u.tenant()).await {
-        return r;
+    if writable_tenant(&app, u.tenant()).await.is_err() {
+        return status_err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let Some(id) = parse_id(&raw_id) else {
         return json_err(StatusCode::BAD_REQUEST, "Invalid note id");
@@ -1160,7 +1169,13 @@ pub async fn update(
         Ok(p) => p,
         Err(r) => return r,
     };
-    let if_match = h.get(header::IF_MATCH).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let if_match = match h.get(header::IF_MATCH) {
+        None => None,
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => return status_err(StatusCode::PRECONDITION_FAILED),
+        },
+    };
     let patch = NotePatch {
         title: req.title,
         content: req.content,
@@ -1191,8 +1206,8 @@ pub async fn delete(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if let Err(r) = writable_tenant(&app, u.tenant()).await {
-        return r;
+    if writable_tenant(&app, u.tenant()).await.is_err() {
+        return status_err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let Some(id) = parse_id(&raw_id) else {
         return json_err(StatusCode::BAD_REQUEST, "Invalid note id");
@@ -1414,6 +1429,9 @@ mod unit_tests {
         assert_eq!(sanitize_explicit_title("..."), "New note");
         assert_eq!(sanitize_explicit_title("///"), "New note");
         assert_eq!(sanitize_explicit_title(""), "New note");
+        assert_eq!(sanitize_explicit_title(". . .a"), "a");
+        assert_eq!(sanitize_explicit_title(".././.a"), "a");
+        assert_eq!(sanitize_explicit_title(". . ."), "New note");
         assert_eq!(
             sanitize_explicit_title("..a/b\\c:d*e?f\"g<h>i|j\nk"),
             "a b c d e f g h i j k"

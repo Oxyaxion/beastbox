@@ -835,6 +835,7 @@ pub mod fuzz {
         let ocs_public = ["/ocs/v1.php/cloud/capabilities", "/ocs/v2.php/cloud/capabilities"];
         let needs = if path.starts_with("/remote.php/")
             || path.starts_with("/index.php/core/preview")
+            || path.starts_with("/index.php/apps/notes/")
             || ((path.starts_with("/ocs/v1.php/") || path.starts_with("/ocs/v2.php/"))
                 && !ocs_public.contains(&path.as_str()))
         {
@@ -3010,6 +3011,18 @@ pub(crate) mod tests {
         let etag1b = n1b["etag"].as_str().unwrap().to_owned();
         assert_ne!(etag1b, etag1);
 
+        // Non-UTF-8 If-Match header must fail closed with 412 (never silently overwrite).
+        let req = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/index.php/apps/notes/api/v1/notes/{id1}"))
+            .header("host", A.1)
+            .header("authorization", auth.as_str())
+            .header(header::IF_MATCH, HeaderValue::from_bytes(b"\xff\xfe").unwrap())
+            .body(Body::from(r#"{"content":"overwrite"}"#))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::PRECONDITION_FAILED);
+
         // Wrong If-Match -> 412.
         let put_bad = [A, ("authorization", auth.as_str()), ("if-match", "\"stale\"")];
         let (s, _, _) = call(
@@ -3426,39 +3439,47 @@ pub(crate) mod tests {
         let ro_arr: Vec<serde_json::Value> = serde_json::from_str(&b).unwrap();
         assert_eq!(ro_arr[0]["readonly"], true);
         let ro_id = ro_arr[0]["id"].as_u64().unwrap();
-        assert_eq!(
-            call(
-                &e_ro.app,
-                "POST",
-                "/index.php/apps/notes/api/v1/notes",
-                &roh,
-                r#"{"content":"x"}"#
-            )
-            .await
-            .0,
-            StatusCode::SERVICE_UNAVAILABLE
+        let (s, h, b) = call(
+            &e_ro.app,
+            "POST",
+            "/index.php/apps/notes/api/v1/notes",
+            &roh,
+            r#"{"content":"x"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(h.get("x-notes-api-versions").unwrap(), "1.3");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&b).is_ok(),
+            "expected JSON 503: {b}"
         );
-        assert_eq!(
-            call(
-                &e_ro.app,
-                "PUT",
-                &format!("/index.php/apps/notes/api/v1/notes/{ro_id}"),
-                &roh,
-                r#"{"content":"x"}"#,
-            )
-            .await
-            .0,
-            StatusCode::SERVICE_UNAVAILABLE
+        let (s, h, b) = call(
+            &e_ro.app,
+            "PUT",
+            &format!("/index.php/apps/notes/api/v1/notes/{ro_id}"),
+            &roh,
+            r#"{"content":"x"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(h.get("x-notes-api-versions").unwrap(), "1.3");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&b).is_ok(),
+            "expected JSON 503: {b}"
         );
-        assert_eq!(
-            status(
-                &e_ro.app,
-                "DELETE",
-                &format!("/index.php/apps/notes/api/v1/notes/{ro_id}"),
-                &roh
-            )
-            .await,
-            StatusCode::SERVICE_UNAVAILABLE
+        let (s, h, b) = call(
+            &e_ro.app,
+            "DELETE",
+            &format!("/index.php/apps/notes/api/v1/notes/{ro_id}"),
+            &roh,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(h.get("x-notes-api-versions").unwrap(), "1.3");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&b).is_ok(),
+            "expected JSON 503: {b}"
         );
         assert_eq!(
             call(

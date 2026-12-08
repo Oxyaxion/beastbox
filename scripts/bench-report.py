@@ -35,6 +35,7 @@ SELF = pathlib.Path(__file__).read_text()
 MODELS = {
     "dav::model::webdav_follows_the_model": "Model-based: random MKCOL, PUT, DELETE, MOVE, COPY sequences vs an in-memory model; tree, contents, file identities, folder ETags after every step",
     "nc::share_model::client_links_follow_the_model": "Model-based: random link creations, changes, revocations through the OCS API; what clients list and what a guest can actually do",
+    "nc::notes_model::notes_follow_the_model": "Model-based: random Nextcloud Notes v1.3 create, update (If-Match), delete, list (category/exclude/chunking) and settings sequences vs an in-memory model, with cross-tenant isolation",
     "dav::isolation::alice_never_touches_bob": "User isolation: random requests from one user, aimed at another user of the same tenant (his WebDAV path, traversal, Destination, file ids, his link), never succeed on his space, never return his names or contents, change no byte, xattr or database row of his",
     "admin::tests::weakness_is_monotonic": "Password policy: below the length always refused; a password accepted at a minimum stays accepted at a lower one and never contains the account name",
     "admin::tests::must_change_follows_who_set_the_password": "Password set by the administrator: random sets, refusals, disable/enable, sign-ins on 4 accounts in 2 tenants; must change exactly when the administrator set it, any change ends that account's sessions only",
@@ -63,6 +64,7 @@ FUZZ = {
     "restore": "Arbitrary source trees (any name, links) restored; always succeeds, existing items untouched, nothing written outside the target, faithful copies",
     "oidc_url": "Arbitrary text as an `https` URL (issuer, discovery endpoints, back-channel hosts); never a panic, an accepted URL keeps its bytes and a lowercase host, port 1-65535",
     "oidc_provider": "Arbitrary provider responses (discovery document, token response, `id_token`); refused or parsed, never a panic",
+    "notes": "Arbitrary Nextcloud Notes JSON bodies, query strings, and path/category/title sanitizers; never panics, always produces valid SafePath without hidden components",
 }
 # Security rules (plan §0.3, §4.1, §10) and the tests that hold them; a missing test shows in the report.
 SECURITY = [
@@ -109,7 +111,7 @@ MODULE_NAMES = {
     "fs/safepath.rs": "Disk: safe paths", "fs/trash.rs": "Disk: trash", "fs/write.rs": "Disk: atomic writes",
     "http.rs": "HTTP server and routes", "i18n.rs": "Translations", "index/mod.rs": "Search index",
     "lib.rs": "Core", "main.rs": "CLI entry point", "nc/mod.rs": "Nextcloud protocol (login, thumbnails)",
-    "nc/share.rs": "Sharing from the clients", "nc/thumb.rs": "Thumbnails", "tenant/mod.rs": "Tenant separation",
+    "nc/share.rs": "Sharing from the clients", "nc/notes.rs": "Nextcloud Notes API v1.3", "nc/thumb.rs": "Thumbnails", "tenant/mod.rs": "Tenant separation",
     "web/activate.rs": "Activation links", "web/guard.rs": "Web sessions, CSRF and re-authentication",
     "web/mod.rs": "Web interface", "web/oidc.rs": "OIDC sign-in routes",
     "web/render.rs": "Web interface: rendering", "web/share.rs": "Public links and drops",
@@ -119,10 +121,10 @@ FUZZ_NAMES = {
     "http": "Full HTTP surface", "propfind": "WebDAV listings", "proppatch": "WebDAV property updates",
     "search": "WebDAV search", "headers": "Headers and file names", "query": "Web search",
     "manifest": "Backup manifest", "thumb": "Images (thumbnails)", "restore": "Restore from a snapshot",
-    "oidc_url": "OIDC destination grammar", "oidc_provider": "OIDC provider responses",
+    "oidc_url": "OIDC destination grammar", "oidc_provider": "OIDC provider responses", "notes": "Nextcloud Notes API",
 }
 MODEL_NAMES = {
-    "dav::model::webdav_follows_the_model": "File operations", "nc::share_model::client_links_follow_the_model": "Sharing links",
+    "dav::model::webdav_follows_the_model": "File operations", "nc::share_model::client_links_follow_the_model": "Sharing links", "nc::notes_model::notes_follow_the_model": "Nextcloud Notes",
     "dav::isolation::alpha_never_touches_beta": "Tenant isolation", "web::tests::login_return_is_always_local": "Post-login redirect",
     "dav::isolation::alice_never_touches_bob": "User isolation",
     "admin::tests::weakness_is_monotonic": "Password policy",
@@ -140,7 +142,7 @@ MODEL_NAMES = {
 SECURITY_MODULES = {
     "auth/mod.rs", "auth/oidc.rs", "auth/oidc_net.rs", "auth/totp.rs", "tenant/mod.rs",
     "fs/casper.rs", "fs/safepath.rs", "fs/write.rs", "fs/mod.rs", "fs/trash.rs",
-    "web/activate.rs", "web/guard.rs", "web/oidc.rs", "web/share.rs", "nc/share.rs", "db/mod.rs",
+    "web/activate.rs", "web/guard.rs", "web/oidc.rs", "web/share.rs", "nc/share.rs", "nc/notes.rs", "db/mod.rs",
 }
 
 
