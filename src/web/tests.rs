@@ -5638,3 +5638,85 @@ proptest::proptest! {
         proptest::prop_assert_eq!(super::from_another_site(&h, &base), expected);
     }
 }
+
+#[tokio::test]
+async fn account_notes_settings_ui_and_api_sync() {
+    let e = env();
+    let app = &e.app;
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    let h = [A, ("cookie", cookie.as_str())];
+
+    // GET /web/account shows #notes with default Notes and "will be created" hint.
+    let (s, _, body) = call(app, "GET", "/web/account", &h, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains(r#"id="notes""#), "{body}");
+    assert!(body.contains(r#"value="Notes""#), "{body}");
+    assert!(body.contains("created on the first note"), "{body}");
+
+    // POST without CSRF -> 403.
+    let (s, _, _) = call(app, "POST", "/web/account/notes", &h, "notes_path=Journal").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Invalid paths -> 400 and setting unchanged.
+    for bad in ["", "../etc", ".trash", ".hidden"] {
+        let form = format!("csrf={csrf}&notes_path={bad}");
+        let (s, _, body) = call(app, "POST", "/web/account/notes", &h, &form).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad:?}");
+        assert!(body.contains(r#"role="alert""#), "{bad:?}: {body}");
+        assert!(body.contains(r#"value="Notes""#), "{bad:?}");
+    }
+
+    // Valid path with slashes -> normalized and synced to Notes API + capabilities.
+    let form = format!("csrf={csrf}&notes_path=%2FMes+notes%2F");
+    let (s, _, body) = call(app, "POST", "/web/account/notes", &h, &form).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains(r#"value="Mes notes""#), "{body}");
+    assert!(body.contains(r#"role="status""#), "{body}");
+
+    let auth = basic("alice", &token(&e, "alpha"));
+    let ah = [A, ("authorization", auth.as_str())];
+    let (s, _, sb) = call(app, "GET", "/index.php/apps/notes/api/v1/settings", &ah, "").await;
+    assert_eq!(s, StatusCode::OK);
+    let sv: serde_json::Value = serde_json::from_str(&sb).unwrap();
+    assert_eq!(sv["notesPath"], "Mes notes");
+    assert_eq!(sv["fileSuffix"], ".md");
+
+    let (s, _, cb) = call(app, "GET", "/ocs/v2.php/cloud/capabilities?format=json", &ah, "").await;
+    assert_eq!(s, StatusCode::OK);
+    let cv: serde_json::Value = serde_json::from_str(&cb).unwrap();
+    assert_eq!(cv["ocs"]["data"]["capabilities"]["notes"]["notes_path"], "Mes notes");
+
+    // Folder exists -> status updates; regular file at path -> warning.
+    std::fs::create_dir(disk(&e).join("Mes notes")).unwrap();
+    let (_, _, body) = call(app, "GET", "/web/account", &h, "").await;
+    assert!(body.contains("exists in your files"), "{body}");
+
+    std::fs::write(disk(&e).join("plainfile"), b"x").unwrap();
+    let form = format!("csrf={csrf}&notes_path=plainfile");
+    let (s, _, body) = call(app, "POST", "/web/account/notes", &h, &form).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("already exists at this path"), "{body}");
+
+    // Cross-tenant isolation: beta/alice still has default "Notes".
+    let beta_auth = basic("alice", &token(&e, "beta"));
+    let bh = [B, ("authorization", beta_auth.as_str())];
+    let (s, _, sb) = call(app, "GET", "/index.php/apps/notes/api/v1/settings", &bh, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&sb).unwrap()["notesPath"],
+        "Notes"
+    );
+
+    // Read-only server -> 503.
+    let e_ro = crate::http::tests::env_with(crate::http::Settings {
+        read_only: true,
+        ..crate::http::Settings::default()
+    });
+    let (ro_cookie, ro_csrf) = login(&e_ro, A, "pw-alice").await;
+    let roh = [A, ("cookie", ro_cookie.as_str())];
+    let form = format!("csrf={ro_csrf}&notes_path=Other");
+    assert_eq!(
+        call(&e_ro.app, "POST", "/web/account/notes", &roh, &form).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}

@@ -516,7 +516,7 @@ html.avecjs .dock .danger { color: var(--dock-alerte); }
 .puce button { border: 0; background: transparent; color: inherit; padding: .05rem .4rem; border-radius: 1rem; font-size: 1.05em; }
 .puce button:hover { background: rgb(127 127 127 / 18%); }
 .fenetre .tags { margin: 0 0 .9rem; }
-.ligne { display: flex; gap: .5rem; } .ligne input { flex: 1; min-width: 0; } #langue .ligne { align-items: end; max-width: 24rem; } #langue .champ { flex: 1; }
+.ligne { display: flex; gap: .5rem; } .ligne input { flex: 1; min-width: 0; } #langue .ligne, #notes .ligne { align-items: end; max-width: 24rem; } #langue .champ, #notes .champ { flex: 1; }
 .formulaire fieldset { border: 0; padding: 0; margin: 0 0 .75rem; }
 .formulaire legend { font-weight: 600; padding: 0; margin-bottom: .4rem; }
 .option { display: flex; gap: .65rem; align-items: flex-start; padding: .6rem .75rem; border: 1px solid var(--bord); border-radius: var(--rayon);

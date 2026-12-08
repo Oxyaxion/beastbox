@@ -208,6 +208,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/web/account/2fa/start", post(totp_start))
         .route("/web/account/2fa/confirm", post(totp_confirm))
         .route("/web/account", get(account_page))
+        .route("/web/account/notes", post(account_notes))
         .route("/web/account/language", post(account_language))
         .route("/web/account/password", post(account_password))
         .route("/web/account/tokens", post(token_create))
@@ -3724,6 +3725,7 @@ enum Notice {
     Password(StatusCode, &'static str),
     Tokens(StatusCode, &'static str),
     TwoFa(StatusCode, &'static str),
+    Notes(StatusCode, &'static str),
 }
 
 /// Two-step verification block, as the templates `twofa.html`, `twofa-qr.html` and `twofa-setup.html` read it.
@@ -3777,6 +3779,10 @@ struct AccountPage {
     tokens: Vec<TokenLine>,
     /// What a new app password asks again (`Reproof::field`: "password", "code", or "" for a recent sign-in).
     reproof: &'static str,
+    notes_path: String,
+    notes_state: &'static str,
+    notes_msg: &'static str,
+    notes_error: bool,
 }
 
 async fn account(app: &Arc<App>, w: &WebUser, lang: Lang, notice: Notice, extra: (String, String)) -> Response {
@@ -3793,22 +3799,39 @@ async fn account_tf(
 ) -> Response {
     let (app2, u) = (app.clone(), w.u.clone());
     let r = blocking(move || -> crate::Result<_> {
+        let root = u.root()?;
+        let notes_path = app2
+            .db
+            .user_notes_path(u.tenant(), u.user())?
+            .unwrap_or_else(|| "Notes".to_owned());
+        let notes_state = match crate::nc::notes::validate_notes_path(&notes_path) {
+            Ok(p) => match crate::nc::notes::inspect_notes_folder(&root, &p) {
+                crate::nc::notes::FolderState::Exists => "exists",
+                crate::nc::notes::FolderState::Missing => "missing",
+                crate::nc::notes::FolderState::NotADir => "file",
+                crate::nc::notes::FolderState::TooLarge => "limit",
+            },
+            Err(_) => "missing",
+        };
         Ok((
-            u.root()?.space()?,
+            root.space()?,
             app2.db.token_list(u.tenant(), u.user())?,
             app2.db.user_role(u.tenant(), u.user())?,
             app2.db.recovery_count(u.tenant(), u.user())?,
+            notes_path,
+            notes_state,
         ))
     })
     .await;
-    let Ok(Ok((space, tokens, role, left))) = r else {
+    let Ok(Ok((space, tokens, role, left, notes_path, notes_state))) = r else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let (code, pw, tok, two) = match notice {
-        Notice::None => (StatusCode::OK, None, None, None),
-        Notice::Password(c, m) => (c, Some((m, !c.is_success())), None, None),
-        Notice::Tokens(c, m) => (c, None, Some((m, !c.is_success())), None),
-        Notice::TwoFa(c, m) => (c, None, None, Some((m, !c.is_success()))),
+    let (code, pw, tok, two, notes_notice) = match notice {
+        Notice::None => (StatusCode::OK, None, None, None, None),
+        Notice::Password(c, m) => (c, Some((m, !c.is_success())), None, None, None),
+        Notice::Tokens(c, m) => (c, None, Some((m, !c.is_success())), None, None),
+        Notice::TwoFa(c, m) => (c, None, None, Some((m, !c.is_success())), None),
+        Notice::Notes(c, m) => (c, None, None, None, Some((m, !c.is_success()))),
     };
     let mode = app.settings.two_factor(w.u.tenant().name());
     let mut twofa = TwoFaView {
@@ -3853,6 +3876,10 @@ async fn account_tf(
         used_bytes: space.used,
         total_bytes: space.used.saturating_add(space.available),
         reproof: w.reproof().field(),
+        notes_path,
+        notes_state,
+        notes_msg: notes_notice.map_or("", |x| lang.t(x.0)),
+        notes_error: notes_notice.is_some_and(|x| x.1),
         tokens: tokens
             .into_iter()
             .map(|t| TokenLine {
@@ -3882,6 +3909,60 @@ async fn account_page(State(app): State<Arc<App>>, Extension(t): Extension<Tenan
     match need(&app, &t, &h).await {
         Ok(w) => account(&app, &w, lang(&app, &h), Notice::None, Default::default()).await,
         Err(r) => r,
+    }
+}
+
+/// Per-user Notes folder configured from the account page (shared with the Nextcloud Notes API).
+async fn account_notes(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let w = match need_form(&app, &t, &h, &body).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let lang = lang(&app, &h);
+    if app.settings.read_only {
+        return account(
+            &app,
+            &w,
+            lang,
+            Notice::Notes(StatusCode::SERVICE_UNAVAILABLE, "The server is read-only for now."),
+            Default::default(),
+        )
+        .await;
+    }
+    let raw = form_field(&body, "notes_path").unwrap_or_default();
+    let path = match crate::nc::notes::validate_notes_path(&raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            return account(
+                &app,
+                &w,
+                lang,
+                Notice::Notes(StatusCode::BAD_REQUEST, msg),
+                Default::default(),
+            )
+            .await;
+        }
+    };
+    let (app2, u) = (app.clone(), w.u.clone());
+    let path_str = path.as_str().to_owned();
+    let saved = blocking(move || app2.db.user_set_notes_path(u.tenant(), u.user(), &path_str)).await;
+    match saved {
+        Ok(Ok(true)) => {
+            account(
+                &app,
+                &w,
+                lang,
+                Notice::Notes(StatusCode::OK, "Notes folder saved."),
+                Default::default(),
+            )
+            .await
+        }
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 

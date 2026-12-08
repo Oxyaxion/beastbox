@@ -298,7 +298,6 @@ pub(crate) enum WalkError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum FolderState {
     Exists,
     Missing,
@@ -431,7 +430,6 @@ fn walk_notes_bounded(
     Ok(out)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn inspect_notes_folder(root: &Root, notes_path: &SafePath) -> FolderState {
     match root.meta(Some(notes_path)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => FolderState::Missing,

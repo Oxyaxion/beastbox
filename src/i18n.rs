@@ -849,6 +849,34 @@ const FR: &[(&str, &str)] = &[
         "Il envoie des fichiers sans voir le contenu du dossier.",
     ),
     ("What the guest may do", "Ce que l'invité peut faire"),
+    ("Notes", "Notes"),
+    (
+        "Folder in your files used by the Nextcloud Notes app (.md files). Changing this does not move existing files.",
+        "Dossier de vos fichiers utilisé par l'application Nextcloud Notes (fichiers .md). Le modifier ne déplace pas les fichiers existants.",
+    ),
+    ("Notes folder", "Dossier des notes"),
+    (
+        "This folder exists in your files.",
+        "Ce dossier existe dans vos fichiers.",
+    ),
+    (
+        "This folder will be created on the first note.",
+        "Ce dossier sera créé à la première note.",
+    ),
+    (
+        "A file already exists at this path: choose another folder.",
+        "Un fichier existe déjà à cet emplacement : choisissez un autre dossier.",
+    ),
+    (
+        "This folder exceeds the Notes limit (2,000 notes or 500 folders).",
+        "Ce dossier dépasse la limite des notes (2 000 notes ou 500 dossiers).",
+    ),
+    ("Notes folder saved.", "Dossier des notes enregistré."),
+    (
+        "Notes folder cannot be empty.",
+        "Le dossier des notes ne peut pas être vide.",
+    ),
+    ("Invalid notes folder path.", "Chemin du dossier des notes invalide."),
 ];
 
 #[cfg(test)]

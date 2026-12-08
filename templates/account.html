@@ -89,6 +89,22 @@
     </details>
   </section>
 
+    <section id="notes" aria-labelledby="t-notes">
+      <h2 id="t-notes">{{ lang.t("Notes") }}</h2>
+      <p class="aide">{{ lang.t("Folder in your files used by the Nextcloud Notes app (.md files). Changing this does not move existing files.") }}</p>
+      {% if !notes_msg.is_empty() %}<p class="{% if notes_error %}alerte{% else %}info{% endif %}" role="{% if notes_error %}alert{% else %}status{% endif %}">{{ notes_msg }}</p>{% endif %}
+      <form method="post" action="/web/account/notes#notes" class="ligne">
+        <input type="hidden" name="csrf" value="{{ nav.csrf }}">
+        <label class="champ" for="notes-path">{{ lang.t("Notes folder") }}
+          <input id="notes-path" name="notes_path" type="text" maxlength="255" required value="{{ notes_path }}" placeholder="Notes"></label>
+        <button type="submit">{{ lang.t("Save") }}</button>
+      </form>
+      {% if notes_state == "exists" %}<p class="aide">{{ lang.t("This folder exists in your files.") }}</p>
+      {% else if notes_state == "missing" %}<p class="aide">{{ lang.t("This folder will be created on the first note.") }}</p>
+      {% else if notes_state == "file" %}<p class="alerte" role="alert">{{ lang.t("A file already exists at this path: choose another folder.") }}</p>
+      {% else if notes_state == "limit" %}<p class="alerte" role="alert">{{ lang.t("This folder exceeds the Notes limit (2,000 notes or 500 folders).") }}</p>{% endif %}
+    </section>
+
     <section id="langue" aria-labelledby="t-langue">
       <h2 id="t-langue">{{ lang.t("Language") }}</h2>
       <p class="aide">{{ lang.t("Language of the interface. Taken from the browser until you choose one.") }}</p>

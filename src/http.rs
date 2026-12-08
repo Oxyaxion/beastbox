@@ -206,6 +206,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("POST", "/web/shares"),
     ("POST", "/web/shares/revoke"),
     ("GET", "/web/account"),
+    ("POST", "/web/account/notes"),
     ("POST", "/web/account/password"),
     ("POST", "/web/account/tokens"),
     ("POST", "/web/account/tokens/revoke"),
