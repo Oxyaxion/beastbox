@@ -232,7 +232,7 @@ ci() {
         tar -xf - -C "$top/target/ci" 2>/dev/null || true
     if [ "$long" = --long ] && [ "$status" = 0 ]; then
         step "runs recorded, report"
-        vssh "$ENV && export BEASTBOX_COMMIT=$commit && for t in http propfind proppatch search headers query manifest thumb restore oidc_url oidc_provider; do
+        vssh "$ENV && export BEASTBOX_COMMIT=$commit && for t in http propfind proppatch search headers query manifest thumb restore oidc_url oidc_provider notes; do
             scripts/bench-report.py record-fuzz \$t target/fuzz-\$t.log; done &&
             scripts/bench-report.py record-models 3000 && scripts/bench-report.py record-mutants target/mutants-release target/mutants-cli &&
             scripts/bench-report.py report --reuse" >/dev/null

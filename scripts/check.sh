@@ -168,11 +168,11 @@ if [ "$long" = "--long" ]; then
         second_step_model a_code_is_accepted_once ip_key_is_the_64 constant_time_eq_is_equality \
         unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
         accounts_model hiding_removes_exactly_the_hidden type_order_is_total favorite_order_is_total looks_text_holds \
-        move_takes_the_first_free_name other_site_rule
+        move_takes_the_first_free_name other_site_rule notes_sanitizers_never_escape_or_panic
     step "fuzz: http 10 minutes on 3 workers, the others 60 s each"
     # The whole HTTP surface is slow per input (router, SQLite, disk): 10 minutes on 3 workers (TESTING.md); the
     # parsers 60 s each. -jobs/-workers, not -fork (it hangs on FreeBSD); the workers write fuzz-N.log.
-    for t in http propfind proppatch search headers query manifest thumb restore oidc_url oidc_provider; do
+    for t in http propfind proppatch search headers query manifest thumb restore oidc_url oidc_provider notes; do
         rm -f fuzz-*.log
         if [ "$t" = http ]; then
             cargo +nightly fuzz run http -- -timeout=10 -max_total_time=600 -jobs=3 -workers=3 > target/fuzz-http.log 2>&1 || true

@@ -1297,6 +1297,31 @@ pub async fn put_settings(
     )
 }
 
+/// Fuzz target entry point (`fuzz/fuzz_targets/notes.rs`, `fuzzing` feature only).
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+pub fn fuzz_notes(data: &[u8]) {
+    let _ = serde_json::from_slice::<CreateBody>(data);
+    let _ = serde_json::from_slice::<UpdateBody>(data);
+    let _ = serde_json::from_slice::<SettingsBody>(data);
+    let text = String::from_utf8_lossy(data);
+    let _ = ListQuery::parse(&text);
+    if let Ok(p) = validate_notes_path(&text) {
+        assert!(p.depth() <= MAX_NOTES_PATH_DEPTH);
+        assert!(!p.as_str().split('/').any(|c| c.starts_with('.')));
+    }
+    if let Ok(Some(c)) = validate_category(&text) {
+        assert!(c.depth() <= MAX_CATEGORY_DEPTH);
+        assert!(!c.as_str().split('/').any(|c| c.starts_with('.')));
+    }
+    let (a, b) = data.split_at(data.len() / 2);
+    let (ta, tb) = (String::from_utf8_lossy(a), String::from_utf8_lossy(b));
+    let stem = sanitize_title(Some(&ta), &tb);
+    assert!(!stem.is_empty() && stem.len() <= MAX_TITLE_BYTES && !stem.starts_with('.'));
+    assert!(SafePath::new(&format!("{stem}.md")).is_ok());
+}
+
 #[cfg(test)]
 mod unit_tests {
     use super::*;
