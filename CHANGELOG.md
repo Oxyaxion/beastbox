@@ -4,6 +4,41 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## 0.18.0 — 2026-12-09
+
+### Before upgrading
+- **Database migration** (adds `user.notes_path`, defaulting to `Notes`), applied at the first start. A copy is written
+  first next to the database (`*.vN-<time>.bak`). An older binary refuses the migrated database: to go back, restore
+  that copy.
+
+### Added
+- **Nextcloud Notes REST API v1.3** (`/index.php/apps/notes/api/v1/notes`, `/notes/{id}`, `/settings`) and `notes`
+  capability advertising in `/ocs/v{1,2}.php/cloud/capabilities`: compatible with the Nextcloud Notes Android app and
+  QOwnNotes. Notes are plain `.md` files stored inside each user's configured Notes folder (subfolders map to
+  categories), with `oc:favorite` xattr shared with WebDAV and the web UI, `ETag` / `If-None-Match` (`304`) /
+  `If-Match` (`412`), `pruneBefore`, `category`, `chunkSize`/`chunkCursor`, `exclude`, streaming JSON listing, bounded
+  iterative `openat` traversal (`2,000` notes / `500` folders / `16` category levels / `512 KiB` per note, fail closed
+  `503`), and deletion via `.trash/`.
+- **Per-user Notes folder setting on `/web/account`** (`POST /web/account/notes`): each user can choose their own Notes
+  folder path (e.g. `Notes` or `Dossiers/Notes`, synced with `GET`/`PUT /settings` in the Notes API); changing the path
+  never moves existing files.
+
+### Changed
+- **Full-width Markdown file previews** (`static/app.css`): removed the `52rem` width cap on `.md` frames so Markdown
+  previews use the full content column on wide screens, matching plain-text and PDF previews.
+
+### Security
+- Updated `serde` (`serde`, `serde_core`, `serde_derive`) from yanked `1.0.229` to `1.0.230`.
+
+### Tests
+- Unit, filesystem, boundary, and property tests (`nc::notes::unit_tests`, `nc::notes::fs_tests`,
+  `notes_sanitizers_never_escape_or_panic`), model-based proptest (`nc::notes_model::notes_follow_the_model`), `notes`
+  fuzz target with corpus seeds and `fuzz_seeds` replay, end-to-end router tests (`http::tests::notes_*`,
+  `web::tests::account_notes_folder_form_and_api_sync`) including cross-user, cross-tenant, read-only, session/token
+  separation, and `nc/notes.rs` coverage floor (`93 %`).
+- Additional thumbnail boundary tests in `nc::thumb::tests` (grayscale L8, progressive and CMYK JPEGs, bad TIFF magic,
+  zero-sized and out-of-bounds GIF frames).
+
 ## 0.17.2 — 2026-12-08
 
 ### Added
