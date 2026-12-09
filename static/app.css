@@ -552,7 +552,7 @@ form:has(input[name="perms"][value="drop"]:checked) .option-masquer { display: n
 img.apercu { max-height: 75vh; border-radius: 4px; }
 pre.apercu { white-space: pre-wrap; word-break: break-word; background: var(--surface); border: 1px solid var(--bord); padding: 1rem;
   border-radius: var(--rayon); max-height: 70vh; overflow: auto; }
-.md { background: var(--surface); border: 1px solid var(--bord); border-radius: var(--rayon); padding: .5rem 1.25rem; max-width: 52rem; }
+.md { background: var(--surface); border: 1px solid var(--bord); border-radius: var(--rayon); padding: .5rem 1.25rem; }
 iframe.pdf { width: 100%; height: 80vh; border: 1px solid var(--bord); border-radius: var(--rayon); }
 .meta, .note { color: var(--doux); }
 
@@ -696,7 +696,6 @@ html.avecjs .nojs { display: none !important; }
 @media (min-width: 70rem) { .avec-apercu { max-width: none; } .avec-apercu .editeur-zone { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
 /* Copy the contents: a quiet button in the top right corner of the text or Markdown frame (JavaScript only) */
 .cadre-texte { position: relative; }
-.cadre-texte:has(> .md) { max-width: 52rem; }
 .cadre-texte > pre.apercu { padding-right: 3rem; }
 .copier-texte { position: absolute; top: .45rem; right: .55rem; z-index: 1; display: inline-grid; place-items: center; width: 2rem;
   height: 2rem; padding: 0; border: 1px solid transparent; border-radius: var(--rayon); background: var(--surface); color: var(--doux);
