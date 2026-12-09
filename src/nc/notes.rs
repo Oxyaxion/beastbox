@@ -34,7 +34,7 @@ pub const MAX_CATEGORY_DEPTH: usize = 16;
 /// Leaves room for `" (99).md"` within `SafePath`'s 255-byte component limit.
 pub const MAX_TITLE_BYTES: usize = 200;
 
-pub(crate) const EX_ETAG: u16 = 1 << 0;
+pub(crate) const EX_ETAG: u16 = 1;
 pub(crate) const EX_READONLY: u16 = 1 << 1;
 pub(crate) const EX_CONTENT: u16 = 1 << 2;
 pub(crate) const EX_TITLE: u16 = 1 << 3;
@@ -104,11 +104,7 @@ fn clean_title_stem(raw: &str) -> Option<String> {
         }
         cut = next;
     }
-    let final_stem = trimmed
-        .get(..cut)
-        .unwrap_or("")
-        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
-        .trim_end();
+    let final_stem = trimmed.get(..cut).unwrap_or("").trim_end();
     if final_stem.is_empty() {
         None
     } else {
@@ -396,17 +392,9 @@ fn walk_notes_bounded(
         if dirs_seen > max_dirs {
             return Err(WalkError::LimitExceeded);
         }
-        let reader = match root.read_dir(Some(&dir_path)) {
-            Ok(r) => r,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(WalkError::Io(e)),
-        };
+        let reader = root.read_dir(Some(&dir_path)).map_err(WalkError::Io)?;
         for item in reader {
-            let (name, meta) = match item {
-                Ok(x) => x,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(WalkError::Io(e)),
-            };
+            let (name, meta) = item.map_err(WalkError::Io)?;
             if name.starts_with('.') {
                 continue;
             }
@@ -441,10 +429,8 @@ fn walk_notes_bounded(
 
 pub(crate) fn inspect_notes_folder(root: &Root, notes_path: &SafePath) -> FolderState {
     match root.meta(Some(notes_path)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => FolderState::Missing,
         Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => FolderState::NotADir,
         Err(_) => FolderState::Missing,
-        Ok(m) if !m.is_dir => FolderState::NotADir,
         Ok(_) => match walk_notes(root, notes_path) {
             Ok(_) => FolderState::Exists,
             Err(WalkError::LimitExceeded) => FolderState::TooLarge,
@@ -456,9 +442,6 @@ pub(crate) fn inspect_notes_folder(root: &Root, notes_path: &SafePath) -> Folder
 
 pub(crate) fn read_note_content(root: &Root, path: &SafePath) -> io::Result<std::result::Result<String, ()>> {
     let (file, meta) = root.open_file(path)?;
-    if !meta.is_file || meta.size > NOTE_MAX_BYTES as u64 {
-        return Ok(Err(()));
-    }
     let mut buf = Vec::with_capacity(usize::try_from(meta.size).unwrap_or(0).min(NOTE_MAX_BYTES));
     file.take(NOTE_MAX_BYTES as u64 + 1).read_to_end(&mut buf)?;
     if buf.len() > NOTE_MAX_BYTES {
@@ -467,8 +450,7 @@ pub(crate) fn read_note_content(root: &Root, path: &SafePath) -> io::Result<std:
     Ok(String::from_utf8(buf).map_err(|_| ()))
 }
 
-fn ensure_dirs(root: &Root, target: &SafePath) -> std::result::Result<Vec<SafePath>, StatusCode> {
-    let mut created = Vec::new();
+fn ensure_dirs(root: &Root, target: &SafePath) -> std::result::Result<(), StatusCode> {
     let mut acc = String::new();
     for seg in target.as_str().split('/') {
         if !acc.is_empty() {
@@ -476,18 +458,18 @@ fn ensure_dirs(root: &Root, target: &SafePath) -> std::result::Result<Vec<SafePa
         }
         acc.push_str(seg);
         let p = SafePath::new(&acc).map_err(|_| StatusCode::BAD_REQUEST)?;
-        match root.meta(Some(&p)) {
-            Ok(m) if m.is_dir => {}
-            Ok(_) => return Err(StatusCode::CONFLICT),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => match root.mkdir(&p) {
-                Ok(_) => created.push(p),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(write_status(&e)),
-            },
+        match root.mkdir(&p) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let m = root.meta(Some(&p)).map_err(|e| write_status(&e))?;
+                if !m.is_dir {
+                    return Err(StatusCode::CONFLICT);
+                }
+            }
             Err(e) => return Err(write_status(&e)),
         }
     }
-    Ok(created)
+    Ok(())
 }
 
 fn pick_free_path(
@@ -512,24 +494,6 @@ fn pick_free_path(
     Err(StatusCode::CONFLICT)
 }
 
-fn collect_parent_dirs(paths: &[&SafePath]) -> Vec<Option<SafePath>> {
-    let mut dirs: Vec<Option<SafePath>> = Vec::new();
-    for p in paths {
-        let mut cur = p.split_parent().0;
-        if !dirs.contains(&cur) {
-            dirs.push(cur.clone());
-        }
-        while let Some(d) = cur {
-            let parent = d.split_parent().0;
-            if !dirs.contains(&parent) {
-                dirs.push(parent.clone());
-            }
-            cur = parent;
-        }
-    }
-    dirs
-}
-
 pub(crate) fn create_note_fs(
     u: &UserCtx,
     notes_path: &SafePath,
@@ -548,18 +512,8 @@ pub(crate) fn create_note_fs(
     let mtime = valid_modified(modified);
     let cat_str = category.map(|c| c.as_str().to_owned()).unwrap_or_default();
 
-    // Ensure target_dir exists inside journaled write (recording root/ancestors if dirs created).
-    let dir_parents = collect_parent_dirs(&[&target_dir]);
-    let mut journal_dirs: Vec<Option<&SafePath>> = vec![Some(&target_dir)];
-    for p in &dir_parents {
-        let r = p.as_ref();
-        if !journal_dirs.contains(&r) {
-            journal_dirs.push(r);
-        }
-    }
-
     let mut chosen: Option<(SafePath, String)> = None;
-    let res = journaled(u, &root, &journal_dirs, || {
+    let res = journaled(u, &root, &[Some(&target_dir)], || {
         ensure_dirs(&root, &target_dir).map_err(|s| io::Error::other(s.as_u16().to_string()))?;
         let (path, name) =
             pick_free_path(&root, &target_dir, &stem, ".md").map_err(|s| io::Error::other(s.as_u16().to_string()))?;
@@ -640,25 +594,13 @@ pub(crate) fn update_note_fs(
     let mtime = valid_modified(patch.modified);
 
     let old_parent = current.full_path.split_parent().0;
-    let mut extra_parents = collect_parent_dirs(&[&target_dir]);
-    if !extra_parents.contains(&old_parent) {
-        extra_parents.push(old_parent);
-    }
-    let mut journal_dirs: Vec<Option<&SafePath>> = vec![Some(&target_dir)];
-    for p in &extra_parents {
-        let r = p.as_ref();
-        if !journal_dirs.contains(&r) {
-            journal_dirs.push(r);
-        }
-    }
-
     let mut final_chosen: Option<(SafePath, String)> = None;
     let content_ref = patch.content.as_deref();
     let fav_opt = patch.favorite;
     let cur_fav = current.meta.favorite;
     let cur_path = current.full_path.clone();
     let cur_name_owned = current_name.to_owned();
-    let res = journaled(u, &root, &journal_dirs, || {
+    let res = journaled(u, &root, &[old_parent.as_ref(), Some(&target_dir)], || {
         if moving {
             ensure_dirs(&root, &target_dir).map_err(|s| io::Error::other(s.as_u16().to_string()))?;
         }
@@ -1081,9 +1023,6 @@ pub async fn create(
         Err(_) => return json_err(StatusCode::BAD_REQUEST, "Invalid JSON"),
     };
     let content = req.content.unwrap_or_default();
-    if content.len() > NOTE_MAX_BYTES {
-        return status_err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
     let category = match req.category.as_deref() {
         Some(c) => match validate_category(c) {
             Ok(p) => p,
@@ -1156,9 +1095,6 @@ pub async fn update(
         Ok(v) => v,
         Err(_) => return json_err(StatusCode::BAD_REQUEST, "Invalid JSON"),
     };
-    if req.content.as_ref().is_some_and(|c| c.len() > NOTE_MAX_BYTES) {
-        return status_err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
     let category = match req.category.as_deref() {
         Some(c) => match validate_category(c) {
             Ok(p) => Some(p),
@@ -1439,12 +1375,53 @@ mod unit_tests {
             sanitize_explicit_title("..a/b\\c:d*e?f\"g<h>i|j\nk"),
             "a b c d e f g h i j k"
         );
-        // Truncates multibyte UTF-8 safely at <= 200 bytes.
-        let long = "é".repeat(150);
-        let clean = sanitize_explicit_title(&long);
-        assert!(clean.len() <= MAX_TITLE_BYTES);
-        assert!(!clean.is_empty());
+        // Truncates multibyte UTF-8 safely at <= 200 bytes, preserving exact 200-byte stems.
+        assert_eq!(
+            sanitize_explicit_title(&"a".repeat(MAX_TITLE_BYTES)).len(),
+            MAX_TITLE_BYTES
+        );
+        assert_eq!(
+            sanitize_explicit_title(&"a".repeat(MAX_TITLE_BYTES + 10)).len(),
+            MAX_TITLE_BYTES
+        );
+        let odd_utf8 = format!("a{}", "é".repeat(120));
+        let clean = sanitize_explicit_title(&odd_utf8);
+        assert_eq!(clean.len(), MAX_TITLE_BYTES - 1);
         assert!(SafePath::new(&format!("{clean}.md")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn status_err_headers_and_read_json_body_boundaries() {
+        for (code, want) in [
+            (StatusCode::BAD_REQUEST, "Invalid request"),
+            (StatusCode::NOT_FOUND, "Note not found"),
+            (StatusCode::CONFLICT, "Conflict"),
+            (StatusCode::PRECONDITION_FAILED, "Precondition failed"),
+            (StatusCode::PAYLOAD_TOO_LARGE, "Note too large"),
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, "Note is not valid UTF-8"),
+            (StatusCode::INSUFFICIENT_STORAGE, "Insufficient storage"),
+            (StatusCode::SERVICE_UNAVAILABLE, "Service unavailable"),
+            (StatusCode::INTERNAL_SERVER_ERROR, "Request failed"),
+        ] {
+            let r = status_err(code);
+            assert_eq!(r.status(), code);
+            assert_eq!(
+                r.headers().get(header::CONTENT_TYPE).unwrap(),
+                "application/json; charset=utf-8"
+            );
+            let b = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(v["message"], want);
+        }
+        let r304 = notes_headers(StatusCode::NOT_MODIFIED, Some("abc"), None, Body::empty());
+        assert!(r304.headers().get(header::CONTENT_TYPE).is_none());
+
+        assert_eq!(
+            read_json_body(Body::from("abcd"), 4).await.unwrap(),
+            Bytes::from_static(b"abcd")
+        );
+        let err = read_json_body(Body::from("abcdef"), 4).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[test]
@@ -1594,9 +1571,75 @@ mod fs_tests {
         std::fs::write(disk.join("Notes"), b"not a dir").unwrap();
         assert!(matches!(walk_notes(&root, &np), Err(WalkError::NotADir)));
         assert_eq!(inspect_notes_folder(&root, &np), FolderState::NotADir);
-        // Ancestor is a regular file (ENOTDIR) -> NotADir, not Missing.
+        // Ancestor is a regular file (ENOTDIR) -> NotADir on inspect, WalkError::Io on walk.
         let nested = SafePath::new("Notes/Sub").unwrap();
         assert_eq!(inspect_notes_folder(&root, &nested), FolderState::NotADir);
+        assert!(matches!(walk_notes(&root, &nested), Err(WalkError::Io(_))));
+        assert!(pick_free_path(&root, &np, "a", ".md").is_err());
+    }
+
+    #[test]
+    fn walk_ensure_dirs_and_size_boundaries() {
+        use std::os::unix::fs::PermissionsExt;
+        let e = env();
+        let (u, disk) = alice(&e);
+        let root = u.root().unwrap();
+        let np = SafePath::new("Notes").unwrap();
+
+        // Unreadable subfolder -> walk returns WalkError::Io.
+        let closed = disk.join("Notes/closed");
+        std::fs::create_dir_all(&closed).unwrap();
+        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o000)).unwrap();
+        let walked = walk_notes(&root, &np);
+        std::fs::set_permissions(&closed, PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(matches!(walked, Err(WalkError::Io(_))));
+
+        // ensure_dirs: file in path -> CONFLICT; non-writable parent -> FORBIDDEN.
+        std::fs::write(disk.join("Notes/blocker"), b"file").unwrap();
+        assert_eq!(
+            ensure_dirs(&root, &SafePath::new("Notes/blocker/sub").unwrap()),
+            Err(StatusCode::CONFLICT)
+        );
+        std::fs::set_permissions(disk.join("Notes"), PermissionsExt::from_mode(0o500)).unwrap();
+        let denied = ensure_dirs(&root, &SafePath::new("Notes/newsub").unwrap());
+        std::fs::set_permissions(disk.join("Notes"), PermissionsExt::from_mode(0o700)).unwrap();
+        assert_eq!(denied, Err(StatusCode::FORBIDDEN));
+
+        // Exact NOTE_MAX_BYTES accepted on create & update; NOTE_MAX_BYTES + 2 refused (413).
+        let at_cap = "x".repeat(NOTE_MAX_BYTES);
+        let over_cap = "x".repeat(NOTE_MAX_BYTES + 2);
+        let (created, body) = create_note_fs(&u, &np, Some("Cap"), &at_cap, None, false, None).unwrap();
+        assert_eq!(body.len(), NOTE_MAX_BYTES);
+        assert_eq!(
+            create_note_fs(&u, &np, Some("TooBig"), &over_cap, None, false, None).unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let (_, updated_body) = update_note_fs(
+            &u,
+            &np,
+            created.id,
+            None,
+            NotePatch {
+                content: Some(at_cap),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated_body.len(), NOTE_MAX_BYTES);
+        assert_eq!(
+            update_note_fs(
+                &u,
+                &np,
+                created.id,
+                None,
+                NotePatch {
+                    content: Some(over_cap),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
     }
 
     #[test]
@@ -1736,6 +1779,20 @@ mod fs_tests {
         assert_eq!(updated.full_path, created.full_path);
         assert_eq!(content, "v2");
         assert!(!disk.join("Notes/Work/Plan (2).md").exists());
+        // Omitting `category` keeps the existing category rather than moving to root.
+        let (kept, _) = update_note_fs(
+            &u,
+            &np,
+            updated.id,
+            None,
+            NotePatch {
+                content: Some("v3".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.category, "Work");
+        assert_eq!(kept.full_path, created.full_path);
     }
 
     #[test]

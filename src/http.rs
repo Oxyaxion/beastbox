@@ -3440,6 +3440,29 @@ pub(crate) mod tests {
             );
         }
 
+        // Exact NOTE_MAX_BYTES content accepted (also exercises > 2 KiB JSON body under NOTES_BODY_MAX).
+        let exact_content = format!(
+            r#"{{"title":"Max","content":"{}"}}"#,
+            "a".repeat(crate::nc::notes::NOTE_MAX_BYTES)
+        );
+        let (s, _, b) = call(app, "POST", "/index.php/apps/notes/api/v1/notes", &ah, &exact_content).await;
+        assert_eq!(s, StatusCode::OK);
+        let max_id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            call(
+                app,
+                "DELETE",
+                &format!("/index.php/apps/notes/api/v1/notes/{max_id}"),
+                &ah,
+                ""
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
         // Oversized body (> 1 MiB) and oversized content (> 512 KiB) -> 413.
         let huge_body = format!(
             r#"{{"content":"{}"}}"#,
