@@ -140,7 +140,7 @@ FLOORS = {
     "fs/safepath.rs": 100, "fs/write.rs": 93, "fs/mod.rs": 91, "fs/dir.rs": 90, "fs/trash.rs": 92,
     "fs/casper.rs": 87, "fs/manifest.rs": 95,
     "web/share.rs": 93, "web/activate.rs": 95, "web/zip.rs": 91, "web/render.rs": 97,
-    "nc/share.rs": 94, "nc/thumb.rs": 95, "db/mod.rs": 92, "etag/mod.rs": 100, "config.rs": 99,
+    "nc/share.rs": 94, "nc/notes.rs": 93, "nc/thumb.rs": 95, "db/mod.rs": 92, "etag/mod.rs": 100, "config.rs": 99,
     "dav/upload.rs": 89, "dav/trashbin.rs": 93, "dav/search.rs": 94, "admin/mod.rs": 92,
     "web/mod.rs": 95, "web/guard.rs": 92, "web/oidc.rs": 95, "index/mod.rs": 96, "i18n.rs": 93, "lib.rs": 95,
     "http.rs": 94, "dav/mod.rs": 94, "dav/write.rs": 94, "nc/mod.rs": 94,

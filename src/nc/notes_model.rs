@@ -145,6 +145,10 @@ async fn run_sequence(ops: &[Op]) -> Result<(), TestCaseError> {
     let auth = basic("alice", &token(&e, "alpha"));
     let ah = [A, ("authorization", auth.as_str())];
     let beta_rows_before = e.state.db.tenant_rows("beta");
+    let beta_files_before: Vec<_> = std::fs::read_dir(e._b_root.path().join("alice"))
+        .unwrap()
+        .map(|x| x.unwrap().file_name())
+        .collect();
 
     // Per notes_path folder model: path -> BTreeMap<id, ModelNote>
     let mut folders: BTreeMap<String, BTreeMap<u64, ModelNote>> = BTreeMap::new();
@@ -372,5 +376,10 @@ async fn run_sequence(ops: &[Op]) -> Result<(), TestCaseError> {
 
     // Cross-tenant non-interference: beta DB rows and beta files completely untouched.
     prop_assert_eq!(e.state.db.tenant_rows("beta"), beta_rows_before);
+    let beta_files_after: Vec<_> = std::fs::read_dir(e._b_root.path().join("alice"))
+        .unwrap()
+        .map(|x| x.unwrap().file_name())
+        .collect();
+    prop_assert_eq!(beta_files_after, beta_files_before);
     Ok(())
 }

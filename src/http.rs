@@ -3149,6 +3149,90 @@ pub(crate) mod tests {
             assert!(item.get("content").is_none());
             assert!(item.get("title").is_none());
         }
+        // Exact boundary: pruneBefore == modified prunes; pruneBefore == modified - 1 keeps full note.
+        let exact_mod = n1b["modified"].as_i64().unwrap();
+        let (s, _, b_eq) = call(
+            app,
+            "GET",
+            &format!("/index.php/apps/notes/api/v1/notes?category=Personal%2FHome&pruneBefore={exact_mod}"),
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let eq_arr: Vec<serde_json::Value> = serde_json::from_str(&b_eq).unwrap();
+        assert!(eq_arr[0].get("content").is_none());
+        let (s, _, b_lt) = call(
+            app,
+            "GET",
+            &format!(
+                "/index.php/apps/notes/api/v1/notes?category=Personal%2FHome&pruneBefore={}",
+                exact_mod - 1
+            ),
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let lt_arr: Vec<serde_json::Value> = serde_json::from_str(&b_lt).unwrap();
+        assert_eq!(lt_arr[0]["content"], "- Milk\n- Bread");
+
+        // GET /notes/{id} with matching If-None-Match -> 304, invalid id -> 400.
+        let inm_one = [
+            A,
+            ("authorization", auth.as_str()),
+            ("if-none-match", &format!("\"{etag1b}\"")),
+        ];
+        assert_eq!(
+            call(
+                app,
+                "GET",
+                &format!("/index.php/apps/notes/api/v1/notes/{id1}"),
+                &inm_one,
+                ""
+            )
+            .await
+            .0,
+            StatusCode::NOT_MODIFIED
+        );
+        assert_eq!(
+            status(app, "GET", "/index.php/apps/notes/api/v1/notes/not-a-number", &ah).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(app, "DELETE", "/index.php/apps/notes/api/v1/notes/not-a-number", &ah).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(app, "GET", "/index.php/apps/notes/api/v1/notes?category=..%2Fbad", &ah).await,
+            StatusCode::BAD_REQUEST
+        );
+        // GET /notes?exclude=content skips disk read and omits content.
+        let (s, _, b_noc) = call(
+            app,
+            "GET",
+            "/index.php/apps/notes/api/v1/notes?exclude=content",
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        for item in serde_json::from_str::<Vec<serde_json::Value>>(&b_noc).unwrap() {
+            assert!(item.get("content").is_none());
+            assert!(item.get("title").is_some());
+        }
+        // Out-of-range chunkCursor -> [].
+        let (s, h_oob, b_oob) = call(
+            app,
+            "GET",
+            "/index.php/apps/notes/api/v1/notes?chunkSize=1&chunkCursor=99",
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!h_oob.contains_key("x-notes-chunk-cursor"));
+        assert_eq!(b_oob, "[]");
 
         // DELETE moves to .trash/ (not permanent delete).
         let (s, _, _) = call(
@@ -3293,6 +3377,20 @@ pub(crate) mod tests {
             .await,
             StatusCode::UNAUTHORIZED
         );
+        // Web session cookie does not open Notes API.
+        let (ls, lh, _) = call(app, "POST", "/login", &[A], "user=alice&password=pw-alice").await;
+        assert_eq!(ls, StatusCode::SEE_OTHER);
+        let cookie = lh["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        assert_eq!(
+            status(
+                app,
+                "GET",
+                "/index.php/apps/notes/api/v1/notes",
+                &[A, ("cookie", cookie)]
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
 
         // Alice creates a note on alpha.
         let ah = [A, ("authorization", alice_a.as_str())];
@@ -3364,7 +3462,7 @@ pub(crate) mod tests {
             StatusCode::PAYLOAD_TOO_LARGE
         );
 
-        // Non-UTF-8 .md file: GET returns error=true + readonly=true, PUT -> 415.
+        // Non-UTF-8 .md file: GET /notes and GET /notes/{id} return error=true + readonly=true, PUT -> 415.
         std::fs::write(e.a_root.path().join("alice/Notes/bad.md"), [0xff, 0xfe, 0x01]).unwrap();
         let (s, _, b) = call(app, "GET", "/index.php/apps/notes/api/v1/notes", &ah, "").await;
         assert_eq!(s, StatusCode::OK);
@@ -3375,6 +3473,19 @@ pub(crate) mod tests {
         assert_eq!(bad_note["errorType"], "not_utf8");
         assert_eq!(bad_note["content"], "");
         let bad_id = bad_note["id"].as_u64().unwrap();
+        let (s, _, b_one) = call(
+            app,
+            "GET",
+            &format!("/index.php/apps/notes/api/v1/notes/{bad_id}"),
+            &ah,
+            "",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let one_v: serde_json::Value = serde_json::from_str(&b_one).unwrap();
+        assert_eq!(one_v["error"], true);
+        assert_eq!(one_v["errorType"], "not_utf8");
+        assert_eq!(one_v["readonly"], true);
         assert_eq!(
             call(
                 app,
@@ -3387,6 +3498,73 @@ pub(crate) mod tests {
             .0,
             StatusCode::UNSUPPORTED_MEDIA_TYPE
         );
+        // Malformed JSON and invalid category on POST/PUT -> 400; oversized PUT -> 413.
+        assert_eq!(
+            call(app, "POST", "/index.php/apps/notes/api/v1/notes", &ah, "{")
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                app,
+                "POST",
+                "/index.php/apps/notes/api/v1/notes",
+                &ah,
+                r#"{"category":"../bad"}"#,
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                &format!("/index.php/apps/notes/api/v1/notes/{id}"),
+                &ah,
+                "{",
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                &format!("/index.php/apps/notes/api/v1/notes/{id}"),
+                &ah,
+                r#"{"category":".hidden"}"#,
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                &format!("/index.php/apps/notes/api/v1/notes/{id}"),
+                &ah,
+                &big_content,
+            )
+            .await
+            .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                "/index.php/apps/notes/api/v1/notes/bad-id",
+                &ah,
+                r#"{"content":"x"}"#,
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
 
         // PUT /settings refusals & normalization.
         for bad_json in [
@@ -3396,6 +3574,7 @@ pub(crate) mod tests {
             r#"{"notesPath":".hidden"}"#,
             r#"{"fileSuffix":".txt"}"#,
             r#"{"fileSuffix":".html"}"#,
+            r#"{"noteMode":"bogus"}"#,
             "not json",
         ] {
             assert_eq!(
@@ -3406,6 +3585,20 @@ pub(crate) mod tests {
                 "{bad_json}"
             );
         }
+        // PUT /settings without notesPath keeps existing setting and accepts valid noteMode.
+        let (s, _, b_keep) = call(
+            app,
+            "PUT",
+            "/index.php/apps/notes/api/v1/settings",
+            &ah,
+            r#"{"noteMode":"preview"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b_keep).unwrap()["notesPath"],
+            "Notes"
+        );
         // notes_path pointing to a regular file -> 409.
         std::fs::write(e.a_root.path().join("alice/blocker"), b"file").unwrap();
         assert_eq!(

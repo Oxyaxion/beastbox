@@ -46,7 +46,7 @@ pub(crate) const EX_ERROR_TYPE: u16 = 1 << 8;
 
 /// Validated per-user notes folder path (relative to user root, non-empty, no hidden components, depth <= 16).
 pub fn validate_notes_path(raw: &str) -> std::result::Result<SafePath, &'static str> {
-    let trimmed = raw.trim().trim_matches('/');
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '/');
     if trimmed.is_empty() {
         return Err("Notes folder cannot be empty.");
     }
@@ -59,7 +59,7 @@ pub fn validate_notes_path(raw: &str) -> std::result::Result<SafePath, &'static 
 
 /// Validated note category (`None` for empty/root category; otherwise relative path, no hidden components, depth <= 16).
 pub fn validate_category(raw: &str) -> std::result::Result<Option<SafePath>, &'static str> {
-    let trimmed = raw.trim_matches('/');
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || c == '/');
     if trimmed.is_empty() {
         return Ok(None);
     }
@@ -442,6 +442,7 @@ fn walk_notes_bounded(
 pub(crate) fn inspect_notes_folder(root: &Root, notes_path: &SafePath) -> FolderState {
     match root.meta(Some(notes_path)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => FolderState::Missing,
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => FolderState::NotADir,
         Err(_) => FolderState::Missing,
         Ok(m) if !m.is_dir => FolderState::NotADir,
         Ok(_) => match walk_notes(root, notes_path) {
@@ -1379,6 +1380,7 @@ mod unit_tests {
             "/",
             "///",
             "   ",
+            "/ /",
             "..",
             ".",
             "a/../b",
@@ -1410,6 +1412,7 @@ mod unit_tests {
         assert_eq!(validate_category("").unwrap(), None);
         assert_eq!(validate_category("/").unwrap(), None);
         assert_eq!(validate_category("///").unwrap(), None);
+        assert_eq!(validate_category("/ /").unwrap(), None);
         assert_eq!(validate_category("Work").unwrap().unwrap().as_str(), "Work");
         assert_eq!(validate_category("/Work/Sub/").unwrap().unwrap().as_str(), "Work/Sub");
         let depth16 = vec!["c"; 16].join("/");
@@ -1483,6 +1486,66 @@ mod unit_tests {
         assert_eq!(bad.prune_before, None);
         assert_eq!(bad.chunk_size, None);
         assert_eq!(bad.chunk_cursor, 0);
+
+        // Plus-decoded category and every excludable field bit.
+        let all = ListQuery::parse(
+            "category=My+Notes&exclude=etag,readonly,content,title,category,favorite,modified,error,errorType,id",
+        );
+        assert_eq!(all.category.as_deref(), Some("My Notes"));
+        assert_eq!(
+            all.exclude,
+            EX_ETAG
+                | EX_READONLY
+                | EX_CONTENT
+                | EX_TITLE
+                | EX_CATEGORY
+                | EX_FAVORITE
+                | EX_MODIFIED
+                | EX_ERROR
+                | EX_ERROR_TYPE
+        );
+    }
+
+    #[test]
+    fn etag_matches_and_valid_modified_boundaries() {
+        assert!(etag_matches("*", "abc"));
+        assert!(etag_matches("abc", "abc"));
+        assert!(etag_matches("\"abc\"", "abc"));
+        assert!(etag_matches("W/\"abc\"", "abc"));
+        assert!(etag_matches("\"other\", \"abc\"", "abc"));
+        assert!(!etag_matches("\"other\"", "abc"));
+        assert!(!etag_matches("", "abc"));
+
+        assert_eq!(valid_modified(None), None);
+        assert_eq!(valid_modified(Some(-1)), None);
+        assert_eq!(valid_modified(Some(0)), None);
+        assert_eq!(valid_modified(Some(1)), Some(1));
+        assert_eq!(valid_modified(Some(crate::dav::MAX_MTIME)), Some(crate::dav::MAX_MTIME));
+        assert_eq!(valid_modified(Some(crate::dav::MAX_MTIME + 1)), None);
+
+        // serialize_note with all exclude bits leaves only `id`.
+        let m = sample_meta();
+        let entry = build_entry(
+            SafePath::new("Notes/a.md").unwrap(),
+            "a.md".into(),
+            String::new(),
+            "a.md",
+            ".md",
+            m,
+        );
+        let all_ex = EX_ETAG
+            | EX_READONLY
+            | EX_CONTENT
+            | EX_TITLE
+            | EX_CATEGORY
+            | EX_FAVORITE
+            | EX_MODIFIED
+            | EX_ERROR
+            | EX_ERROR_TYPE;
+        let only_id: serde_json::Value =
+            serde_json::from_str(&serialize_note(&entry, "body", false, false, all_ex)).unwrap();
+        assert_eq!(only_id.as_object().unwrap().len(), 1);
+        assert_eq!(only_id["id"], entry.id);
     }
 
     proptest! {
@@ -1531,6 +1594,48 @@ mod fs_tests {
         std::fs::write(disk.join("Notes"), b"not a dir").unwrap();
         assert!(matches!(walk_notes(&root, &np), Err(WalkError::NotADir)));
         assert_eq!(inspect_notes_folder(&root, &np), FolderState::NotADir);
+        // Ancestor is a regular file (ENOTDIR) -> NotADir, not Missing.
+        let nested = SafePath::new("Notes/Sub").unwrap();
+        assert_eq!(inspect_notes_folder(&root, &nested), FolderState::NotADir);
+    }
+
+    #[test]
+    fn walk_size_and_depth_boundaries() {
+        let e = env();
+        let (u, disk) = alice(&e);
+        let notes = disk.join("Notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        // Exact NOTE_MAX_BYTES included; NOTE_MAX_BYTES + 1 skipped.
+        std::fs::write(notes.join("at_max.md"), vec![b'a'; NOTE_MAX_BYTES]).unwrap();
+        std::fs::write(notes.join("over_max.md"), vec![b'a'; NOTE_MAX_BYTES + 1]).unwrap();
+        // Depth 16 subfolder included; depth 17 skipped.
+        let d16 = notes.join(vec!["d"; MAX_CATEGORY_DEPTH].join("/"));
+        let d17 = d16.join("too_deep");
+        std::fs::create_dir_all(&d17).unwrap();
+        std::fs::write(d16.join("in16.md"), b"ok").unwrap();
+        std::fs::write(d17.join("in17.md"), b"skip").unwrap();
+
+        let root = u.root().unwrap();
+        let np = SafePath::new("Notes").unwrap();
+        let list = walk_notes(&root, &np).unwrap();
+        let titles: Vec<&str> = list.iter().map(|n| n.title.as_str()).collect();
+        assert!(titles.contains(&"at_max"));
+        assert!(!titles.contains(&"over_max"));
+        assert!(titles.contains(&"in16"));
+        assert!(!titles.contains(&"in17"));
+        // read_note_content at exact cap succeeds; over cap returns Ok(Err(())).
+        assert_eq!(
+            read_note_content(&root, &SafePath::new("Notes/at_max.md").unwrap())
+                .unwrap()
+                .unwrap()
+                .len(),
+            NOTE_MAX_BYTES
+        );
+        assert!(
+            read_note_content(&root, &SafePath::new("Notes/over_max.md").unwrap())
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]
@@ -1763,5 +1868,21 @@ mod fs_tests {
         let body = stream_notes_body(u.root().unwrap(), entries, None, 0, false);
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         assert_eq!(&bytes[..], b"[]");
+    }
+}
+
+#[cfg(all(test, feature = "fuzzing"))]
+mod fuzz_seeds {
+    use super::*;
+
+    #[test]
+    fn notes_seeds_replay() {
+        let mut count = 0usize;
+        for entry in std::fs::read_dir("fuzz/corpus/notes").unwrap() {
+            let data = std::fs::read(entry.unwrap().path()).unwrap();
+            fuzz_notes(&data);
+            count += 1;
+        }
+        assert!(count >= 4);
     }
 }
