@@ -499,6 +499,7 @@ pub(crate) mod tests {
             assert!(orientation(&t[..n]).is_none(), "{n}");
         }
         assert!(orientation(b"II*\0\xff\xff\xff\xff").is_none());
+        assert!(orientation(b"XXXX\0\0\0\0").is_none());
     }
 
     #[test]
@@ -516,6 +517,7 @@ pub(crate) mod tests {
             let (a, w, h) = r(o);
             assert_eq!(orient(a, w, h, 1, o).unwrap().0, px, "{o}");
         }
+        assert!(orient(vec![0; 2], 2, 2, 1, 6).is_none());
     }
 
     #[test]
@@ -546,6 +548,20 @@ pub(crate) mod tests {
         );
         let (w, h, _) = size(&make(Cursor::new(photo(3000, 2000, 1)), Format::Jpeg, 4000).unwrap());
         assert_eq!(w.min(h), MAX_SIDE);
+        // Grayscale (L8) and progressive JPEGs both decode cleanly.
+        let mut gray = Vec::new();
+        jpeg_encoder::Encoder::new(&mut gray, 90)
+            .encode(&vec![128u8; 32 * 24], 32, 24, jpeg_encoder::ColorType::Luma)
+            .unwrap();
+        let (w, h, _) = size(&make(Cursor::new(gray), Format::Jpeg, 16).unwrap());
+        assert_eq!((w, h), (21, 16));
+        let mut prog = Vec::new();
+        let mut enc = jpeg_encoder::Encoder::new(&mut prog, 90);
+        enc.set_progressive(true);
+        enc.encode(&vec![128u8; 32 * 24 * 3], 32, 24, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let (w, h, _) = size(&make(Cursor::new(prog), Format::Jpeg, 16).unwrap());
+        assert_eq!((w, h), (21, 16));
     }
 
     #[test]
@@ -655,6 +671,22 @@ pub(crate) mod tests {
         let mut huge_gif = gif_img(8, 8, 0, 0, 8, 8);
         huge_gif[6..10].copy_from_slice(&[0xA0, 0x0F, 0xA0, 0x0F]);
         assert!(make(Cursor::new(huge_gif), Format::Gif, 64).is_none());
+        // CMYK JPEG: unsupported pixel format → refused.
+        let mut cmyk = Vec::new();
+        jpeg_encoder::Encoder::new(&mut cmyk, 90)
+            .encode(&vec![0u8; 8 * 8 * 4], 8, 8, jpeg_encoder::ColorType::Cmyk)
+            .unwrap();
+        assert!(make(Cursor::new(cmyk), Format::Jpeg, 64).is_none());
+        // Zero-sized GIF logical screen (width or height), frameless GIF, and out-of-bounds GIF sub-frame: refused.
+        let mut zero_gif = gif_img(8, 8, 0, 0, 8, 8);
+        zero_gif[6..8].copy_from_slice(&[0, 0]);
+        assert!(make(Cursor::new(zero_gif), Format::Gif, 64).is_none());
+        let mut zero_gif_h = gif_img(8, 8, 0, 0, 8, 8);
+        zero_gif_h[8..10].copy_from_slice(&[0, 0]);
+        assert!(make(Cursor::new(zero_gif_h), Format::Gif, 64).is_none());
+        assert!(make(Cursor::new(b"GIF89a\x08\x00\x08\x00\x00\x00\x00;"), Format::Gif, 64).is_none());
+        assert!(make(Cursor::new(gif_img(8, 8, 6, 0, 4, 4)), Format::Gif, 64).is_none());
+        assert!(make(Cursor::new(gif_img(8, 8, 0, 6, 4, 4)), Format::Gif, 64).is_none());
         // Oversized WebP VP8X canvas (4096×4096×4 = 64 MiB > 32 MiB): refused before decoding.
         let mut huge_webp = Vec::new();
         huge_webp.extend_from_slice(b"RIFF\x1e\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00");
