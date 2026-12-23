@@ -1163,6 +1163,16 @@ async fn mutation_boundaries_and_edge_guards() {
         assert_eq!(resp["id"], id, "{resp}");
     }
 
+    // Missing initialize params returns JSON-RPC -32602 (not +32602).
+    let (_, bad_init) = rpc(
+        &e,
+        A.1,
+        &authorization,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    )
+    .await;
+    assert_eq!(bad_init["error"]["code"], -32602, "{bad_init}");
+
     // initialize protocolVersion length boundary: 32 accepted (fallback), 33 and 34 refused.
     let (_, ok32) = rpc(
         &e,
