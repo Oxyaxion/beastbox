@@ -18,7 +18,7 @@ in `git log vX.Y.Z-1..vX.Y.Z`.
 - `DELETE` now honors `If-Match`/`If-None-Match`; MCP deletion and replacement require the expected ETag (case-insensitive hex). Browser `Origin`, protocol-version headers, JSON bodies, tool arguments, cross-user/tenant access, human-password/session/Basic refusal and read-only mode are covered by end-to-end, property, fuzz and mutation tests.
 
 ### Tests
-- Full release campaign (`scripts/vm.sh ci --long`): 467 Rust tests (452 library, 2 binary, 13 CLI on real ZFS datasets), 30 audited web pages, both Clippy builds, supply-chain gates, coverage floors, 3,000-case property runs, all 12 fuzz targets, `litmus` WebDAV compliance and mutation testing on the full `v0.18.0..v0.19.0` diff.
+- Full release campaign (`scripts/vm.sh ci --long`): 468 Rust tests (453 library, 2 binary, 13 CLI on real ZFS datasets), 30 audited web pages, both Clippy builds, supply-chain gates, coverage floors, 3,000-case property runs, all 12 fuzz targets, `litmus` WebDAV compliance and mutation testing on the full `v0.18.0..v0.19.0` diff.
 
 ## 0.18.0 — 2026-12-09
 

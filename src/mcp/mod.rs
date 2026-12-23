@@ -247,17 +247,17 @@ pub async fn endpoint(
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
-fn parse_only(data: &[u8]) {
+fn fuzz_parse_only(data: &[u8]) {
     let _ = serde_json::from_slice::<RpcRequest>(data);
     let _ = serde_json::from_slice::<CallParams>(data);
-    tools::fuzz(data);
+    tools::fuzz_inputs(data);
 }
 
 /// Parser-only fuzz entry point; no filesystem operation is performed.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub fn fuzz_mcp(data: &[u8]) {
-    parse_only(data);
+    fuzz_parse_only(data);
 }
 
 #[cfg(test)]

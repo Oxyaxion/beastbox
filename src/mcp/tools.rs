@@ -314,9 +314,8 @@ async fn get(ctx: &Context, input: GetInput) -> Result<Value, CallError> {
             return Ok(None);
         }
         file.seek(SeekFrom::Start(offset))?;
-        let wanted = usize::try_from((meta.size - offset).min(length as u64)).unwrap_or(0);
-        let mut bytes = Vec::with_capacity(wanted);
-        file.take(wanted as u64).read_to_end(&mut bytes)?;
+        let mut bytes = Vec::new();
+        file.take(length as u64).read_to_end(&mut bytes)?;
         Ok(Some((meta, bytes)))
     })
     .await?;
@@ -367,13 +366,8 @@ async fn put(ctx: &Context, input: PutInput) -> Result<Value, CallError> {
     let encoding = input.encoding.unwrap_or(ContentEncoding::Text);
     let bytes = match encoding {
         ContentEncoding::Text => input.content.into_bytes(),
-        ContentEncoding::Base64 => {
-            if input.content.len() > MAX_CONTENT.div_ceil(3) * 4 {
-                return invalid("decoded content exceeds 512 KiB");
-            }
-            base64ct::Base64::decode_vec(&input.content)
-                .map_err(|_| CallError::Invalid("invalid base64 content".into()))?
-        }
+        ContentEncoding::Base64 => base64ct::Base64::decode_vec(&input.content)
+            .map_err(|_| CallError::Invalid("invalid base64 content".into()))?,
     };
     if bytes.len() > MAX_CONTENT {
         return invalid("decoded content exceeds 512 KiB");
@@ -629,7 +623,7 @@ pub(crate) fn tool_list() -> Vec<Value> {
 }
 
 #[cfg(any(test, feature = "fuzzing"))]
-pub(crate) fn fuzz(data: &[u8]) {
+pub(crate) fn fuzz_inputs(data: &[u8]) {
     let value = serde_json::from_slice::<Value>(data).unwrap_or(Value::Null);
     let _ = parse::<SearchInput>(value.clone());
     let _ = parse::<ListInput>(value.clone());

@@ -1130,11 +1130,170 @@ async fn account_page_shows_mcp_only_when_enabled() {
     assert_eq!(ping["result"], json!({}));
 }
 
+#[tokio::test]
+async fn mutation_boundaries_and_edge_guards() {
+    let e = mcp_env();
+    let authorization = auth(&e, "alpha");
+
+    // Valid MCP-Protocol-Version header is accepted.
+    let (st, _, _) = call(
+        &e.app,
+        "POST",
+        "/mcp",
+        &[
+            A,
+            ("authorization", authorization.as_str()),
+            ("content-type", "application/json"),
+            ("mcp-protocol-version", LATEST_PROTOCOL),
+        ],
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Numeric JSON-RPC IDs: both negative i64 and >i64::MAX u64 are valid.
+    for id in [json!(-1), json!(u64::MAX)] {
+        let (_, resp) = rpc(
+            &e,
+            A.1,
+            &authorization,
+            json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(resp["id"], id, "{resp}");
+    }
+
+    // initialize protocolVersion length boundary: 32 accepted (fallback), 33 and 34 refused.
+    let (_, ok32) = rpc(
+        &e,
+        A.1,
+        &authorization,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "v".repeat(32), "capabilities": {}, "clientInfo": {}},
+        }),
+    )
+    .await;
+    assert_eq!(ok32["result"]["protocolVersion"], LATEST_PROTOCOL);
+    for len in [33, 34] {
+        let (_, bad) = rpc(
+            &e,
+            A.1,
+            &authorization,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "v".repeat(len), "capabilities": {}, "clientInfo": {}},
+            }),
+        )
+        .await;
+        assert_eq!(bad["error"]["code"], -32602, "len={len}: {bad}");
+    }
+
+    // tools/call with omitted arguments defaults to `{}` (empty_object).
+    let (_, omitted) = rpc(
+        &e,
+        A.1,
+        &authorization,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "files_stat"}}),
+    )
+    .await;
+    assert_eq!(succeeded(&omitted)["isDir"], true);
+
+    // tools/call dispatch validation: empty name, 64-char name (reaches unknown tool), 65-char name, non-object args.
+    for (params, expected_msg) in [
+        (json!({"name": "", "arguments": {}}), "invalid tools/call params"),
+        (json!({"name": "a".repeat(64), "arguments": {}}), "unknown tool"),
+        (
+            json!({"name": "a".repeat(65), "arguments": {}}),
+            "invalid tools/call params",
+        ),
+        (
+            json!({"name": "files_stat", "arguments": []}),
+            "invalid tools/call params",
+        ),
+    ] {
+        let (_, resp) = rpc(
+            &e,
+            A.1,
+            &authorization,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+        assert_eq!(resp["error"]["message"], expected_msg, "{resp}");
+    }
+
+    // Default files_get length is 64 KiB (not 64 + 1024), and exact 512 KiB base64 write succeeds.
+    let big65k = vec![b'z'; 64 * 1024 + 1];
+    std::fs::write(e.a_root.path().join("alice/big65k.txt"), &big65k).unwrap();
+    let g = succeeded(&tool(&e, A.1, &authorization, "files_get", json!({"path": "big65k.txt"})).await);
+    assert_eq!(g["length"], 64 * 1024);
+    assert_eq!(g["truncated"], true);
+    let exact_b64 = base64ct::Base64::encode_string(&vec![b'b'; MAX_CONTENT]);
+    let put_b64 = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &authorization,
+            "files_put",
+            json!({"path": "max.bin", "content": exact_b64, "encoding": "base64"}),
+        )
+        .await,
+    );
+    assert_eq!(put_b64["size"], MAX_CONTENT);
+
+    // Search query length boundary (200 ok, 201 refused) and exact `more` boundary against limit.
+    for i in 1..=3 {
+        create(&e, &authorization, &format!("item-{i}.txt"), "x").await;
+    }
+    let ok200 = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &authorization,
+            "files_search",
+            json!({"query": "x".repeat(200)}),
+        )
+        .await,
+    );
+    assert_eq!(ok200["hits"].as_array().unwrap().len(), 0);
+    let bad201 = tool(
+        &e,
+        A.1,
+        &authorization,
+        "files_search",
+        json!({"query": "x".repeat(201)}),
+    )
+    .await;
+    assert_eq!(bad201["error"]["code"], -32602);
+    for (limit, want_len, want_more) in [(1, 1, true), (3, 3, false), (4, 3, false)] {
+        let s = succeeded(
+            &tool(
+                &e,
+                A.1,
+                &authorization,
+                "files_search",
+                json!({"query": "item", "limit": limit}),
+            )
+            .await,
+        );
+        assert_eq!(s["hits"].as_array().unwrap().len(), want_len, "limit={limit}");
+        assert_eq!(s["more"], want_more, "limit={limit}");
+    }
+
+    // List page exact MAX_PAGE (10_000) succeeds, and invalid-SafePath filename on disk increments `skipped`.
+    std::fs::write(e.a_root.path().join("alice/bad\\name.txt"), b"x").unwrap();
+    let max_page = succeeded(&tool(&e, A.1, &authorization, "files_list", json!({"page": 10_000})).await);
+    assert_eq!(max_page["entries"].as_array().unwrap().len(), 0);
+    let listed = succeeded(&tool(&e, A.1, &authorization, "files_list", json!({"limit": 100})).await);
+    assert_eq!(listed["skipped"], 1);
+}
+
 #[test]
 fn arbitrary_parser_input_never_panics() {
     use proptest::prelude::*;
     proptest!(|(data in prop::collection::vec(any::<u8>(), 0..2048))| {
-        parse_only(&data);
+        fuzz_parse_only(&data);
     });
 }
 
