@@ -72,9 +72,7 @@ pub async fn preview(
     }
     let u_warm = u.clone();
     if let Err(e) = u.tenant().index().warm(u.user(), move || u_warm.root()).await {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(tenant = t.name(), "preview: {e}");
-        }
+        tracing::warn!(tenant = t.name(), "preview: {e}");
         return StatusCode::NOT_FOUND.into_response();
     }
     let lookup = blocking(move || -> std::io::Result<Lookup> {

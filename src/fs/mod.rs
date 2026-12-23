@@ -854,6 +854,10 @@ mod tests {
         let plain = openat(r.fd.as_fd(), c"plain.txt", libc::O_RDONLY, 0).unwrap();
         assert_eq!(xattr_index_flags(plain.as_fd()).unwrap(), Some((false, false, false)));
 
+        let id_only = r.atomic_write(&sp("id_only.txt"), &mut &b"z"[..]).unwrap();
+        let f_id = openat(r.fd.as_fd(), c"id_only.txt", libc::O_RDONLY, 0).unwrap();
+        assert_eq!(xattr_index_flags(f_id.as_fd()).unwrap(), Some((true, false, false)));
+
         let id = r.atomic_write(&sp("rich.txt"), &mut &b"hello"[..]).unwrap();
         r.set_favorite(Some(&sp("rich.txt")), true).unwrap();
         r.set_tags(Some(&sp("rich.txt")), &["urgent".into()]).unwrap();
@@ -880,14 +884,17 @@ mod tests {
             by_name.insert(name, (m, tags));
         }
         let (pm, pt) = &by_name["plain.txt"];
-        assert!(pm.id.is_none() && !pm.favorite && pt.is_empty() && pm.sha1.is_none());
+        assert!(pm.is_file && !pm.is_dir && pm.id.is_none() && !pm.favorite && pt.is_empty() && pm.sha1.is_none());
+        let (im, it) = &by_name["id_only.txt"];
+        assert_eq!(im.id, Some(id_only));
+        assert!(im.is_file && !im.is_dir && !im.favorite && it.is_empty() && im.sha1.is_none());
         let (rm, rt) = &by_name["rich.txt"];
         assert_eq!(rm.id, Some(id));
-        assert!(rm.favorite && rt == &["urgent"] && rm.sha1.is_none());
+        assert!(rm.is_file && rm.favorite && rt == &["urgent"] && rm.sha1.is_none());
         let (mm, mt) = &by_name["many.txt"];
         assert_eq!(mm.id, Some(big_id));
-        assert!(mm.favorite && mt == &["overflow"] && mm.sha1.is_none());
+        assert!(mm.is_file && mm.favorite && mt == &["overflow"] && mm.sha1.is_none());
         let (sm, _) = &by_name["sub"];
-        assert!(sm.is_dir && sm.id.is_some() && sm.dir_etag.is_none());
+        assert!(sm.is_dir && !sm.is_file && sm.id.is_some() && sm.dir_etag.is_none());
     }
 }

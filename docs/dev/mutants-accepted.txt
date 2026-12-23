@@ -51,3 +51,4 @@ src/nc/thumb.rs: replace < with > in shrink  # the decoder returns exactly width
 src/web/guard.rs: delete match arm Ok(Err(e)) in session_any  # the arm only writes a log line; the next arm gives the same `None`
 src/web/zip.rs: replace - with + in Zip::step  # only the size of each read changes: the archive's bytes are the same (zip_roundtrip_with_unzip)
 src/web/zip.rs: replace - with / in Zip::step  # same: chunk sizes only
+src/index/mod.rs: replace || with && in UserIndex::build  # fast-path guard only: entering the worker pool with an empty queue or truncated index returns the exact same UserIndex

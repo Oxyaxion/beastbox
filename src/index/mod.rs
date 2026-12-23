@@ -1700,11 +1700,31 @@ mod tests {
         std::fs::set_permissions(t.path().join("ro_branch/locked"), PermissionsExt::from_mode(0o000)).unwrap();
         std::fs::set_permissions(t.path().join("locked_ro"), PermissionsExt::from_mode(0o400)).unwrap();
         let ui = UserIndex::build(&root, total + 10);
+        // Also exercise `read_folder` directly for `top = false` (must swallow errors) vs `top = true` (must error).
+        let approx = AtomicUsize::new(0);
+        let sub_000 = read_folder(&root, Some(&sp("ro_branch/locked")), false, &approx, 100);
+        let sub_400 = read_folder(&root, Some(&sp("locked_ro")), false, &approx, 100);
+        let top_000 = read_folder(&root, Some(&sp("ro_branch/locked")), true, &approx, 100);
+        let top_400 = read_folder(&root, Some(&sp("locked_ro")), true, &approx, 100);
         std::fs::set_permissions(t.path().join("ro_branch/locked"), PermissionsExt::from_mode(0o700)).unwrap();
         std::fs::set_permissions(t.path().join("locked_ro"), PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(sub_000.unwrap().is_empty() && sub_400.unwrap().is_empty());
+        assert!(top_000.is_err() && top_400.is_err());
         let ui = ui.unwrap();
         assert_eq!(ui.search(&Query::parse("item")).hits.len(), BUILD_WORKERS * 2);
         assert!(ui.search(&Query::parse("secret")).hits.is_empty());
+
+        // `others_entries` sums every other user's entries while excluding the caller's own slot.
+        let (_t2, root2) = tree();
+        for i in 0..5 {
+            root2.atomic_write(&sp(&format!("f{i}.txt")), &mut &b"x"[..]).unwrap();
+        }
+        let ix = Indexes::default();
+        ix.search("alice", &root, &Query::parse("item")).unwrap();
+        assert_eq!(ix.others_entries(&ix.slot("alice")), 0);
+        ix.search("bob", &root2, &Query::parse("txt")).unwrap();
+        assert_eq!(ix.others_entries(&ix.slot("alice")), 5);
+        assert_eq!(ix.others_entries(&ix.slot("bob")), ix.entries() - 5);
     }
 
     /// `warm` coalesces concurrent cold builds into a single disk walk, fast-paths once warm,
