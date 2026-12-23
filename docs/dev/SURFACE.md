@@ -38,6 +38,7 @@ before any routing) → explicit route, otherwise 404; unlisted method 405.
 | (a) public | GET, POST | `/index.php/login/v2/flow/{token}` | token (256 bits). No web session: 303 to `/login?next=/index.php/login/v2/flow/{token}` (that target is in the login allowlist), so the password, single sign-on, the second step and the other gates happen on the login page; with a session whose gates are passed, the page shows who asks (the client's label from its User-Agent, escaped, and the address that opened the flow) with a warning against links received from someone else, and the POST requires same-site origin (`web::from_another_site`), the session's `csrf` token, and the **reproof** (`web::Reproof`: the password when the account has one, otherwise its code, otherwise a sign-in under 5 minutes — an older session is ended and sent to sign in again); wrong passwords count per IP and per account (with the known-device exemption) like a sign-in's. A session still behind a gate is sent to it |
 | (a) public | GET | `/ocs/v{1,2}.php/cloud/capabilities` | none; if `Authorization` is present, an app password is checked (still rate-limited on failure) to include the user's `notes.notes_path`, otherwise `null` (never fails anonymous probes) |
 | (b) authenticated | GET | `/ocs/v{1,2}.php/cloud/user` | app password |
+| (b) authenticated | POST | `/mcp` | disabled unless tenant `mcp = true`, then app password; stateless MCP JSON-RPC over Streamable HTTP POST, protocol versions 2024-11-05 through 2025-11-25; browser `Origin` must match the tenant origin (403 otherwise, duplicate refused); body ≤ 1 MiB after authentication, decoded read/write content ≤ 512 KiB; tools `files_search/list/stat/get/put/mkdir/move/copy/delete`; search uses the per-user index with optional recursive directory scope (≤ 200 hits), listings paginate (≤ 500), GET reads ranges; PUT is create-only without `expectedEtag`, replace/delete require the ETag; writes reuse internal WebDAV dispatch (atomic, quota/read-only, journal, index, trash), with fixed-stripes per-user write serialization; no OAuth, SSE, sessions, resources, prompts, admin, permanent delete or full-text search; JSON parser and all argument parsers **fuzzed** (`mcp`, `http`) |
 | (b) authenticated | POST | `/web/account/qr` (connect the mobile app) | web session + CSRF + **reproof** (as the Login Flow); creates an app password **waiting for its first use**: gone after 10 minutes if unused, kept once used, a new QR code cancels the previous one not used yet; shown once in the page (`no-store`), never again; QR content `nc://login/user:…&password:…&server:…` (property-tested) |
 | (b) authenticated | GET | `/index.php/f/<fileid>` (clients' "open in the browser") | web session, otherwise to `/login?next=`; the identifier is looked up in the user's own index only, then checked on disk; redirect to the item's web page. The login's return address only accepts `/index.php/f/<digits>` (never another site: **property-tested**) |
 | (b) authenticated | GET, POST | `/index.php/apps/notes/api/v1/notes` | app password; reads only `<user_root>/<notes_path>/` (`.md` files, ≤ 512 KiB, depth ≤ 16, hidden/symlinks/other extensions ignored; capped at 2,000 notes and 500 folders, failing closed with 503 rather than truncating); `GET` streams JSON in constant memory with `If-None-Match` (304), `pruneBefore`, `exclude`, `category`, `chunkSize`/`chunkCursor`; non-UTF-8 `.md` files reported as `readonly: true, error: true, errorType: "not_utf8"`; `POST` reads raw body after auth up to 1 MiB (413 beyond), writes atomically via `dav::write::journaled`; **fuzzed** (`fuzz/fuzz_targets/notes.rs`, `http`), **model-tested** (`nc::notes_model`) |
@@ -73,8 +74,8 @@ before any routing) → explicit route, otherwise 404; unlisted method 405.
 | (b) session (password set by the administrator) | GET, POST | `/web/welcome` | session **and** `csrf`; password received + new one twice (`admin::weakness`, failures limited per IP, argon2id bounded); success ends every session of the account. Such a session opens nothing else: every page and form → 303 `/web/welcome`, `/web/dav` → 401, Login Flow → 403; `/logout` allowed |
 
 - **Session**: 256-bit secret in a `__Host-bbsess` cookie (`HttpOnly; Secure; SameSite=Lax; Path=/`, no `Domain`), only its
-  HMAC digest is in the database, 12 h. A session does not open `/remote.php` or `/ocs`; an app password does not open `/web`.
-  `insecure_cookies = true` drops `Secure` and the `__Host-` prefix: **HTTP test bench only**, warning at startup.
+  HMAC digest is in the database, 12 h. A session does not open `/remote.php`, `/ocs` or `/mcp`; an app password does not open `/web`.
+  `insecure_cookies = true` drops `Secure` and the `__Host-` prefix: **HTTP test bench only**, warning at startup. MCP accepts only an app password on an opted-in tenant.
 - **Text editing** (`/web/edit/…`, 0.7.0): body ≤ 1.5 MiB on this route only (64 KiB elsewhere), read by the handler
   **after** the session check (a raw `Body`, never buffered for a visitor); text ≤ 512 KiB, valid
   UTF-8, only onto an existing text file that passes the same rule as the page (`editable`: kind, size, UTF-8); saved by
@@ -112,11 +113,11 @@ Writes: never an overwrite or a permanent delete. DELETE and any replaced destin
 against the received content (400 otherwise, nothing is replaced). Quota: 507 as soon as announced
 (`OC-Total-Length`/`Content-Length`) or on `EDQUOT`/`ENOSPC` (temporary deleted). `Destination`: same host (502 otherwise),
 same root, same checks as a URL path (reserved names refused). Read-only (`read_only`) or tenant space reserve reached
-(`min_free_bytes`): 503 across WebDAV, web writes, upload deletes, and drop links. `LOCK`, `UNLOCK`: 405 (`PROPPATCH` accepts
+(`min_free_bytes`): 503 across WebDAV, MCP, web writes, upload deletes, and drop links. `LOCK`, `UNLOCK`: 405 (`PROPPATCH` accepts
 `oc:favorite` only).
 
-**Authentication**: WebDAV and OCS accept only app passwords (256 bits, HMAC-SHA-256 digest with the tenant key and the tenant
-name, never stored in clear). The human password is refused there without any argon2 computation. Argon2id runs (under a
+**Authentication**: WebDAV, OCS and MCP accept only app passwords (256 bits, HMAC-SHA-256 digest with the tenant key and the tenant
+name, never stored in clear). An MCP app password has the same account-wide reach as WebDAV; use a dedicated revocable token. The human password is refused there without any argon2 computation. Argon2id runs (under a
 bounded semaphore, 2 permits) only on human-password verification and hashing paths: `/login`, `/web/welcome`, `/activate`,
 re-authentication (`web::guard::reproof` for Login Flow, QR, app passwords, 2FA changes), password change, and password-protected
 share links (nonexistent accounts use the same cost via a dummy digest).
@@ -146,7 +147,7 @@ default) and at most 20,000 per user (hourly purge of the whole tenant, independ
 revoked, deleted with the account. Visible only to the link's owner.
 
 **Paths to exempt from the SSO on the proxy** (§4): `/status.php`, `/index.php/204`, `/index.php/login/v2` and
-`/index.php/login/v2/poll`, `/index.php/core/preview`, `/index.php/apps/notes/`, `/remote.php/`, `/ocs/`, `/s/`. The `/index.php/login/v2/flow/…` page can stay behind the SSO.
+`/index.php/login/v2/poll`, `/index.php/core/preview`, `/index.php/apps/notes/`, `/remote.php/`, `/ocs/`, `/s/`, `/mcp`. The `/index.php/login/v2/flow/…` page can stay behind the SSO.
 
 **Required proxy settings**: `proxy_request_buffering off; proxy_buffering off;` (measured: `VALIDATION.md` §7);
 `proxy_set_header X-Real-IP $remote_addr;` (overwrites the client's value: it is the IP used by the failure limits; without
@@ -175,13 +176,14 @@ it, every request counts against the proxy's IP); with upstream HTTP/1.1 keep-al
 - `rusqlite` / embedded SQLite — parameterized queries only.
 - `quick-xml` — **risk area**: PROPFIND, SEARCH and PROPPATCH bodies (≤ 64 KiB, ≤ 64 properties, no external entity or DTD
   expanded), fuzzed (`fuzz/fuzz_targets/{propfind,search,proppatch}.rs`).
-- `base64ct` — `Authorization` header (≤ 1,024 characters).
+- `base64ct` — `Authorization` header (≤ 1,024 characters) and bounded MCP binary content (≤ 512 KiB decoded).
 - `rustls` / `rustls-webpki` — **risk area** (OIDC back channel): the TLS certificate chain of the provider, verified against
   the configured `ca_file` (read once at startup), ALPN `http/1.1` only, no redirect and no way to disable verification.
   `ring` provides the primitives.
-- `serde_json` — **risk area** (OIDC): the provider's discovery document (≤ 256 KiB) and the `id_token` payload (≤ 64 KiB), both
-  size-bounded **before** parsing. Fuzzed: `fuzz/fuzz_targets/oidc_url.rs` (destination grammar) and `oidc_provider.rs`
-  (arbitrary bytes as a discovery document, a token response and an `id_token`).
+- `serde_json` — **risk area** (OIDC and MCP): the provider's discovery document (≤ 256 KiB) and the `id_token` payload (≤ 64 KiB), both
+  size-bounded **before** parsing; MCP JSON-RPC and tool arguments are bounded to 1 MiB. Fuzzed: `fuzz/fuzz_targets/oidc_url.rs`
+  (destination grammar), `oidc_provider.rs` (arbitrary bytes as a discovery document, a token response and an `id_token`), and
+  `mcp.rs` (JSON-RPC envelope and every tool argument parser).
 - `jpeg-decoder`, `png`, `image-webp`, `gif` — **risk area**: decode the user's own JPEG, PNG, WebP and GIF files for
   thumbnails (all `image-rs`, `forbid(unsafe_code)`). Dimensions and decoded buffer size (≤ 32 MiB) are checked before
   allocating; alpha channels are composited onto white. `jpeg-encoder` writes the thumbnail (`forbid(unsafe_code)`

@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Fixed write-lock stripes: concurrent commits for one user are serialized without an unbounded lock map.
+const WRITE_SLOTS: usize = 64;
+
 /// A tenant to register: name, host names, data root, key, link key, OIDC client (runtime).
 pub(crate) type Part = (String, Vec<String>, Root, [u8; 32], [u8; 32], Option<OidcRuntime>);
 
@@ -27,6 +30,7 @@ pub struct Tenant {
     oidc_used: crate::auth::oidc::UsedFlows,
     journal: crate::fs::Journal,
     index: crate::index::Indexes,
+    write_locks: [std::sync::Mutex<()>; WRITE_SLOTS],
 }
 
 /// Tenant context. Private field: impossible to forge outside `tenant/`.
@@ -77,6 +81,19 @@ impl TenantCtx {
     }
     pub fn index(&self) -> &crate::index::Indexes {
         &self.0.index
+    }
+    /// Serializes network writes of one user (a fixed stripe may also cover another user).
+    pub(crate) fn write_lock(&self, user: &str) -> std::io::Result<std::sync::MutexGuard<'_, ()>> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        user.hash(&mut h);
+        let slot = h.finish() as usize % WRITE_SLOTS;
+        self.0
+            .write_locks
+            .get(slot)
+            .ok_or_else(|| std::io::Error::other("invalid write lock slot"))?
+            .lock()
+            .map_err(|_| std::io::Error::other("user write lock poisoned"))
     }
     /// The tenant's OIDC client (runtime config), when `[tenant.oidc]` is set.
     pub fn oidc(&self) -> Option<&OidcRuntime> {
@@ -175,6 +192,7 @@ impl Registry {
                 oidc_used: Default::default(),
                 journal: Default::default(),
                 index: Default::default(),
+                write_locks: std::array::from_fn(|_| std::sync::Mutex::new(())),
             }));
             for h in hosts {
                 let (map, key) = match h.strip_prefix("*.") {
@@ -355,6 +373,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn write_lock_poison_fails_closed() {
+        let (reg, _a, _b) = two_tenants();
+        let tenant = reg.by_name("alpha").unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = tenant.write_lock("alice").unwrap();
+            panic!("poison the test lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(tenant.write_lock("alice").is_err());
+    }
+
+    #[test]
     fn roots_must_be_distinct_datasets() {
         // Two roots on the same filesystem (same st_dev): startup refused.
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -364,6 +394,7 @@ pub(crate) mod tests {
             hosts: vec![h.into()],
             data_root: p.into(),
             two_factor: Default::default(),
+            mcp: false,
             public_base_url: None,
             oidc: None,
         };

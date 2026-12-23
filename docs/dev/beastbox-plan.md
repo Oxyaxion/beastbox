@@ -157,7 +157,7 @@ client** (WebDAV + Nextcloud/OCS endpoints) and offer a minimal web interface: d
 external links. Calendar and contacts (CalDAV/CardDAV): **out of scope**, served by Radicale on its own, beside Beastbox
 (appendix §14).
 
-Out of scope: automatic photo backup, collaborative editing, end-to-end encryption, third-party Nextcloud apps (single explicit exception, decided 2026-12-08: the **Nextcloud Notes REST API v1.3**, backed directly by plain `.md` files in each user's configured folder).
+Out of scope: automatic photo backup, collaborative editing, end-to-end encryption, third-party Nextcloud apps (single explicit exception, decided 2026-12-08: the **Nextcloud Notes REST API v1.3**, backed directly by plain `.md` files in each user's configured folder). **MCP file tools** are a separate explicit exception (owner decision 2026-12-23), disabled per tenant by default: authenticated search/read/CRUD only, no administration and no full-text index.
 
 ## 2. Technical constraints
 - Platform: **FreeBSD** (not Linux): `sendfile(2)`, `extattr`, Capsicum, no systemd or `/proc`. The server **does not watch
@@ -204,6 +204,7 @@ Out of scope: automatic photo backup, collaborative editing, end-to-end encrypti
 - `auth/`: tokens, sessions, share tokens.
 - `etag/`: computing and propagating ETags.
 - `index/`: in-memory index (names, tags) kept up to date by the server's writes.
+- `mcp/`: stateless authenticated MCP JSON-RPC adapter; file writes reuse the internal WebDAV dispatch.
 - `db/`: SQLite (migrations, access).
 - `tenant/`: tenant resolution.
 - `admin/`: **a single administration service layer** (accounts, tenants, quotas, shares, `verify`, `rescan`, export/import).

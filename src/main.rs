@@ -658,6 +658,7 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
         share_history_days: cfg.share_history_days,
         min_password: cfg.min_password,
         two_factor: cfg.tenants.iter().map(|t| (t.name.clone(), t.two_factor)).collect(),
+        mcp: cfg.tenants.iter().map(|t| (t.name.clone(), t.mcp)).collect(),
     };
     if settings.insecure_cookies {
         tracing::warn!("insecure_cookies: cookies without Secure (HTTP test bench only, never in production)");

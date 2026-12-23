@@ -17,6 +17,18 @@ says what is required and how to run it.
 | Front end | every page rendered and audited (HTML, CSP, CSRF, labels, unused CSS, dangerous JS); a new page is added to the audit. JavaScript rules tested by behavior (`node --test`); layout checked on the owner's preview, never by tests matching CSS or JS text | `web::audit`, `tests/js/` |
 | Docs | `SURFACE.md` for any new surface; `VALIDATION.md` with the numbers; `CHANGELOG.md` | `docs/dev/` |
 
+## Dev/test dependency optimization (measured 2026-12-23)
+
+`Cargo.toml` sets `opt-level = 2` for **dependencies only** in `profile.dev.package."*"` and
+`profile.test.package."*"`. The local crate keeps its normal debug settings and assertions; `profile.release` is unchanged.
+This targets argon2, proptest and codec time without changing production code or features. A verbose rustc check confirmed
+`argon2` receives `-C opt-level=2`, while `beastbox` receives no optimization override and keeps the dev default
+(`opt-level = 0`, debug assertions on).
+
+The A/B protocol used two fresh FreeBSD 15.1 VMs (8 cores, 14 GiB RAM, 10 GiB RAM disk), the same source and the same
+targeted commands. Numbers, RSS and disk usage are recorded in `VALIDATION.md`. The first cold build is slower and a
+profile change invalidates existing artifacts. **No mutation-testing speedup is claimed until a mutant batch is measured.**
+
 ## Security checks every relevant test covers (plan §10)
 
 - **Isolation**: the same action from the other tenant's user, by path, `fileid`, token, session, link token, `Host`.
@@ -135,10 +147,10 @@ its reason, in `docs/dev/mutants-accepted.txt`. Without `--publish` it prints th
 
 Ordered; each completed step's numbers live in `VALIDATION.md` and `docs/bench/`.
 1. Done: `http` fuzz oracle "never access without credentials": no 2xx on a protected route without valid credentials for that
-   surface (app password for WebDAV/OCS/previews, session for `/web/` and `/index.php/f/`), nor with the other tenant's
+   surface (app password for WebDAV/OCS/previews/MCP, session for `/web/` and `/index.php/f/`), nor with the other tenant's
    `Host`. Public: `/s/`, `/login`, `/status.php`, capabilities, Login Flow.
 2. Done: coverage floors enforced per module in `scripts/check.sh` (~95 % regions, ~97 % lines across the whole product;
-   all 33 product modules tracked individually).
+   all 35 product modules tracked individually).
 3. Done / ongoing per release: mutation testing (`cargo mutants`) run on every diff since the last tag, with `web/guard.rs`
    split out of `web/mod.rs` so session/CSRF/reproof/same-site logic is also mutated; surviving mutants must be killed or
    justified in `docs/dev/mutants-accepted.txt`.

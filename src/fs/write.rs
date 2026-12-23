@@ -109,8 +109,8 @@ impl AtomicWriter {
 
     /// Commit: checks the announced sum and the precondition (on the target's state at that instant), copies the
     /// old file's xattrs (identity, tags, favorites; not the sums), sets the time, `fsync`, `rename`,
-    /// `fsync` of the folder. shortcut: the precondition is checked right before the `rename`, without a lock: two
-    /// simultaneous PUTs on the same file keep the last one (a window of a few µs); per-path lock if needed.
+    /// `fsync` of the folder. Network writers are serialized by `dav::write::journaled`.
+    /// shortcut: this type has no lock of its own, direct callers sharing a tree must serialize commits themselves.
     pub fn commit(
         mut self,
         mtime: Option<i64>,

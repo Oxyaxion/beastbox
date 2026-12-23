@@ -34,6 +34,8 @@ min_password = 12
 name = "alpha"
 hosts = ["files.alpha.example", "*.alpha.example"]
 data_root = "/mnt/data/beastbox-alpha"
+# Authenticated MCP file tools on https://<host>/mcp (app password required; disabled by default).
+# mcp = true
 # Two-step verification (TOTP): "off", "optional" (default: each user chooses) or "required" (a first phone is bound
 # only through the activation link the CLI prints: `user add`, `user passwd`, `user 2fa-reset`).
 two_factor = "required"

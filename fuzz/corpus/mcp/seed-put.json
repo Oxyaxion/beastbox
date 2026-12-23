@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"files_put","arguments":{"path":"Notes/a.txt","content":"aGVsbG8=","encoding":"base64","expectedEtag":"0123456789abcdef0123456789abcdef"}}}

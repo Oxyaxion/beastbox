@@ -88,6 +88,7 @@ pub(crate) fn journaled<T>(
     dirs: &[Option<&SafePath>],
     op: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
+    let _write = u.tenant().write_lock(u.user())?;
     let j = u.tenant().journal();
     let seq = j.begin(u.user(), dirs)?;
     let r = op();
@@ -447,23 +448,31 @@ pub(super) async fn mkcol(d: &Dav, path: Option<SafePath>, h: &HeaderMap) -> Res
 }
 
 /// `DELETE`: to the user's trash, never a permanent delete (§0.2, §6).
-pub(super) async fn delete(d: &Dav, path: Option<SafePath>) -> Response {
+pub(super) async fn delete(d: &Dav, path: Option<SafePath>, h: &HeaderMap) -> Response {
     let Some(path) = path else {
         return StatusCode::FORBIDDEN.into_response();
     };
     if let Err(r) = writable(d).await {
         return r;
     }
+    let pre = Pre::from(h);
     let u = d.u.clone();
     let r = blocking(move || {
         let root = u.root()?;
         root.meta(Some(&path))?; // missing → 404 (ENOENT before any intent)
         let (parent, _) = path.split_parent();
-        journaled(&u, &root, &[parent.as_ref()], || root.trash(&path, u.user()))
+        journaled(&u, &root, &[parent.as_ref()], || {
+            let current = root.meta(Some(&path))?;
+            if !pre.ok(Some(&current)) {
+                return Err(io::Error::other(Refused::Precondition));
+            }
+            root.trash(&path, u.user())
+        })
     })
     .await;
     match r {
         Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(e)) if is_refused(&e, Refused::Precondition) => StatusCode::PRECONDITION_FAILED.into_response(),
         Ok(Err(e)) => io_status(&e).into_response(),
         Err(r) => r,
     }

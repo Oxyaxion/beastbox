@@ -20,6 +20,7 @@ release notes.
 - **Web interface** — browse, upload, search, trash, share links; server-rendered, framework-free (~105 KB of JS and CSS,
   ~28 KB compressed).
 - **Multi-tenant** — one domain per tenant, several families or associations on the same server.
+- **Optional MCP tools** — authenticated agents can search, read and modify files through `/mcp`, disabled by default per tenant.
 
 ## Strengths
 - **Your files stay files** — one ZFS dataset per user (quota = their space); identity, tags and favorites live in extended
@@ -42,7 +43,7 @@ release notes.
   [test report](https://oxyaxion.github.io/beastbox/).
 
 ## Documentation
-- **Use**: [install](docs/admin/installation.md) · [upgrade](docs/admin/upgrade.md) ·
+- **Use**: [install](docs/admin/installation.md) · [MCP](docs/admin/mcp.md) · [upgrade](docs/admin/upgrade.md) ·
   [back up and restore](docs/admin/backup.md) · [release notes](CHANGELOG.md) · [test report](https://oxyaxion.github.io/beastbox/)
 - **Develop**: [specification](docs/dev/beastbox-plan.md) · [testing](docs/dev/TESTING.md) ·
   [attack surface](docs/dev/SURFACE.md) · [validation](docs/dev/VALIDATION.md) · [observed clients](docs/dev/CLIENTS.md) ·
@@ -52,7 +53,7 @@ release notes.
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
-cargo +nightly fuzz run <target>             # http, propfind, proppatch, search, headers, query, manifest, thumb, restore, oidc_url, oidc_provider
+cargo +nightly fuzz run <target>             # http, propfind, proppatch, search, headers, query, manifest, thumb, restore, oidc_url, oidc_provider, notes, mcp
 cargo build --release --locked
 ```
 Testing policy, local CI and release: `docs/dev/TESTING.md`. Working rules: `CLAUDE.md`.

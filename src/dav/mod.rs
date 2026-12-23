@@ -211,7 +211,7 @@ async fn dispatch(d: Dav, raw: &str, req: Request) -> Response {
         },
         "PUT" => write::put(&d, path, h, body).await,
         "MKCOL" => write::mkcol(&d, path, h).await,
-        "DELETE" => write::delete(&d, path).await,
+        "DELETE" => write::delete(&d, path, h).await,
         "MOVE" | "COPY" => write::move_copy(&d, path, h, parts.method.as_str() == "MOVE").await,
         _ => (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, ALLOW)]).into_response(),
     }

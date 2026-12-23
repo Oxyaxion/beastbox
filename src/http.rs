@@ -60,6 +60,8 @@ pub struct Settings {
     pub min_password: usize,
     /// Two-step verification per tenant name (absent: `optional`).
     pub two_factor: Vec<(String, crate::config::TwoFactor)>,
+    /// MCP exposure per tenant name (absent: disabled).
+    pub mcp: Vec<(String, bool)>,
 }
 
 impl Settings {
@@ -68,6 +70,13 @@ impl Settings {
             .iter()
             .find(|(n, _)| n == tenant)
             .map_or(crate::config::TwoFactor::Optional, |x| x.1)
+    }
+
+    pub fn mcp_enabled(&self, tenant: &str) -> bool {
+        self.mcp
+            .iter()
+            .find(|(n, _)| n == tenant)
+            .is_some_and(|(_, enabled)| *enabled)
     }
 }
 
@@ -85,6 +94,7 @@ impl Default for Settings {
             share_history_days: 365,
             min_password: 12,
             two_factor: Vec::new(),
+            mcp: Vec::new(),
         }
     }
 }
@@ -120,6 +130,7 @@ pub struct Base(pub String);
 /// Route table, by group (§0.3). Every entry is covered by the test audit (requires a tenant).
 /// (a) public: status, 204, login flow, capabilities. (b) authenticated: OCS cloud/user, WebDAV.
 pub const ROUTES: &[(&str, &str)] = &[
+    ("POST", "/mcp"),
     ("GET", "/status.php"),
     ("GET", "/index.php/204"),
     ("POST", "/index.php/login/v2"),
@@ -223,6 +234,7 @@ pub const ROUTES: &[(&str, &str)] = &[
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/mcp", post(crate::mcp::endpoint))
         .route("/status.php", get(nc::status))
         .route("/index.php/204", get(nc::no_content))
         .route("/index.php/login/v2", post(nc::flow_start))
@@ -681,7 +693,17 @@ pub mod fuzz {
                     format!("alice:{}", auth::new_app_password(&db, &t, "alice", "fuzz").unwrap()).as_bytes()
                 )
             );
-            let state = Arc::new(App::new(reg, db, Settings::default()).unwrap());
+            let state = Arc::new(
+                App::new(
+                    reg,
+                    db,
+                    Settings {
+                        mcp: vec![("alpha".into(), true), ("beta".into(), true)],
+                        ..Settings::default()
+                    },
+                )
+                .unwrap(),
+            );
             let app = router(state);
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -748,6 +770,7 @@ pub mod fuzz {
             "/remote.php/dav/uploads/alice/".to_owned(),
             "/remote.php/dav/trashbin/alice/".to_owned(),
             "/remote.php/dav".to_owned(),
+            "/mcp".to_owned(),
             format!("/s/{}/drop/", b.drop),
             format!("/s/{}", b.drop),
             format!("/s/{}/", b.read),
@@ -833,7 +856,8 @@ pub mod fuzz {
         let path = req.uri().path().to_owned();
         let alpha = flags & 0x80 == 0;
         let ocs_public = ["/ocs/v1.php/cloud/capabilities", "/ocs/v2.php/cloud/capabilities"];
-        let needs = if path.starts_with("/remote.php/")
+        let needs = if path == "/mcp"
+            || path.starts_with("/remote.php/")
             || path.starts_with("/index.php/core/preview")
             || path.starts_with("/index.php/apps/notes/")
             || ((path.starts_with("/ocs/v1.php/") || path.starts_with("/ocs/v2.php/"))
@@ -1865,7 +1889,13 @@ pub(crate) mod tests {
         assert_eq!(mv("COPY", "Docs", dest("Copie"), None).await, StatusCode::CREATED);
         assert_eq!(std::fs::read(disk.join("Copie/other.txt")).unwrap(), b"v4");
 
-        // DELETE: to the trash, no longer visible; root forbidden.
+        // DELETE: a stale If-Match refuses the deletion; without a precondition it goes to the trash.
+        let stale = [A, ("authorization", auth.as_str()), ("if-match", "\"00\"")];
+        assert_eq!(
+            send(app, "DELETE", &format!("{f}/Docs"), &stale, b"").await.0,
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert!(disk.join("Docs").exists());
         assert_eq!(
             send(app, "DELETE", &format!("{f}/Docs"), &a, b"").await.0,
             StatusCode::NO_CONTENT
@@ -2307,7 +2337,10 @@ pub(crate) mod tests {
             assert!(out.status.success() && log.contains("capability mode: ok"), "{log}");
             return;
         }
-        let e = env();
+        let e = env_with(Settings {
+            mcp: vec![("alpha".into(), true)],
+            ..Settings::default()
+        });
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -2336,6 +2369,17 @@ pub(crate) mod tests {
             );
             let (s, h) = send(app, "PUT", &format!("{f}/Docs/p.jpg"), &a, &photo(64, 32, 1)).await;
             assert_eq!(s, StatusCode::CREATED);
+            let mcp_h = [A, ("authorization", auth.as_str()), ("content-type", "application/json")];
+            let mcp_put = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"files_put","arguments":{"path":"Docs/mcp.txt","content":"cap"}}}"#;
+            let (s, _, body) = call(app, "POST", "/mcp", &mcp_h, mcp_put).await;
+            assert_eq!(s, StatusCode::OK);
+            assert!(body.contains("\"isError\":false"), "{body}");
+            let mcp_get = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"files_get","arguments":{"path":"Docs/mcp.txt"}}}"#;
+            let (_, _, body) = call(app, "POST", "/mcp", &mcp_h, mcp_get).await;
+            assert!(body.contains("\"content\":\"cap\""), "{body}");
+            let mcp_search = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"files_search","arguments":{"query":"mcp","path":"Docs"}}}"#;
+            let (_, _, body) = call(app, "POST", "/mcp", &mcp_h, mcp_search).await;
+            assert!(body.contains("Docs/mcp.txt"), "{body}");
             let id = h["oc-fileid"].to_str().unwrap().to_owned();
             assert_eq!(
                 call(app, "GET", &format!("{f}/Docs/p.jpg"), &a, "").await.0,

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"files_get","arguments":{"path":"../.trash/x","offset":-1,"length":999999999,"encoding":"base64","unknown":true}}}

@@ -95,12 +95,15 @@ that its limits are the ones set. Nothing to install: libcasper ships in the bas
 `casperd` daemon since 13.x). Requires a system whose `system.net` has the destination limits (15.0-p9+, measured on 15.1). Risk: the service runs outside Beastbox under the same
 user, so a flaw reachable through its channel could allow an escape from capability mode.
 
+**ADR-7 — Minimal MCP JSON-RPC without an SDK (decided by the owner, 2026-12-23).** The official `rmcp` 3.17 crate and its transport/schema features were reviewed. Choice: no new dependency; the bounded, stateless tools-only subset uses the already audited `serde_json` and `base64ct`, with a dedicated fuzz target and router tests. Risk: this is not a general MCP SDK — no SSE, session map, OAuth, resources, prompts or post-2025 protocol versions. Reconsider an SDK only after its complete tree is audited and the crate-cap decision is updated.
+
 **OIDC milestone (decided by the owner, 2026-11-18).** J5 item, implementation may start before the rest of J5. Human security review done by the
 owner (2026-11-20): allowed in production.
 
 ## Crate cap (§0.3) — decided: 100 (2026-11-18)
 **2026-11-18**: cap raised from 85 to **100** by the owner for OIDC. Measured before the feature: **86 runtime crates** (FreeBSD target).
 With the OIDC dependencies in place (end of phase 1): **99 runtime crates**, `cargo deny check` green. The earlier figures below are history.
+**2026-12-23**: the same `cargo tree -e normal,no-proc-macro --target x86_64-unknown-freebsd` command reports **128 runtime crates** on the current lockfile, above the historical cap. MCP therefore adds **zero** crate; reconciling the existing overage is a separate owner decision, not silently raised here.
 
 ### Earlier decision: 85 (2026-11-15)
 `cargo tree -e normal,no-proc-macro`: **83 runtime crates** at J2 (82 at J1, 78 at J0). Cap raised from 60 to **85** by the

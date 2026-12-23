@@ -4,6 +4,21 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## Unreleased
+
+### Added
+- **Optional MCP file tools** on `POST /mcp`, disabled by default per tenant (`mcp = true`): app-password authentication, same-origin browser checks, stateless JSON-RPC, recursive directory-scoped index search, listings/stat/ranged reads, and create/replace/mkdir/move/copy/trash-delete tools. Writes reuse WebDAV's atomic, quota, ETag, journal and index paths; network writes of one user are serialized. No new crate, OAuth, SSE, administration, permanent deletion or full-text index. See `docs/admin/mcp.md`.
+
+### Changed
+- Dev/test dependencies now build with `opt-level = 2` (local crate and release unchanged). Cold A/B measurements in `VALIDATION.md`: targeted tests ran 1.9–19.6× faster, with a 73 % slower first build and about 0.1 GiB more target disk.
+
+### Security
+- `DELETE` now honors `If-Match`/`If-None-Match`; MCP deletion requires the expected ETag. Browser `Origin`, protocol-version headers, JSON bodies, tool arguments, cross-user/tenant access and read-only mode are covered by end-to-end, property and fuzz tests.
+
+### Tests
+- Quick `scripts/check.sh` fully green: 450 library tests, 2 binary tests and 13 CLI tests on real ZFS datasets, both Clippy builds, supply-chain gates, corpus replay and coverage floors. MCP coverage: 98.05 % regions for the transport and 94.93 % for tools; total 95.47 % regions / 97.11 % lines.
+- Dedicated MCP fuzz target: 1,485,962 runs in 61 seconds without a crash. Real search/read/write also exercised under Capsicum. The long fuzz and mutation-testing campaigns were not run.
+
 ## 0.18.0 — 2026-12-09
 
 ### Before upgrading

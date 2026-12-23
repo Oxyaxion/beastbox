@@ -4,28 +4,66 @@ Goal: keep track of **everything** that has been tested, to justify the product'
 **is not yet**. Kept up to date at every release (`CHANGELOG.md`): this file and `CHANGELOG.md` serve as milestone reports
 (plan, §12). Details are in the documents cited.
 
-State as of **2026-12-03**, post-0.16.3 hardening and performance pass (OIDC/Casper, activation links, per-descriptor
-`cap_rights_limit`, iterative `remove_tree` / `fill`, `SafePath` depth cap, `heavy_io` semaphore, `web::guard` extraction,
-and I/O optimizations): **411 automated Rust tests** (396 library, 2 binary, 13 CLI on real ZFS datasets), **16 JavaScript
-unit tests**, **11 fuzzing targets**, **28 audited web pages**. Bench: N100 host (FreeBSD 15.1-RELEASE, amd64), jail
-`beastbox`, local ZFS datasets (`xattr=sa`), test nginx in front of the server.
+State as of **2026-12-23**, after the optional MCP file tools and measured dev/test dependency optimization: **465
+automated Rust tests** (450 library, 2 binary, 13 CLI on real ZFS datasets), **12 fuzzing targets**, **28 audited web
+pages**, and **35 product modules** with individual coverage floors. The 16 JavaScript tests were not rerun in the final
+VM because node is unavailable there. Bench: N100 host (FreeBSD 15.1-RELEASE, amd64), jail `beastbox`, local ZFS datasets
+(`xattr=sa`), test nginx in front of the server.
 
 ## 1. Overview
 
 | Area | Means | Result | Detail |
 |---|---|---|---|
-| Automated tests | `cargo test` (411 tests: 396 in the library, 2 in the binary, 13 CLI tests on real datasets, including real HTTP requests on the whole router, Capsicum capability mode, and a real `kill -9`), `node --test` (16 JavaScript rules) | 411/411, 16/16 | §2 below |
+| Automated tests | `cargo test` (465 tests: 450 in the library, 2 in the binary, 13 CLI tests on real datasets, including real HTTP requests on the whole router, Capsicum capability mode, and a real `kill -9`), `node --test` (16 JavaScript rules) | 465/465; JavaScript not rerun (node unavailable) | §2 below |
 | Quality and dependencies | `cargo fmt`, `clippy -D warnings` (with and without `--features fuzzing`), `cargo deny`, `cargo machete`, `cargo vet --locked`, `cargo geiger` | all green | `DEPS.md` |
-| Fuzzing | cargo-fuzz (libFuzzer + AddressSanitizer), 11 targets (incl. `oidc_url`, `oidc_provider`) | **4 defects found and fixed**, then no crash | §3 |
+| Fuzzing | cargo-fuzz (libFuzzer + AddressSanitizer), 12 targets (incl. `oidc_url`, `oidc_provider`, `mcp`) | Historical **4 defects found and fixed**; MCP short campaign 1,485,962 runs/61 s without a crash; long campaign not run | §3 |
 | WebDAV compliance | `litmus` 0.13 (automated gate in `check.sh --long`) | 47/50 (`props` 11/14 by design, all else complete) | §4 |
 | Hard kills | real `kill -9` mid-upload and mid-assembly | no loss or corruption | §5 |
 | Backup and restore | restic (local and pCloud), `zfs rollback`, total loss of the instance | everything came back (identities, tags, links, sessions) | §5b, `../admin/backup.md` |
 | Real clients | desktop client 34/35, Android app 35.0.2, `rclone` | sync, search, favorites, shares | §6, `CLIENTS.md` |
 | Performance and memory | measurements on 1,000, 10,000 and 100,000 files | within the §0.4 budgets | §7 |
 
+### Dev/test dependency optimization (2026-12-23)
+
+Two cold builds in fresh FreeBSD 15.1 VMs (8 cores, 14 GiB RAM, 10 GiB RAM disk), same source and commands, compared
+without and with `opt-level = 2` for dev/test dependencies. Every targeted test passed with the same test count.
+
+| Measurement | Baseline | Dependencies `opt-level = 2` | Difference |
+|---|---:|---:|---:|
+| Cold build | 48.18 s | 83.16 s | +34.98 s (+72.6 %) |
+| MCP tests (8) | 1.84 s | 0.21 s | 8.8× faster |
+| WebDAV model (1) | 1.14 s | 0.25 s | 4.6× faster |
+| Thumbnail tests (7) | 2.65 s | 1.41 s | 1.9× faster |
+| 2FA model (1) | 22.31 s | 1.14 s | 19.6× faster |
+| Target disk | 1.2 GiB | 1.3 GiB | +0.1 GiB |
+| Build maximum RSS | 2,268,916 KiB | 2,341,032 KiB | about +3 % |
+
+A verbose rustc inspection confirmed `argon2` with `-C opt-level=2` and the local `beastbox` crate with no optimization
+override (dev default `opt-level = 0`, debug assertions on). The trade-off is a slower first build and invalidated artifacts
+when changing profiles. **Mutation-testing impact is not measured yet**; no speedup is claimed for it. Protocol and raw logs: `target/profile-{baseline,optimized}/` on the development
+host (not committed).
+
 ## 2. Automated tests (`cargo test`)
 
 Grouped by the plan's categories (§10). Each test checks a behavior, not just the absence of a crash.
+
+**MCP file tools (2026-12-23)**
+- `mcp::tests::protocol_discovery_and_transport_refusals`, `protocol_edge_cases`: tenant opt-in, app-password-only auth,
+  human password/session/revoked token refused, same/evil/duplicate `Origin`, protocol negotiation, malformed JSON,
+  notification without write, unknown methods/params and the 1 MiB body bound.
+- `mcp::tests::crud_and_recursive_scoped_search`, `operation_and_argument_edges`: all nine tools, create-only PUT,
+  ETag replacement/deletion, recursive directory scope and missing scope, pagination/hidden entries, move/copy identity
+  and overwrite rules, mkdir errors and trash deletion.
+- `mcp::tests::ranges_binary_and_size_boundaries`: text/base64 ranges, UTF-8 alignment, empty/end/out-of-range reads,
+  exact 512 KiB and oversized content, invalid base64 and unknown arguments.
+- `mcp::tests::isolation_read_only_and_hostile_inputs`: other user and tenant, alpha token on beta, traversal/reserved
+  paths, read-only 503 and unchanged files. `concurrent_writes_with_the_same_etag_have_one_winner`: exactly one winner.
+  `tenant::tests::write_lock_poison_fails_closed`: poisoned write lock fails closed.
+- `http::tests::serves_in_capability_mode`: real MCP put/get/scoped search in capability mode. Parser property test and
+  four corpus seeds replay; dedicated 61 s campaign: **1,485,962 runs, no crash**. Long fuzz/mutation campaigns not run.
+- Final quick `scripts/check.sh`: all gates green. Coverage: `mcp/mod.rs` **98.05 % regions / 98.11 % lines** (floor 98),
+  `mcp/tools.rs` **94.93 % / 98.10 %** (floor 94); total **95.47 % regions / 97.11 % lines**. Library suite: 450 passed;
+  binary: 2; CLI on real ZFS: 13.
 
 **Multi-tenant isolation (§4.1)**
 - `tenant::resolution`, `tenant::config_refusals`, `tenant::roots_must_be_distinct_datasets`: exact then wildcard resolution,

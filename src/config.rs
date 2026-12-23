@@ -72,6 +72,9 @@ pub struct TenantConfig {
     /// Two-step verification (TOTP) for the tenant's accounts.
     #[serde(default)]
     pub two_factor: TwoFactor,
+    /// Expose the authenticated MCP file tools on `/mcp` (disabled by default).
+    #[serde(default)]
+    pub mcp: bool,
     /// The tenant's public address for the links the CLI prints (activation), `scheme://host[:port]`: `https`, or `http`
     /// on a test bench (`insecure_cookies`); one of the tenant's hosts. Default: `https://` + its first exact host.
     #[serde(default)]
@@ -305,6 +308,9 @@ impl Config {
         // Trusting the provider's own policy, or keeping a local password door, is a decision, not an oversight: say
         // so once at startup.
         for t in &cfg.tenants {
+            if t.mcp {
+                tracing::warn!(tenant = %t.name, "MCP file tools enabled on /mcp");
+            }
             if let Some(o) = &t.oidc
                 && o.password_login
             {
@@ -524,6 +530,13 @@ mod tests {
         assert_eq!(v("36.1.2").unwrap().nc_version(), Some([36, 1, 2]));
         assert_eq!(c.min_password, 12);
         assert_eq!(c.tenants[0].two_factor, super::TwoFactor::Optional); // default
+        assert!(!c.tenants[0].mcp); // network surface opt-in
+        assert!(
+            parse(&format!("trusted_proxies=[\"127.0.0.1\"]\n{T}mcp=true\n"))
+                .unwrap()
+                .tenants[0]
+                .mcp
+        );
         let tf = |v: &str| parse(&format!("trusted_proxies=[\"127.0.0.1\"]\n{T}two_factor=\"{v}\"\n"));
         assert_eq!(
             tf("required").unwrap().tenants[0].two_factor,
@@ -685,8 +698,10 @@ mod tests {
         assert!(matches!(Config::load(&f), Err(crate::Error::Config(_))));
         std::fs::write(&f, format!("trusted_proxies=[]\n{T}")).unwrap();
         assert!(matches!(Config::load(&f), Err(crate::Error::Config(m)) if m.contains("trusted_proxies")));
-        std::fs::write(&f, format!("trusted_proxies=[\"127.0.0.1\"]\n{T}")).unwrap();
-        assert_eq!(Config::load(&f).unwrap().tenants.len(), 1);
+        std::fs::write(&f, format!("trusted_proxies=[\"127.0.0.1\"]\n{T}mcp=true\n")).unwrap();
+        let loaded = Config::load(&f).unwrap();
+        assert_eq!(loaded.tenants.len(), 1);
+        assert!(loaded.tenants[0].mcp);
         // Trusting the provider's policy (no required second factor): loaded, with a warning at startup.
         std::fs::write(
             &f,

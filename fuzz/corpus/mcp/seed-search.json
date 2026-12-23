@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":"search","method":"tools/call","params":{"name":"files_search","arguments":{"query":"tag:factures type:pdf","path":"Compta/2026","limit":50}}}

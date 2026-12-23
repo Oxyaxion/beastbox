@@ -110,7 +110,8 @@ MODULE_NAMES = {
     "fs/manifest.rs": "Disk: backup manifest", "fs/mod.rs": "Disk: confined access",
     "fs/safepath.rs": "Disk: safe paths", "fs/trash.rs": "Disk: trash", "fs/write.rs": "Disk: atomic writes",
     "http.rs": "HTTP server and routes", "i18n.rs": "Translations", "index/mod.rs": "Search index",
-    "lib.rs": "Core", "main.rs": "CLI entry point", "nc/mod.rs": "Nextcloud protocol (login, thumbnails)",
+    "lib.rs": "Core", "main.rs": "CLI entry point", "mcp/mod.rs": "MCP JSON-RPC transport",
+    "mcp/tools.rs": "MCP file tools", "nc/mod.rs": "Nextcloud protocol (login, thumbnails)",
     "nc/share.rs": "Sharing from the clients", "nc/notes.rs": "Nextcloud Notes API v1.3", "nc/thumb.rs": "Thumbnails", "tenant/mod.rs": "Tenant separation",
     "web/activate.rs": "Activation links", "web/guard.rs": "Web sessions, CSRF and re-authentication",
     "web/mod.rs": "Web interface", "web/oidc.rs": "OIDC sign-in routes",
@@ -122,6 +123,7 @@ FUZZ_NAMES = {
     "search": "WebDAV search", "headers": "Headers and file names", "query": "Web search",
     "manifest": "Backup manifest", "thumb": "Images (thumbnails)", "restore": "Restore from a snapshot",
     "oidc_url": "OIDC destination grammar", "oidc_provider": "OIDC provider responses", "notes": "Nextcloud Notes API",
+    "mcp": "MCP JSON-RPC and tool arguments",
 }
 MODEL_NAMES = {
     "dav::model::webdav_follows_the_model": "File operations", "nc::share_model::client_links_follow_the_model": "Sharing links", "nc::notes_model::notes_follow_the_model": "Nextcloud Notes",
