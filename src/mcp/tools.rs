@@ -145,7 +145,7 @@ fn required_path(raw: &str) -> Result<SafePath, CallError> {
 
 fn etag(raw: &str) -> Result<String, CallError> {
     if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(format!("\"{raw}\""))
+        Ok(format!("\"{}\"", raw.to_ascii_lowercase()))
     } else {
         invalid("expectedEtag must be the 32 hexadecimal characters returned by Beastbox")
     }
@@ -411,7 +411,7 @@ async fn put(ctx: &Context, input: PutInput) -> Result<Value, CallError> {
     let raw_fileid = header("oc-fileid");
     let fileid = raw_fileid
         .strip_suffix("ocbeastbox")
-        .and_then(|hex| u64::from_str_radix(hex, 16).ok());
+        .and_then(|dec| dec.parse::<u64>().ok());
     Ok(json!({
         "path": path.as_str(),
         "created": status == StatusCode::CREATED,

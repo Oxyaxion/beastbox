@@ -385,11 +385,12 @@ async fn crud_and_recursive_scoped_search() {
             A.1,
             &authorization,
             "files_put",
-            json!({"path": "Docs/2024/rapport.txt", "content": "updated", "expectedEtag": first_etag}),
+            json!({"path": "Docs/2024/rapport.txt", "content": "updated", "expectedEtag": first_etag.to_ascii_uppercase()}),
         )
         .await,
     );
     assert_eq!(replaced["created"], false);
+    assert_eq!(replaced["fileId"], created["fileId"]);
     let current_etag = replaced["etag"].as_str().unwrap().to_owned();
     assert_ne!(current_etag, first_etag);
 
@@ -416,6 +417,8 @@ async fn crud_and_recursive_scoped_search() {
         .await,
     );
     assert_eq!(metadata["etag"], current_etag);
+    assert_eq!(metadata["fileId"], created["fileId"]);
+    assert_eq!(read["fileId"], metadata["fileId"]);
     assert_eq!(metadata["isFile"], true);
 
     for (scope, expected) in [(None, 3), (Some("Docs"), 2), (Some("Docs/2024"), 1)] {
