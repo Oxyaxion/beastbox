@@ -4,20 +4,21 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
-## Unreleased
+## 0.19.0 — 2026-12-23
 
 ### Added
-- **Optional MCP file tools** on `POST /mcp`, disabled by default per tenant (`mcp = true`): app-password authentication, same-origin browser checks, stateless JSON-RPC, recursive directory-scoped index search, listings/stat/ranged reads, and create/replace/mkdir/move/copy/trash-delete tools. Writes reuse WebDAV's atomic, quota, ETag, journal and index paths; network writes of one user are serialized. No new crate, OAuth, SSE, administration, permanent deletion or full-text index. See `docs/admin/mcp.md`.
+- **Optional MCP file tools** on `POST /mcp`, disabled by default per tenant (`mcp = true`): `Authorization: Bearer <app-key>` authentication (resolved per tenant from the 256-bit key's unique HMAC, no username required), same-origin browser checks, stateless JSON-RPC (protocol versions `2024-11-05` through `2025-11-25`), recursive directory-scoped index search with documented filter syntax (`is:fav`, `tag:`, `type:`, `after:`, `before:`, globs), listings/stat/ranged reads, and create/replace/mkdir/move/copy/trash-delete tools. Writes reuse WebDAV's atomic, quota, ETag, journal and index paths; network writes of one user are serialized. No new crate, OAuth, SSE, administration, permanent deletion or full-text index. See `docs/admin/mcp.md`.
+- **Account UI for MCP** (`/web/account`, shown only when `mcp = true`): dedicated **Connect an AI agent (MCP)** disclosure displaying the tenant's `/mcp` endpoint URL and generating a one-time ready-to-paste `mcpServers` JSON config (`Authorization: Bearer <key>`) alongside the revocable device entry in Connected devices.
+- **Multi-word ancestor folder search** (`index`): multi-word queries can now match words split across parent folders and the entry name (e.g. `photo 2026` matches `Photos/2026`), ranked after direct name matches and requiring at least one word in the entry name itself.
 
 ### Changed
 - Dev/test dependencies now build with `opt-level = 2` (local crate and release unchanged). Cold A/B measurements in `VALIDATION.md`: targeted tests ran 1.9–19.6× faster, with a 73 % slower first build and about 0.1 GiB more target disk.
 
 ### Security
-- `DELETE` now honors `If-Match`/`If-None-Match`; MCP deletion requires the expected ETag. Browser `Origin`, protocol-version headers, JSON bodies, tool arguments, cross-user/tenant access and read-only mode are covered by end-to-end, property and fuzz tests.
+- `DELETE` now honors `If-Match`/`If-None-Match`; MCP deletion and replacement require the expected ETag (case-insensitive hex). Browser `Origin`, protocol-version headers, JSON bodies, tool arguments, cross-user/tenant access, human-password/session/Basic refusal and read-only mode are covered by end-to-end, property, fuzz and mutation tests.
 
 ### Tests
-- Quick `scripts/check.sh` fully green: 450 library tests, 2 binary tests and 13 CLI tests on real ZFS datasets, both Clippy builds, supply-chain gates, corpus replay and coverage floors. MCP coverage: 98.05 % regions for the transport and 94.93 % for tools; total 95.47 % regions / 97.11 % lines.
-- Dedicated MCP fuzz target: 1,485,962 runs in 61 seconds without a crash. Real search/read/write also exercised under Capsicum. The long fuzz and mutation-testing campaigns were not run.
+- Full release campaign (`scripts/vm.sh ci --long`): 467 Rust tests (452 library, 2 binary, 13 CLI on real ZFS datasets), 30 audited web pages, both Clippy builds, supply-chain gates, coverage floors, 3,000-case property runs, all 12 fuzz targets, `litmus` WebDAV compliance and mutation testing on the full `v0.18.0..v0.19.0` diff.
 
 ## 0.18.0 — 2026-12-09
 
