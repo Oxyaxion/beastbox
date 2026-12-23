@@ -4,6 +4,20 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## 0.19.1 — 2026-12-23
+
+### Fixed
+- **~30 s post-login latency on cold index** (`web`, `index`): sidebar starred folders no longer trigger a synchronous full-tree index build on every page render. `side_of` now reads the index non-blockingly (`Indexes::try_search`) and falls back to an asynchronous `<details open data-src="/web/favs">` fragment when the index is cold, switching back to inline rendering (`data-loaded`) once warm.
+- **Concurrent cold index builds**: `Indexes::warm` now coalesces concurrent cold builds asynchronously per user (across `/web/search`, `/web/favorites`, `/web/favs`, `/web/activity`, `/index.php/f/`, `/index.php/core/preview`, WebDAV `SEARCH`, and MCP `files_search`) so waiting requests do not tie up `blocking_threads`, and `UserIndex::build` no longer holds the index write lock during disk I/O.
+
+### Changed
+- **Faster cold index builds** (`fs`, `index`): `DirReader::next_with_tags` skips unused folder ETags and recorded SHA-1 sums and uses a single stack-buffered `extattr_list_fd` fast path to avoid `extattr_get_fd` calls on absent attributes; `UserIndex::build` now walks subfolders in parallel (`BUILD_WORKERS = 8`, bounded descriptors, Capsicum-safe).
+- **Less aggressive index eviction** (`index`): raised `IDLE` from 15 minutes to 1 hour and updated `slot.last` on `Indexes::refresh` so active WebDAV writes keep the index warm.
+- **Resizable sidebar, tighter tree indentation and wider desktop layout** (`web`): added a keyboard-accessible drag handle (`role="separator"`, double-click / `Home` / `Escape` to reset, width persisted in `localStorage` without flash), folder `title` tooltips, tighter centered tree guide indentation, fluid default sidebar width (`clamp(19rem, 20vw, 26rem)`), full-width `main` aligned with the top bar, and wider content caps (`84rem`) on Search, Trash and Shared links.
+
+### Tests
+- Unit, boundary, concurrency, failure and tenant/user isolation tests (`fs::tests::xattr_index_flags_fast_path_and_overflow`, `index::tests::try_search_is_non_blocking_and_respects_staleness`, `index::tests::parallel_build_deep_wide_and_capped`, `index::tests::warm_coalesces_concurrent_builds_and_refresh_keeps_alive`, `web::tests::cold_sidebar_does_not_build_index_and_favs_fragment_isolated`), fixed the empty-search false positive in `search_by_name_and_tag`, added `/web/favs` to `ROUTES`, `SURFACE.md` and `unreadable_home`, and added JS behavior tests for sidebar resizing (`tests/js/sidebar.test.mjs`, `tests/js/theme.test.mjs`).
+
 ## 0.19.0 — 2026-12-23
 
 ### Added
