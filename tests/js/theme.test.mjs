@@ -11,13 +11,18 @@ const src = readFileSync(new URL("../../static/theme.js", import.meta.url), "utf
 function run(stored, { blocked = false } = {}) {
   const store = new Map(Object.entries(stored));
   const classes = new Set();
-  const html = { dataset: {}, classList: { add: (c) => classes.add(c) } };
+  const vars = new Map();
+  const html = {
+    dataset: {},
+    classList: { add: (c) => classes.add(c) },
+    style: { setProperty: (k, v) => vars.set(k, v) },
+  };
   const localStorage = {
     getItem: (k) => { if (blocked) throw new Error("blocked"); return store.has(k) ? store.get(k) : null; },
     setItem: (k, v) => { if (blocked) throw new Error("blocked"); store.set(k, String(v)); },
   };
   vm.runInNewContext(src, { document: { documentElement: html }, localStorage });
-  return { classes: [...classes], theme: html.dataset.theme, mode: html.dataset.mode, size: html.dataset.taille, store };
+  return { classes: [...classes], theme: html.dataset.theme, mode: html.dataset.mode, size: html.dataset.taille, sidebar: vars.get("--cote"), store };
 }
 
 test("script mode is set first, even when storage is refused", () => {
@@ -56,5 +61,14 @@ test("mode and text size: only the known values", () => {
   assert.equal(run({ "bb-taille": "tres-grand" }).size, "tres-grand");
   for (const v of ["normal", "enorme", "grand ", "<b>"]) {
     assert.equal(run({ "bb-taille": v }).size, undefined, v);
+  }
+});
+
+test("sidebar width: bounded 3-digit px restored, out-of-range or hostile values ignored", () => {
+  assert.equal(run({ "bb-cote": "180" }).sidebar, "180px");
+  assert.equal(run({ "bb-cote": "420" }).sidebar, "420px");
+  assert.equal(run({ "bb-cote": "960" }).sidebar, "960px");
+  for (const v of ["", "179", "961", "9999", "400px", "200;color:red", "abc"]) {
+    assert.equal(run({ "bb-cote": v }).sidebar, undefined, v);
   }
 });

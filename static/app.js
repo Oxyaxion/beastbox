@@ -533,6 +533,54 @@ const dnd = (() => {
   // Open fragments whose initial `toggle` fired before this deferred script ran (e.g. cold cache).
   $$("details[open][data-src]:not([data-loaded])").forEach(loadDetails);
 
+  // ------------------------------------------------------------- sidebar resize (drag handle, double-click to reset, keyboard)
+  const handle = $("[data-cote-poignee]");
+  const aside = handle && handle.previousElementSibling;
+  if (handle && aside) {
+    const MIN = 180, MAX = 960, STEP = 24;
+    const clampW = (px) => Math.max(MIN, Math.min(Math.min(MAX, Math.floor(window.innerWidth * 0.5)), Math.round(px)));
+    const applyW = (px, save) => {
+      const v = clampW(px);
+      document.documentElement.style.setProperty("--cote", v + "px");
+      if (save) try { localStorage.setItem("bb-cote", String(v)); } catch (_) { /* private */ }
+      return v;
+    };
+    const resetW = () => {
+      document.documentElement.style.removeProperty("--cote");
+      try { localStorage.removeItem("bb-cote"); } catch (_) { /* private */ }
+    };
+    let origin = 0, lastW = 0, moved = false;
+    handle.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      origin = aside.getBoundingClientRect().left;
+      lastW = aside.getBoundingClientRect().width;
+      moved = false;
+      handle.setPointerCapture?.(e.pointerId);
+      handle.classList.add("actif");
+      document.documentElement.classList.add("redim-cote");
+    });
+    handle.addEventListener("pointermove", (e) => {
+      if (!handle.classList.contains("actif")) return;
+      moved = true;
+      lastW = applyW(e.clientX - origin, false);
+    });
+    const endDrag = () => {
+      if (!handle.classList.contains("actif")) return;
+      handle.classList.remove("actif");
+      document.documentElement.classList.remove("redim-cote");
+      if (moved) applyW(lastW, true);
+    };
+    handle.addEventListener("pointerup", endDrag);
+    handle.addEventListener("pointercancel", endDrag);
+    handle.addEventListener("dblclick", resetW);
+    handle.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") { e.preventDefault(); applyW(aside.getBoundingClientRect().width + STEP, true); }
+      else if (e.key === "ArrowLeft") { e.preventDefault(); applyW(aside.getBoundingClientRect().width - STEP, true); }
+      else if (e.key === "Home" || e.key === "Escape") { e.preventDefault(); resetW(); }
+    });
+  }
+
 
   // "Move or copy to…" dialog: a folder goes neither into itself nor into one of its subfolders. The folder the
   // selection is in stays offered: chosen, it only offers "Duplicate" (app.css, `data-ici`).

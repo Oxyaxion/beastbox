@@ -17,4 +17,10 @@ try {
   // Text size: normal by default; "grand" or "tres-grand" remembered.
   const z = localStorage.getItem("bb-taille");
   if (z === "grand" || z === "tres-grand") document.documentElement.dataset.taille = z;
+  // Sidebar width (px, bounded): restored before first paint so navigation never flashes.
+  const w = localStorage.getItem("bb-cote");
+  if (w && /^\d{3}$/.test(w)) {
+    const px = Number(w);
+    if (px >= 180 && px <= 960) document.documentElement.style.setProperty("--cote", px + "px");
+  }
 } catch (e) { /* storage unavailable: default theme */ }

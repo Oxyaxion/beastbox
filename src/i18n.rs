@@ -450,6 +450,7 @@ const FR: &[(&str, &str)] = &[
     ("My files", "Mes fichiers"),
     ("Name", "Nom"),
     ("Navigation", "Navigation"),
+    ("Resize sidebar", "Redimensionner le panneau latéral"),
     ("New password", "Nouveau mot de passe"),
     (
         "New password too short: nothing was changed.",
