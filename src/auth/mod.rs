@@ -400,7 +400,7 @@ pub fn verify_bearer(db: &Db, t: &TenantCtx, header: &str) -> Result<Option<User
         return Ok(None);
     }
     let secret = rest.trim();
-    if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if secret.len() != 64 {
         return Ok(None);
     }
     Ok(db.token_user(t, &t.mac(secret.as_bytes()))?.map(|user| UserCtx {

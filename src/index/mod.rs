@@ -173,9 +173,19 @@ impl Query {
             && self.files_named.is_none()
             && self.fileid.is_none()
     }
+    /// Bitmask of `self.words` matched in `name` (folder names propagated down the tree).
+    fn word_mask(&self, name: &str) -> u128 {
+        let mut mask = 0u128;
+        for (i, w) in self.words.iter().take(128).enumerate() {
+            if contains_ci(name, w) {
+                mask += 1u128 << i;
+            }
+        }
+        mask
+    }
     /// `None`: `e` does not pass. Otherwise its rank: 0, the name without its extension is exactly the words; 1, every
-    /// word starts a word of the name; 2, elsewhere. The name is folded once, and only if the cheap filters pass.
-    fn score(&self, e: &Entry) -> Option<u8> {
+    /// word starts a word of the name; 2, elsewhere in the name; 3, split across ancestor folder(s) and the name.
+    fn score(&self, e: &Entry, ancestor_words: u128) -> Option<u8> {
         let pass = self.fileid.is_none_or(|f| e.fileid == f)
             && (!self.favorites || e.favorite)
             && self.after.is_none_or(|a| e.mtime > a)
@@ -189,31 +199,29 @@ impl Query {
         if self.words.is_empty() && self.globs.is_empty() {
             return Some(0);
         }
-        // Words, and the fixed parts of the patterns (".md" of "*.md"): a cheap first filter.
-        let mut parts = self
-            .words
-            .iter()
-            .map(String::as_str)
-            .chain(self.globs.iter().flat_map(|g| g.split(['*', '?'])))
-            .filter(|p| !p.is_empty());
-        let n = if e.name.is_ascii() {
-            // No allocation for an ASCII name that does not match (the common case).
-            if !parts.all(|w| contains_ci(&e.name, w)) {
+        let mut all_in_name = true;
+        let mut any_in_name = false;
+        for (i, w) in self.words.iter().enumerate() {
+            if contains_ci(&e.name, w) {
+                any_in_name = true;
+            } else if ancestor_words.checked_shr(i as u32).is_some_and(|m| m & 1 != 0) {
+                all_in_name = false;
+            } else {
                 return None;
             }
-            e.name.to_ascii_lowercase()
-        } else {
-            let n = fold(&e.name);
-            if !parts.all(|w| n.contains(w)) {
-                return None;
-            }
-            n
-        };
+        }
+        if !self.words.is_empty() && !any_in_name {
+            return None;
+        }
+        let n = fold(&e.name);
         if !self.globs.iter().all(|g| glob(g, &n)) {
             return None;
         }
         if self.newest || self.words.is_empty() {
             return Some(0);
+        }
+        if !all_in_name {
+            return Some(3);
         }
         fn words(s: &str) -> Vec<&str> {
             s.split(|c: char| !c.is_alphanumeric())
@@ -600,40 +608,33 @@ impl UserIndex {
                 }
             },
         };
+        let mut init_anc = 0u128;
+        if let Some(p) = &q.under {
+            for comp in p.as_str().split('/') {
+                init_anc |= q.word_mask(comp);
+            }
+        }
         let mut heap = std::collections::BinaryHeap::with_capacity(LIMIT + 1);
         let mut more = false;
-        let mut visit = |s: usize, d: &Dir| {
-            for (i, e, rank) in d
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| Some((i, e, q.score(e)?)))
-            {
-                heap.push(Reverse((
-                    (Reverse(rank), if q.by_activity { e.ctime } else { e.mtime }),
-                    s,
-                    i,
-                )));
-                if heap.len() > LIMIT {
-                    heap.pop();
-                    more = true;
-                }
-            }
-        };
-        if top == 0 {
-            for (s, d) in self.dirs.iter().enumerate().filter(|(_, d)| d.live) {
-                visit(s, d);
-            }
-        } else {
-            let mut stack = vec![top];
-            while let Some(s) = stack.pop() {
-                if let Some(d) = self.dir(s).filter(|d| d.live) {
-                    visit(s as usize, d);
-                    for e in &d.entries {
-                        if e.dir != NONE {
-                            stack.push(e.dir);
-                        }
+        let mut stack = vec![(top, init_anc)];
+        while let Some((s, anc)) = stack.pop() {
+            let Some(d) = self.dir(s).filter(|d| d.live) else {
+                continue;
+            };
+            for (i, e) in d.entries.iter().enumerate() {
+                if let Some(rank) = q.score(e, anc) {
+                    heap.push(Reverse((
+                        (Reverse(rank), if q.by_activity { e.ctime } else { e.mtime }),
+                        s as usize,
+                        i,
+                    )));
+                    if heap.len() > LIMIT {
+                        heap.pop();
+                        more = true;
                     }
+                }
+                if e.dir != NONE {
+                    stack.push((e.dir, anc | q.word_mask(&e.name)));
                 }
             }
         }
@@ -1016,6 +1017,101 @@ mod tests {
         assert_eq!(names(&find("type:pdf after:2020", None)), ["Compta/2024/Impôts.pdf"]);
         assert_eq!(names(&find("rapport before:1990", Some("Archives"))).len(), 2);
         assert_eq!(names(&find("type:folder compta", None)), ["Compta"]);
+    }
+
+    /// Multi-word queries can match across ancestor folders and the entry name (ranked after direct name matches),
+    /// while requiring at least one query word in the entry name itself so a matching folder never floods results
+    /// with unrelated children.
+    #[test]
+    fn multi_word_search_matches_ancestor_folders() {
+        let (t, root) = tree();
+        let ix = Indexes::default();
+        for d in [
+            "Photos",
+            "Photos/2026",
+            "Photos/Vacances",
+            "Photos/Photos",
+            "Photos_Vacances",
+            "Été",
+        ] {
+            root.mkdir(&sp(d)).unwrap();
+        }
+        let files = [
+            ("Photos/2026/IMG_001.jpg", 9_000),
+            ("Photos/2026/photo_2026.jpg", 1_000),
+            ("Photos/2026/myphoto_2026x.jpg", 2_000),
+            ("Photos/Vacances/plage.jpg", 3_000),
+            ("Photos/Photos/sejour.jpg", 4_000),
+            ("Photos_Vacances/billet.pdf", 5_000),
+            ("Été/rapport.pdf", 6_000),
+        ];
+        for (p, mtime) in files {
+            root.atomic_write(&sp(p), &mut &b"x"[..]).unwrap();
+            let f = std::fs::File::options().write(true).open(t.path().join(p)).unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(mtime)).unwrap();
+        }
+        // Make Photos/2026 newer than the direct name matches so ranking (not mtime) decides order.
+        std::fs::File::open(t.path().join("Photos/2026"))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(10_000))
+            .unwrap();
+        let find = |q: &str, under: Option<&str>| {
+            let mut q = Query::parse(q);
+            q.under = under.map(sp);
+            ix.search("u", &root, &q).unwrap()
+        };
+
+        // Direct name matches (ranks 0 and 2) strictly beat ancestor+name match (rank 3); unrelated child excluded.
+        let hits = find("photo 2026", None);
+        assert_eq!(
+            names(&hits),
+            [
+                "Photos/2026/photo_2026.jpg",
+                "Photos/2026/myphoto_2026x.jpg",
+                "Photos/2026",
+            ]
+        );
+        // Reversed word order (second word in ancestor) works the same: rank 1 beats rank 2 beats rank 3.
+        assert_eq!(
+            names(&find("2026 photo", None)),
+            [
+                "Photos/2026/photo_2026.jpg",
+                "Photos/2026/myphoto_2026x.jpg",
+                "Photos/2026",
+            ]
+        );
+        // Single-word query never floods children whose own name does not match.
+        assert_eq!(names(&find("vacances", None)), ["Photos/Vacances", "Photos_Vacances"]);
+        // Two distinct ancestor levels both contribute (anc | word_mask).
+        assert_eq!(
+            names(&find("photos vacances plage", None)),
+            ["Photos/Vacances/plage.jpg"]
+        );
+        // One folder matching two words combines both bits (+= / |=).
+        assert_eq!(
+            names(&find("photos vacances billet", None)),
+            ["Photos_Vacances/billet.pdf"]
+        );
+        // Repeated ancestor name keeps its bit set (kills `|` -> `^` in both DFS and scoped init_anc).
+        assert_eq!(names(&find("photos sejour", None)), ["Photos/Photos/sejour.jpg"]);
+        assert_eq!(
+            names(&find("photos sejour", Some("Photos/Photos"))),
+            ["Photos/Photos/sejour.jpg"]
+        );
+        // Scoped search inherits ancestor words from `under`.
+        assert_eq!(
+            names(&find("photo 2026", Some("Photos"))),
+            [
+                "Photos/2026/photo_2026.jpg",
+                "Photos/2026/myphoto_2026x.jpg",
+                "Photos/2026",
+            ]
+        );
+        // Non-ASCII ancestor folder is folded.
+        assert_eq!(names(&find("ete rapport", None)), ["Été/rapport.pdf"]);
+        // Unmatched word 0 when word 1 is in ancestor (kills `&` -> `^` on ancestor bit check).
+        assert!(find("absent photo", None).hits.is_empty());
+        assert!(find("absent 2026", None).hits.is_empty());
     }
 
     /// WebDAV search filters (`dav::search`): dates, folders only, file type, and "newest first" which keeps the

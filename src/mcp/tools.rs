@@ -535,9 +535,17 @@ pub(crate) fn tool_list() -> Vec<Value> {
     vec![
         tool(
             "files_search",
-            "Search names, tags, favorites, types and dates in the existing index. Optional path restricts results to that directory and its subdirectories. This does not search file contents.",
+            "Search entry names, parent folder names and metadata (not file contents). Optional path restricts results to that directory and its subdirectories. Results are ranked by relevance (name matches first, then path matches; up to 200; refine query or path when more is true).",
             schema(
-                json!({"query": {"type": "string", "maxLength": 200}, "path": optional_path.clone(), "limit": {"type": "integer", "minimum": 1, "maximum": crate::index::LIMIT}}),
+                json!({
+                    "query": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "Space-separated words (AND, case/accent-insensitive; at least one must match the entry name, others may match parent folders), globs (* and ?), and filters: is:fav, tag:<name>, type:folder|image|video|audio|pdf|doc|archive|code, after:YYYY[-MM[-DD]], before:YYYY[-MM[-DD]]"
+                    },
+                    "path": optional_path.clone(),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": crate::index::LIMIT}
+                }),
                 &["query"],
             ),
             true,

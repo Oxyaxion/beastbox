@@ -323,6 +323,11 @@ async fn protocol_discovery_and_transport_refusals() {
     let tools = discovered["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 9);
     assert!(tools.iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
+    let search = tools.iter().find(|t| t["name"] == "files_search").unwrap();
+    let query_desc = search["inputSchema"]["properties"]["query"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(query_desc.contains("is:fav") && query_desc.contains("type:folder"));
     let delete = tools.iter().find(|t| t["name"] == "files_delete").unwrap();
     assert_eq!(delete["annotations"]["destructiveHint"], true);
     assert_eq!(delete["annotations"]["openWorldHint"], false);
@@ -461,6 +466,14 @@ async fn crud_and_recursive_scoped_search() {
             assert!(hits.iter().all(|h| h["path"].as_str().unwrap().starts_with(scope)));
         }
     }
+    let path_match = succeeded(&tool(&e, A.1, &authorization, "files_search", json!({"query": "docs 2024"})).await);
+    let path_hits: Vec<&str> = path_match["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(path_hits, ["Docs/2024"]);
 
     for scope in ["missing", "Docs/rapport-home.txt"] {
         assert_eq!(
