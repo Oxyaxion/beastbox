@@ -9,11 +9,11 @@
 //!   (`rescan`, change outside the application, concurrent write), the index is rebuilt.
 //! - **Bounded**: at most 1,000,000 entries per tenant (all users combined); beyond that, incomplete index flagged.
 
-use crate::fs::{FileId, Root, SafePath};
+use crate::fs::{FileId, Meta, Root, SafePath};
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 /// Maximum entries indexed per tenant (≈ 88 bytes each: ~80 MB for the 1 million file target, §0.5).
@@ -21,7 +21,9 @@ pub const TENANT_MAX: usize = 1_000_000;
 /// Maximum results returned per search.
 pub const LIMIT: usize = 200;
 /// Inactivity after which a user's index is freed.
-pub const IDLE: Duration = Duration::from_secs(15 * 60);
+pub const IDLE: Duration = Duration::from_secs(60 * 60);
+/// Parallel folder readers during a cold full-tree build (matches `fs::RESCAN_READERS`, measured best on HDD & NVMe).
+const BUILD_WORKERS: usize = crate::fs::RESCAN_READERS;
 
 const NONE: u32 = u32::MAX;
 
@@ -347,6 +349,50 @@ fn join(dir: Option<&SafePath>, name: &str) -> Option<SafePath> {
     .ok()
 }
 
+fn make_entry(name: String, meta: &Meta, tags: Vec<String>, dir: u32) -> Entry {
+    Entry {
+        name: name.into(),
+        size: meta.size,
+        mtime: meta.mtime,
+        ctime: meta.ctime,
+        fileid: crate::etag::fileid(meta),
+        dir,
+        tags: tags.into_iter().map(Into::into).collect(),
+        favorite: meta.favorite,
+    }
+}
+
+/// Reads one folder's entries for parallel `UserIndex::build`, stopping once `approx + items.len() >= cap`
+/// (keeping one extra entry so `commit_folder` flags `truncated`). Only fails when `top` (the root) fails.
+fn read_folder(
+    root: &Root,
+    path: Option<&SafePath>,
+    top: bool,
+    approx: &AtomicUsize,
+    cap: usize,
+) -> io::Result<Vec<(String, Meta, Vec<String>)>> {
+    let mut reader = match root.read_dir(path) {
+        Ok(r) => r,
+        Err(e) if top => return Err(e),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut items = Vec::new();
+    while let Some(e) = reader.next_with_tags() {
+        let v = match e {
+            Ok(v) => v,
+            Err(err) if top => return Err(err),
+            Err(_) => break,
+        };
+        let over = approx.load(Ordering::Relaxed).saturating_add(items.len()) >= cap;
+        items.push(v);
+        if over {
+            break;
+        }
+    }
+    drop(reader);
+    Ok(items)
+}
+
 impl UserIndex {
     /// Panic-free access (`indexing_slicing` forbidden): an invalid slot behaves like a dead folder.
     fn dir(&self, s: u32) -> Option<&Dir> {
@@ -380,9 +426,97 @@ impl UserIndex {
             cap,
             truncated: false,
         };
-        let mut dropped = Vec::new();
-        ix.fill(root, 0, None, &[], &mut dropped)?;
-        Ok(ix)
+        let approx = AtomicUsize::new(0);
+        let root_items = read_folder(root, None, true, &approx, cap)?;
+        let mut queue = Vec::new();
+        ix.commit_folder(0, None, root_items, &mut queue);
+        approx.store(ix.entries, Ordering::Relaxed);
+        if queue.is_empty() || ix.truncated {
+            return Ok(ix);
+        }
+        // Parallel subfolder walk: queue depth > 1 on spinning disks / ZFS vdevs, bounded open descriptors.
+        struct Walk {
+            queue: Vec<(u32, SafePath)>,
+            in_flight: usize,
+            ix: UserIndex,
+        }
+        let state = Mutex::new(Walk {
+            queue,
+            in_flight: 0,
+            ix,
+        });
+        let ready = Condvar::new();
+        std::thread::scope(|scope| {
+            for _ in 0..BUILD_WORKERS {
+                scope.spawn(|| {
+                    loop {
+                        let (slot, path) = {
+                            let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
+                            loop {
+                                if g.ix.truncated {
+                                    return;
+                                }
+                                if let Some(job) = g.queue.pop() {
+                                    g.in_flight += 1;
+                                    break job;
+                                }
+                                if g.in_flight == 0 {
+                                    return;
+                                }
+                                g = ready.wait(g).unwrap_or_else(|p| p.into_inner());
+                            }
+                        };
+                        let items = read_folder(root, Some(&path), false, &approx, cap).unwrap_or_default();
+                        let mut g = state.lock().unwrap_or_else(|p| p.into_inner());
+                        g.in_flight -= 1;
+                        if !g.ix.truncated {
+                            let mut more = Vec::new();
+                            g.ix.commit_folder(slot, Some(&path), items, &mut more);
+                            approx.store(g.ix.entries, Ordering::Relaxed);
+                            if g.ix.truncated {
+                                g.queue.clear();
+                            } else {
+                                g.queue.extend(more);
+                            }
+                        }
+                        ready.notify_all();
+                    }
+                });
+            }
+        });
+        Ok(state.into_inner().unwrap_or_else(|p| p.into_inner()).ix)
+    }
+
+    fn commit_folder(
+        &mut self,
+        slot: u32,
+        path: Option<&SafePath>,
+        items: Vec<(String, Meta, Vec<String>)>,
+        queue: &mut Vec<(u32, SafePath)>,
+    ) {
+        let mut new = Vec::with_capacity(items.len());
+        for (name, meta, tags) in items {
+            if self.entries >= self.cap {
+                self.truncated = true;
+                queue.clear();
+                break;
+            }
+            let Some(p) = join(path, &name) else {
+                continue;
+            };
+            let dir = if meta.is_dir {
+                let s = self.alloc(slot, meta.id);
+                queue.push((s, p));
+                s
+            } else {
+                NONE
+            };
+            self.entries += 1;
+            new.push(make_entry(name, &meta, tags, dir));
+        }
+        if let Some(d) = self.dir_mut(slot) {
+            d.entries = new;
+        }
     }
 
     fn alloc(&mut self, parent: u32, id: Option<FileId>) -> u32 {
@@ -490,16 +624,7 @@ impl UserIndex {
                     NONE
                 };
                 self.entries += 1;
-                new.push(Entry {
-                    name: name.into(),
-                    size: meta.size,
-                    mtime: meta.mtime,
-                    ctime: meta.ctime,
-                    fileid: crate::etag::fileid(&meta),
-                    dir,
-                    tags: tags.into_iter().map(Into::into).collect(),
-                    favorite: meta.favorite,
-                });
+                new.push(make_entry(name, &meta, tags, dir));
             }
             // Close the directory descriptor before descending into subfolders.
             drop(reader);
@@ -658,6 +783,9 @@ struct Slot {
     entries: AtomicUsize,
     /// Last use, in seconds since `Indexes::epoch`.
     last: AtomicU64,
+    /// Serializes builds of this user's index so concurrent callers wait asynchronously instead of tying up
+    /// `blocking_threads`, and without holding `ix`'s write lock during the disk walk.
+    build: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Indexes of a tenant's users.
@@ -715,9 +843,98 @@ impl Indexes {
                     ix: RwLock::new(None),
                     entries: AtomicUsize::new(0),
                     last: AtomicU64::new(0),
+                    build: Arc::new(tokio::sync::Mutex::new(())),
                 })
             })
             .clone()
+    }
+
+    fn others_entries(&self, exclude: &Arc<Slot>) -> usize {
+        self.users()
+            .values()
+            .filter(|s| !Arc::ptr_eq(s, exclude))
+            .map(|s| s.entries.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Builds and installs `slot`'s index if missing or stale (`root_etag != current`), then runs `f` on it.
+    /// Caller holds `slot.build`. Never holds `slot.ix`'s write lock during the disk walk.
+    fn build_into<R>(
+        slot: &Arc<Slot>,
+        root: &Root,
+        current: Option<[u8; 16]>,
+        cap: usize,
+        epoch: Instant,
+        f: impl FnOnce(&UserIndex) -> R,
+    ) -> io::Result<R> {
+        if let Some(g) = read_lock(&slot.ix)
+            && let Some(ix) = g.as_ref()
+            && ix.root_etag == current
+        {
+            return Ok(f(ix));
+        }
+        // Drop any stale index before building so peak memory stays within 1x the budget (§0.4).
+        *write_lock(&slot.ix) = None;
+        slot.entries.store(0, Ordering::Relaxed);
+        let ix = UserIndex::build(root, cap)?;
+        let out = f(&ix);
+        let mut g = write_lock(&slot.ix);
+        slot.entries.store(ix.entries, Ordering::Relaxed);
+        slot.last.store(epoch.elapsed().as_secs(), Ordering::Relaxed);
+        *g = Some(ix);
+        Ok(out)
+    }
+
+    /// Non-blocking search: uses `user`'s index only if it is already built, up to date, and not write-locked.
+    /// Returns `Ok(None)` when the index is cold or stale (never walks the disk).
+    pub fn try_search(&self, user: &str, root: &Root, q: &Query) -> io::Result<Option<Found>> {
+        if q.is_empty() {
+            return Ok(Some(Found::default()));
+        }
+        let Some(slot) = self.users().get(user).cloned() else {
+            return Ok(None);
+        };
+        let current = root.meta(None)?.dir_etag;
+        let Ok(g) = slot.ix.try_read() else {
+            return Ok(None);
+        };
+        let Some(ix) = g.as_ref().filter(|ix| ix.root_etag == current) else {
+            return Ok(None);
+        };
+        slot.last.store(self.now(), Ordering::Relaxed);
+        Ok(Some(ix.search(q)))
+    }
+
+    /// Ensures `user`'s index is built before a blocking search, coalescing concurrent builds on the async
+    /// runtime so waiting callers do not occupy `blocking_threads`. Fast path when already built and idle: zero
+    /// blocking tasks.
+    pub async fn warm(
+        &self,
+        user: &str,
+        open_root: impl FnOnce() -> io::Result<Root> + Send + 'static,
+    ) -> io::Result<()> {
+        if let Some(slot) = self.users().get(user).cloned()
+            && slot.build.try_lock().is_ok()
+            && slot.ix.try_read().is_ok_and(|g| g.is_some())
+        {
+            return Ok(());
+        }
+        let slot = self.slot(user);
+        let guard = slot.build.clone().lock_owned().await;
+        if read_lock(&slot.ix).is_some_and(|g| g.is_some()) {
+            return Ok(());
+        }
+        let cap = TENANT_MAX.saturating_sub(self.others_entries(&slot));
+        let epoch = self.epoch;
+        slot.last.store(self.now(), Ordering::Relaxed);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let root = open_root()?;
+            let current = root.meta(None)?.dir_etag;
+            Self::build_into(&slot, &root, current, cap, epoch, |_| ())
+        })
+        .await
+        .map_err(|_| io::Error::other("index build interrupted"))?
     }
 
     /// Search in `user`'s space (builds the index if needed). Blocking.
@@ -734,16 +951,9 @@ impl Indexes {
         {
             return Ok(ix.search(q));
         }
-        let mut g = write_lock(&slot.ix);
-        if g.as_ref().is_none_or(|ix| ix.root_etag != current) {
-            *g = None;
-            slot.entries.store(0, Ordering::Relaxed);
-            let others: usize = self.users().values().map(|s| s.entries.load(Ordering::Relaxed)).sum();
-            let ix = UserIndex::build(root, TENANT_MAX.saturating_sub(others))?;
-            slot.entries.store(ix.entries, Ordering::Relaxed);
-            *g = Some(ix);
-        }
-        Ok(g.as_ref().map(|ix| ix.search(q)).unwrap_or_default())
+        let _guard = slot.build.blocking_lock();
+        let cap = TENANT_MAX.saturating_sub(self.others_entries(&slot));
+        Self::build_into(&slot, root, current, cap, self.epoch, |ix| ix.search(q))
     }
 
     /// After a server write: rereads the touched folders, if `user`'s index exists. Blocking.
@@ -756,6 +966,8 @@ impl Indexes {
         let Some(ix) = g.as_mut() else { return };
         if ix.refresh(root, dirs).is_err() {
             *g = None;
+        } else {
+            slot.last.store(self.now(), Ordering::Relaxed);
         }
         slot.entries
             .store(g.as_ref().map_or(0, |ix| ix.entries), Ordering::Relaxed);
@@ -1403,5 +1615,147 @@ mod tests {
         assert_eq!(ui.entries, before - 40, "the chain's entries are counted out");
         assert!(ui.by_id.values().all(|&s| ui.dirs[s as usize].live));
         assert_eq!(ui.by_id.len(), 1); // only "d" left
+    }
+
+    /// `try_search`: never builds on a cold/stale/locked index, returns results when warm and up to date.
+    #[test]
+    fn try_search_is_non_blocking_and_respects_staleness() {
+        let (_t, root) = tree();
+        root.mkdir(&sp("Star")).unwrap();
+        root.set_favorite(Some(&sp("Star")), true).unwrap();
+        let ix = Indexes::default();
+
+        // Empty query never builds.
+        assert!(ix.try_search("alice", &root, &Query::default()).unwrap().is_some());
+        assert_eq!(ix.entries(), 0);
+        // Cold index: returns None without building.
+        assert!(ix.try_search("alice", &root, &Query::favorites()).unwrap().is_none());
+        assert_eq!(ix.entries(), 0);
+
+        // Once built, try_search hits the warm index.
+        let _ = ix.search("alice", &root, &Query::favorites()).unwrap();
+        let found = ix.try_search("alice", &root, &Query::favorites()).unwrap().unwrap();
+        assert_eq!(names(&found), ["Star"]);
+
+        // Write lock held: try_search returns None immediately instead of blocking.
+        let slot = ix.slot("alice");
+        let _w = slot.ix.write().unwrap();
+        assert!(ix.try_search("alice", &root, &Query::favorites()).unwrap().is_none());
+        drop(_w);
+
+        // External ETag change: stale index returns None without rebuilding.
+        root.renew_etags_lenient(None).unwrap();
+        assert!(ix.try_search("alice", &root, &Query::favorites()).unwrap().is_none());
+    }
+
+    /// Parallel `UserIndex::build`: wide/deep tree across > `BUILD_WORKERS` branches, exact cap boundaries,
+    /// and unreadable subfolder skipped while siblings are indexed.
+    #[test]
+    fn parallel_build_deep_wide_and_capped() {
+        use std::os::unix::fs::PermissionsExt;
+        let (t, root) = tree();
+        let mut total = 0usize;
+        for b in 0..(BUILD_WORKERS * 2) {
+            let d1 = format!("b{b:02}");
+            let d2 = format!("{d1}/sub");
+            let f = format!("{d2}/item_{b:02}.txt");
+            root.mkdir(&sp(&d1)).unwrap();
+            root.mkdir(&sp(&d2)).unwrap();
+            root.atomic_write(&sp(&f), &mut &b"x"[..]).unwrap();
+            if b % 3 == 0 {
+                root.set_favorite(Some(&sp(&d1)), true).unwrap();
+                root.set_tags(Some(&sp(&f)), &["batch".into()]).unwrap();
+            }
+            total += 3;
+        }
+
+        // Exact cap == total: complete, not truncated.
+        let ui = UserIndex::build(&root, total).unwrap();
+        assert_eq!((ui.entries, ui.truncated), (total, false));
+        assert_eq!(ui.search(&Query::parse("item")).hits.len(), BUILD_WORKERS * 2);
+        assert_eq!(
+            ui.search(&Query::parse("tag:batch")).hits.len(),
+            (BUILD_WORKERS * 2).div_ceil(3)
+        );
+        assert_eq!(
+            ui.search(&Query::favorites()).hits.len(),
+            (BUILD_WORKERS * 2).div_ceil(3)
+        );
+        assert_eq!(ui.by_id.len(), BUILD_WORKERS * 4);
+
+        // Cap below total: never exceeds cap and flags truncated (also at cap == 0 and cap == 1).
+        for cap in [0, 1, total / 2, total - 1] {
+            let capped = UserIndex::build(&root, cap).unwrap();
+            assert_eq!((capped.entries, capped.truncated), (cap, true), "cap={cap}");
+        }
+
+        // Unreadable subfolder during parallel walk: skipped cleanly (both `0o000` unreadable dir and `0o400`
+        // non-searchable dir), while sibling folders are still indexed.
+        root.mkdir(&sp("ro_branch")).unwrap();
+        root.mkdir(&sp("ro_branch/locked")).unwrap();
+        root.atomic_write(&sp("ro_branch/locked/secret.txt"), &mut &b"x"[..])
+            .unwrap();
+        root.mkdir(&sp("locked_ro")).unwrap();
+        root.atomic_write(&sp("locked_ro/secret2.txt"), &mut &b"x"[..]).unwrap();
+        std::fs::set_permissions(t.path().join("ro_branch/locked"), PermissionsExt::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(t.path().join("locked_ro"), PermissionsExt::from_mode(0o400)).unwrap();
+        let ui = UserIndex::build(&root, total + 10);
+        std::fs::set_permissions(t.path().join("ro_branch/locked"), PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(t.path().join("locked_ro"), PermissionsExt::from_mode(0o700)).unwrap();
+        let ui = ui.unwrap();
+        assert_eq!(ui.search(&Query::parse("item")).hits.len(), BUILD_WORKERS * 2);
+        assert!(ui.search(&Query::parse("secret")).hits.is_empty());
+    }
+
+    /// `warm` coalesces concurrent cold builds into a single disk walk, fast-paths once warm,
+    /// and `refresh` updates `slot.last` so active writes prevent idle eviction.
+    #[tokio::test]
+    async fn warm_coalesces_concurrent_builds_and_refresh_keeps_alive() {
+        let (_t, root) = tree();
+        root.mkdir(&sp("Docs")).unwrap();
+        root.atomic_write(&sp("Docs/a.txt"), &mut &b"x"[..]).unwrap();
+        let ix = Arc::new(Indexes::default());
+        let opens = Arc::new(AtomicUsize::new(0));
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let ix = ix.clone();
+            let opens = opens.clone();
+            let r = root.try_clone().unwrap();
+            tasks.push(tokio::spawn(async move {
+                ix.warm("alice", move || {
+                    opens.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(20));
+                    Ok(r)
+                })
+                .await
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        assert_eq!(opens.load(Ordering::SeqCst), 1, "concurrent warms must build once");
+        assert_eq!(ix.entries(), 2);
+
+        // Already warm: fast path runs zero blocking tasks and never calls `open_root`.
+        let r = root.try_clone().unwrap();
+        let opens2 = opens.clone();
+        ix.warm("alice", move || {
+            opens2.fetch_add(1, Ordering::SeqCst);
+            Ok(r)
+        })
+        .await
+        .unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // `refresh` advances `slot.last`, keeping the index alive past an idle sweep.
+        assert_eq!(IDLE, Duration::from_secs(60 * 60));
+        std::thread::sleep(Duration::from_secs(1));
+        ix.slot("alice").last.store(0, Ordering::Relaxed);
+        root.atomic_write(&sp("Docs/b.txt"), &mut &b"y"[..]).unwrap();
+        ix.refresh("alice", &root, &[Some(&sp("Docs"))]);
+        assert!(ix.slot("alice").last.load(Ordering::Relaxed) >= 1);
+        ix.sweep(Duration::from_secs(1));
+        assert_eq!(ix.entries(), 3);
     }
 }

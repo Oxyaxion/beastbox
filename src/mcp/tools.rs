@@ -209,6 +209,12 @@ async fn search(ctx: &Context, input: SearchInput) -> Result<Value, CallError> {
     }
     query.under = scope;
     let user = ctx.user.clone();
+    let user_warm = user.clone();
+    user.tenant()
+        .index()
+        .warm(user.user(), move || user_warm.root())
+        .await
+        .map_err(|e| io_error(&e))?;
     run_blocking(move || {
         let root = user.root()?;
         if let Some(scope) = query.under.as_ref()

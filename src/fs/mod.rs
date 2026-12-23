@@ -280,6 +280,43 @@ fn xattr_list(fd: BorrowedFd<'_>) -> io::Result<Vec<CString>> {
     Ok(out)
 }
 
+/// Which xattrs the search index needs (`id`, `favorite`, `tags`) exist on `fd`, from a single `extattr_list_fd`
+/// call on the common path (< 256 B of attribute names). Returns `None` if the list filled the stack buffer
+/// (truncated on FreeBSD), so the caller falls back to reading each attribute directly.
+pub(super) fn xattr_index_flags(fd: BorrowedFd<'_>) -> io::Result<Option<(bool, bool, bool)>> {
+    const STACK: usize = 256;
+    let mut stack = [0u8; STACK];
+    // SAFETY: `stack` has `STACK` writable bytes; valid descriptor.
+    let n = unsafe {
+        libc::extattr_list_fd(
+            fd.as_raw_fd(),
+            libc::EXTATTR_NAMESPACE_USER,
+            stack.as_mut_ptr().cast(),
+            STACK,
+        )
+    };
+    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    if n >= STACK {
+        return Ok(None);
+    }
+    let (mut id, mut fav, mut tags) = (false, false, false);
+    let mut rest = stack.get(..n).unwrap_or_default();
+    while let Some((&l, tail)) = rest.split_first() {
+        let Some((name, tail)) = tail.split_at_checked(usize::from(l)) else {
+            return Ok(None);
+        };
+        if name == XATTR_ID.to_bytes() {
+            id = true;
+        } else if name == write::XATTR_FAVORITE.to_bytes() {
+            fav = true;
+        } else if name == write::XATTR_TAGS.to_bytes() {
+            tags = true;
+        }
+        rest = tail;
+    }
+    Ok(Some((id, fav, tags)))
+}
+
 impl Root {
     /// Opens a root by absolute path. **Only at startup** (before Capsicum, J5).
     pub fn open_dir(path: &Path) -> io::Result<Self> {
@@ -805,5 +842,52 @@ mod tests {
             xattr_set(f.as_fd(), c"beastbox.test", &val).unwrap();
             assert_eq!(xattr_get(f.as_fd(), c"beastbox.test").unwrap(), Some(val), "len={len}");
         }
+    }
+
+    /// `xattr_index_flags` & `DirReader::next_with_tags`: fast path (< 256 B of xattr names) skips absent
+    /// attributes plus `dir_etag`/`sha1`, and overflow (>= 256 B) falls back to direct reads identically.
+    #[test]
+    fn xattr_index_flags_fast_path_and_overflow() {
+        let d = tempfile::tempdir().unwrap();
+        let r = root(d.path());
+        std::fs::write(d.path().join("plain.txt"), b"x").unwrap();
+        let plain = openat(r.fd.as_fd(), c"plain.txt", libc::O_RDONLY, 0).unwrap();
+        assert_eq!(xattr_index_flags(plain.as_fd()).unwrap(), Some((false, false, false)));
+
+        let id = r.atomic_write(&sp("rich.txt"), &mut &b"hello"[..]).unwrap();
+        r.set_favorite(Some(&sp("rich.txt")), true).unwrap();
+        r.set_tags(Some(&sp("rich.txt")), &["urgent".into()]).unwrap();
+        let rich = openat(r.fd.as_fd(), c"rich.txt", libc::O_RDONLY, 0).unwrap();
+        assert_eq!(xattr_index_flags(rich.as_fd()).unwrap(), Some((true, true, true)));
+
+        let big_id = r.atomic_write(&sp("many.txt"), &mut &b"y"[..]).unwrap();
+        r.set_favorite(Some(&sp("many.txt")), true).unwrap();
+        r.set_tags(Some(&sp("many.txt")), &["overflow".into()]).unwrap();
+        let many = openat(r.fd.as_fd(), c"many.txt", libc::O_RDONLY, 0).unwrap();
+        for i in 0..16 {
+            let name = CString::new(format!("beastbox.pad.{i:02}.padding")).unwrap();
+            xattr_set(many.as_fd(), &name, b"1").unwrap();
+        }
+        assert_eq!(xattr_index_flags(many.as_fd()).unwrap(), None);
+
+        r.mkdir(&sp("sub")).unwrap();
+        r.renew_etags(Some(&sp("sub"))).unwrap();
+
+        let mut reader = r.read_dir(None).unwrap();
+        let mut by_name = std::collections::HashMap::new();
+        while let Some(item) = reader.next_with_tags() {
+            let (name, m, tags) = item.unwrap();
+            by_name.insert(name, (m, tags));
+        }
+        let (pm, pt) = &by_name["plain.txt"];
+        assert!(pm.id.is_none() && !pm.favorite && pt.is_empty() && pm.sha1.is_none());
+        let (rm, rt) = &by_name["rich.txt"];
+        assert_eq!(rm.id, Some(id));
+        assert!(rm.favorite && rt == &["urgent"] && rm.sha1.is_none());
+        let (mm, mt) = &by_name["many.txt"];
+        assert_eq!(mm.id, Some(big_id));
+        assert!(mm.favorite && mt == &["overflow"] && mm.sha1.is_none());
+        let (sm, _) = &by_name["sub"];
+        assert!(sm.is_dir && sm.id.is_some() && sm.dir_etag.is_none());
     }
 }

@@ -44,6 +44,7 @@ async fn surfaces_are_separated() {
     let app = &e.app;
     for p in [
         "/web/files/",
+        "/web/favs",
         "/web/account",
         "/web/shares",
         "/web/view/x",
@@ -2228,11 +2229,11 @@ async fn search_by_name_and_tag() {
     let c = [A, ("cookie", cookie.as_str())];
     let h = [A, ("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
     let find = |q: &'static str| async move { call(app, "GET", &format!("/web/search?q={q}"), &c, "").await.2 };
-    // Nothing to search: no index build.
-    assert!(find("").await.contains("Search"));
-    assert_eq!(e.state.registry.by_name("alpha").unwrap().index().entries(), 0);
     send(app, "MKCOL", "/web/dav/Compta", &h, b"").await;
     send(app, "PUT", "/web/dav/Compta/Facture%20EDF%202024.pdf", &h, b"x").await;
+    // Nothing to search: neither the empty query nor the sidebar builds the index (even with files on disk).
+    assert!(find("").await.contains("Search"));
+    assert_eq!(e.state.registry.by_name("alpha").unwrap().index().entries(), 0);
     let page = find("facture+edf").await;
     assert!(
         page.contains("<mark>Facture</mark> <mark>EDF</mark> 2024.pdf") && page.contains("href=\"/web/files/Compta/\""),
@@ -3382,6 +3383,113 @@ async fn favorites_and_sidebar() {
     )
     .await;
     assert!(!call(app, "GET", "/web/favorites", &c, "").await.2.contains("Zeta"));
+}
+
+/// Regression: a cold index never blocks page rendering through the sidebar; pages emit an async
+/// `<details open data-src="/web/favs">` fragment until `/web/favs` (or a search) warms the index, and
+/// `/web/favs` is isolated per tenant and per user.
+#[tokio::test]
+async fn cold_sidebar_does_not_build_index_and_favs_fragment_isolated() {
+    let e = env();
+    let app = &e.app;
+    let alpha = e.state.registry.by_name("alpha").unwrap();
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    let c = [A, ("cookie", cookie.as_str())];
+    let h = [A, ("cookie", cookie.as_str()), ("x-csrf-token", csrf.as_str())];
+    send(app, "MKCOL", "/web/dav/Projets", &h, b"").await;
+    send(app, "MKCOL", "/web/dav/Projets/Zeta", &h, b"").await;
+    send(app, "PUT", "/web/dav/Projets/note.txt", &h, b"x").await;
+    for p in ["Projets%2FZeta", "Projets%2Fnote.txt"] {
+        let (s, _, _) = call(app, "POST", "/web/favorite", &c, &format!("csrf={csrf}&path={p}&on=1")).await;
+        assert_eq!(s, StatusCode::SEE_OTHER);
+    }
+    alpha.index().sweep(std::time::Duration::ZERO);
+    assert_eq!(alpha.index().entries(), 0);
+
+    // Cold index: rendering pages with a sidebar must never build the index.
+    for url in [
+        "/web/files/",
+        "/web/files/Projets/",
+        "/web/view/Projets/note.txt",
+        "/web/trash",
+        "/web/shares",
+        "/web/search?q=",
+    ] {
+        let (s, _, page) = call(app, "GET", url, &c, "").await;
+        assert_eq!(s, StatusCode::OK, "{url}");
+        assert!(page.contains("data-src=\"/web/favs\""), "{url}: {page}");
+        assert!(!page.contains("No starred folder"), "{url}");
+        assert_eq!(
+            page.matches("<details").count(),
+            page.matches("</details>").count(),
+            "{url}"
+        );
+        assert_eq!(alpha.index().entries(), 0, "{url} must not build the index");
+    }
+
+    // Async fragment warms the index and returns only starred folders.
+    let (s, _, frag) = call(app, "GET", "/web/favs", &c, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        frag.contains("<ul data-favs>") && frag.contains("/web/tree/Projets/Zeta/"),
+        "{frag}"
+    );
+    assert!(!frag.contains("note.txt"), "sidebar shows folders only");
+    assert!(alpha.index().entries() > 0);
+
+    // Once warm, pages render starred folders synchronously inline (`data-loaded`, no `data-src="/web/favs"`).
+    let (_, _, warm_page) = call(app, "GET", "/web/files/", &c, "").await;
+    assert!(warm_page.contains("<details open data-loaded>") && warm_page.contains("/web/tree/Projets/Zeta/"));
+    assert!(!warm_page.contains("data-src=\"/web/favs\""));
+
+    // Tenant isolation: beta's alice never sees alpha's starred folders.
+    let (bcookie, _) = login(&e, B, "pw-alice").await;
+    let (s, _, bfrag) = call(app, "GET", "/web/favs", &[B, ("cookie", bcookie.as_str())], "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        bfrag.contains("No starred folder") && !bfrag.contains("Zeta"),
+        "{bfrag}"
+    );
+
+    // Same-tenant user isolation: bob on alpha never sees alice's starred folders.
+    let bh = auth::hash_password("pw-bob-1234").unwrap();
+    e.state.db.user_add(&alpha, "bob", &bh, false).unwrap();
+    e.state.db.user_set_password_hash(&alpha, "bob", &bh, false).unwrap();
+    std::fs::create_dir_all(e.a_root.path().join("bob")).unwrap();
+    crate::fs::Root::open_dir(&e.a_root.path().join("bob"))
+        .unwrap()
+        .ensure_layout()
+        .unwrap();
+    let (s, hdr, _) = call(app, "POST", "/login", &[A], "user=bob&password=pw-bob-1234").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let bob_cookie = hdr["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let (s, _, bob_frag) = call(app, "GET", "/web/favs", &[A, ("cookie", bob_cookie.as_str())], "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        bob_frag.contains("No starred folder") && !bob_frag.contains("Zeta"),
+        "{bob_frag}"
+    );
+
+    // Unstarring the last folder: `/web/favs` shows the empty note.
+    call(
+        app,
+        "POST",
+        "/web/favorite",
+        &c,
+        &format!("csrf={csrf}&path=Projets%2FZeta&on=0"),
+    )
+    .await;
+    let (_, _, empty_frag) = call(app, "GET", "/web/favs", &c, "").await;
+    assert!(
+        empty_frag.contains("No starred folder") && !empty_frag.contains("Zeta"),
+        "{empty_frag}"
+    );
 }
 
 /// Public link history and "Recent activity" box: every guest action (refused password,

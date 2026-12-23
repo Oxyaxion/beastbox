@@ -52,6 +52,12 @@ pub async fn dav_root(
             let Some(s) = parse(&body, u.user()) else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
+            if s.query.is_some() {
+                let u_warm = u.clone();
+                if let Err(e) = u.tenant().index().warm(u.user(), move || u_warm.root()).await {
+                    return io_status(&e).into_response();
+                }
+            }
             let base = format!("/remote.php/dav/files/{}/", u.user());
             let r = blocking(move || run(&u, &base, s)).await;
             match r {

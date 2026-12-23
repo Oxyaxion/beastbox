@@ -62,6 +62,47 @@ pub(super) fn meta_of(fd: BorrowedFd<'_>) -> io::Result<Meta> {
     Ok(m)
 }
 
+/// Lighter metadata read for the search index: skips folder ETags and recorded SHA-1 sums (unused by `index`),
+/// and uses one `extattr_list_fd` to avoid `extattr_get_fd` calls on absent attributes.
+fn index_meta_of(fd: BorrowedFd<'_>) -> io::Result<(Meta, Vec<String>)> {
+    let st = fstat(fd)?;
+    let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+    let is_file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
+    let (id, favorite, tags) = match super::xattr_index_flags(fd)? {
+        Some((has_id, fav, has_tags)) => (
+            if has_id { read_id(fd)? } else { None },
+            fav,
+            if has_tags {
+                super::write::tags_of(fd)?
+            } else {
+                Vec::new()
+            },
+        ),
+        None => (
+            read_id(fd)?,
+            xattr_get(fd, super::write::XATTR_FAVORITE)?.is_some(),
+            super::write::tags_of(fd)?,
+        ),
+    };
+    Ok((
+        Meta {
+            is_dir,
+            is_file,
+            size: u64::try_from(st.st_size).unwrap_or(0),
+            mtime: st.st_mtime,
+            mtime_nsec: st.st_mtime_nsec,
+            ctime: st.st_ctime,
+            ino: st.st_ino,
+            dev: st.st_dev,
+            id,
+            dir_etag: None,
+            sha1: None,
+            favorite,
+        },
+        tags,
+    ))
+}
+
 /// Type of an entry without following or opening it (a FIFO would block an `open`).
 fn kind_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::mode_t> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -141,13 +182,11 @@ impl DirReader {
                 Err(e) => return Some(Err(e)),
             }
             let r = openat(self.fd, &cname, libc::O_RDONLY | libc::O_NONBLOCK, 0).and_then(|f| {
-                let m = meta_of(f.as_fd())?;
-                let tags = if with_tags {
-                    super::write::tags_of(f.as_fd())?
+                if with_tags {
+                    index_meta_of(f.as_fd())
                 } else {
-                    Vec::new()
-                };
-                Ok((m, tags))
+                    Ok((meta_of(f.as_fd())?, Vec::new()))
+                }
             });
             match r {
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
@@ -156,7 +195,8 @@ impl DirReader {
         }
     }
 
-    /// Reads the next entry together with its tags on the same descriptor (for the search index).
+    /// Reads the next entry together with its tags on the same descriptor (for the search index; `dir_etag` and
+    /// `sha1` are left `None` since the index does not use them).
     pub fn next_with_tags(&mut self) -> Option<io::Result<(String, Meta, Vec<String>)>> {
         self.next_entry(true)
     }

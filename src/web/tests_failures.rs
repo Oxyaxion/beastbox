@@ -344,6 +344,7 @@ async fn unreadable_home() {
         "/web/tree/",
         "/web/search?q=a",
         "/web/favorites",
+        "/web/favs",
         "/web/trash",
     ] {
         got.push((p.to_owned(), status(&e.app, "GET", p, &c).await, StatusCode::FORBIDDEN));

@@ -1,0 +1,1 @@
+{% import "tree.html" as t %}<ul data-favs>{% call t::tree(favs, false) %}{% endcall %}{% if favs.is_empty() %}<li class="note">{{ lang.t("No starred folder") }}</li>{% endif %}</ul>

@@ -174,6 +174,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/web/files/{*path}", get(files))
         .route("/web/search", get(search))
         .route("/web/favorites", get(favorites))
+        .route("/web/favs", get(sidebar_favs))
         .route("/web/activity", get(activity))
         .route("/web/tree/", get(tree_root))
         .route("/web/tree/{*path}", get(tree))
@@ -469,6 +470,16 @@ pub(crate) async fn private_link(
         None => return see_other(&format!("/login?next=/index.php/f/{n}")),
     };
     let u = w.u.clone();
+    let u_warm = u.clone();
+    if u.tenant().index().warm(u.user(), move || u_warm.root()).await.is_err() {
+        return message(
+            lang,
+            StatusCode::NOT_FOUND,
+            lang.t("Item not found"),
+            lang.t("This file or folder no longer exists, or it was moved outside your space."),
+            "/web/files/",
+        );
+    }
     let found = blocking(move || -> io::Result<Option<String>> {
         let root = u.root()?;
         if crate::etag::fileid(&root.meta(None)?) == n {
@@ -1496,6 +1507,12 @@ async fn search(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>,
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
     let u = w.u.clone();
+    if searched {
+        let u_warm = u.clone();
+        if let Err(e) = u.tenant().index().warm(u.user(), move || u_warm.root()).await {
+            return io_page(lang, &e);
+        }
+    }
     let found = match blocking(move || u.tenant().index().search(u.user(), &u.root()?, &query)).await {
         Ok(Ok(f)) => f,
         Ok(Err(e)) => return io_page(lang, &e),
@@ -1527,31 +1544,13 @@ async fn search(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>,
 struct Side {
     tree: Vec<Node>,
     favs: Vec<Node>,
+    /// True when `favs` was filled from an already-built index; false renders an async `<details data-src="/web/favs">`.
+    favs_loaded: bool,
     /// Current section: "files", "favorites", "shares", "trash" or "" (none).
     active: &'static str,
 }
 
-/// Builds the sidebar. `here_kids`: subfolders of `here` if they have already been read (a folder's page), hidden
-/// ones already left out unless `show_hidden`. Blocking. Favorites come from the search index (no extra disk walk).
-fn side_of_favs(
-    lang: Lang,
-    root: &crate::fs::Root,
-    (here, show_hidden): (Option<&SafePath>, bool),
-    here_kids: Option<Vec<String>>,
-    fav_hits: Vec<crate::index::Hit>,
-    active: &'static str,
-) -> io::Result<Side> {
-    let kids = match here_kids {
-        Some(k) => k,
-        None => subfolders(root, here, show_hidden)?
-            .into_iter()
-            .map(|n| n.name)
-            .collect(),
-    };
-    let mut tree = tree_around(lang, root, here, kids, show_hidden)?;
-    if active != "files" {
-        tree.iter_mut().for_each(|n| n.current = false);
-    }
+fn fav_nodes(fav_hits: Vec<crate::index::Hit>, here: Option<&SafePath>, active: &'static str) -> Vec<Node> {
     let here_s = here.map(SafePath::as_str);
     let mut favs: Vec<Node> = fav_hits
         .into_iter()
@@ -1567,7 +1566,41 @@ fn side_of_favs(
         .collect();
     // The index returns the newest first.
     favs.sort_by_cached_key(|n| n.name.to_lowercase());
-    Ok(Side { tree, favs, active })
+    favs
+}
+
+/// Builds the sidebar. `here_kids`: subfolders of `here` if they have already been read (a folder's page), hidden
+/// ones already left out unless `show_hidden`. Blocking. Favorites come from `fav_hits` (`None`: index cold, loaded
+/// asynchronously via `/web/favs` instead of blocking the page on a full disk walk).
+fn side_of_favs(
+    lang: Lang,
+    root: &crate::fs::Root,
+    (here, show_hidden): (Option<&SafePath>, bool),
+    here_kids: Option<Vec<String>>,
+    fav_hits: Option<Vec<crate::index::Hit>>,
+    active: &'static str,
+) -> io::Result<Side> {
+    let kids = match here_kids {
+        Some(k) => k,
+        None => subfolders(root, here, show_hidden)?
+            .into_iter()
+            .map(|n| n.name)
+            .collect(),
+    };
+    let mut tree = tree_around(lang, root, here, kids, show_hidden)?;
+    if active != "files" {
+        tree.iter_mut().for_each(|n| n.current = false);
+    }
+    let (favs_loaded, favs) = match fav_hits {
+        Some(hits) => (true, fav_nodes(hits, here, active)),
+        None => (false, Vec::new()),
+    };
+    Ok(Side {
+        tree,
+        favs,
+        favs_loaded,
+        active,
+    })
 }
 
 fn side_of(
@@ -1581,10 +1614,50 @@ fn side_of(
     let fav_hits = u
         .tenant()
         .index()
-        .search(u.user(), root, &crate::index::Query::favorites())
-        .map(|f| f.hits)
-        .unwrap_or_default();
+        .try_search(u.user(), root, &crate::index::Query::favorites())
+        .ok()
+        .flatten()
+        .map(|f| f.hits);
     side_of_favs(lang, root, (here, show_hidden), here_kids, fav_hits, active)
+}
+
+#[derive(Template)]
+#[template(path = "favs_fragment.html")]
+struct FavsFragment {
+    lang: Lang,
+    favs: Vec<Node>,
+}
+
+/// `GET /web/favs`: sidebar starred folders as an HTML fragment, loaded asynchronously when the index was cold.
+async fn sidebar_favs(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>, h: HeaderMap) -> Response {
+    let lang = lang(&app, &h);
+    let w = match need(&app, &t, &h).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let u = w.u.clone();
+    let u_warm = u.clone();
+    if let Err(e) = u.tenant().index().warm(u.user(), move || u_warm.root()).await {
+        return io_page(lang, &e);
+    }
+    match blocking(move || {
+        let root = u.root()?;
+        u.tenant()
+            .index()
+            .search(u.user(), &root, &crate::index::Query::favorites())
+    })
+    .await
+    {
+        Ok(Ok(found)) => html(
+            StatusCode::OK,
+            &FavsFragment {
+                lang,
+                favs: fav_nodes(found.hits, None, ""),
+            },
+        ),
+        Ok(Err(e)) => io_page(lang, &e),
+        Err(r) => r,
+    }
 }
 
 /// Sidebar of a page without a current folder (favorites, links, trash, search).
@@ -1657,13 +1730,17 @@ async fn favorites(State(app): State<Arc<App>>, Extension(t): Extension<TenantCt
         Err(r) => return r,
     };
     let (u, show) = (w.u.clone(), w.show_hidden);
+    let u_warm = u.clone();
+    if let Err(e) = u.tenant().index().warm(u.user(), move || u_warm.root()).await {
+        return io_page(lang, &e);
+    }
     let found = blocking(move || {
         let root = u.root()?;
         let found = u
             .tenant()
             .index()
             .search(u.user(), &root, &crate::index::Query::favorites())?;
-        let side = side_of_favs(lang, &root, (None, show), None, found.hits.clone(), "favorites")?;
+        let side = side_of_favs(lang, &root, (None, show), None, Some(found.hits.clone()), "favorites")?;
         Ok::<_, io::Error>((found, side))
     })
     .await;
@@ -3083,6 +3160,10 @@ async fn activity(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx
         Err(r) => return r,
     };
     let (app2, u) = (app.clone(), w.u.clone());
+    let u_warm = u.clone();
+    if u.tenant().index().warm(u.user(), move || u_warm.root()).await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let r = blocking(move || -> crate::Result<_> {
         let root = u.root()?;
         let q = crate::index::Query {

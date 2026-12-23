@@ -507,9 +507,8 @@ const dnd = (() => {
     });
   }
 
-  // ------------------------------------------------------------- tree: a folder loads its subfolders when first opened
-  document.addEventListener("toggle", async (e) => {
-    const d = e.target;
+  // ------------------------------------------------------------- tree & fragments: loaded when first opened
+  async function loadDetails(d) {
     if (!(d instanceof HTMLDetailsElement) || !d.open || !d.dataset.src || "loaded" in d.dataset) return;
     d.dataset.loaded = "";
     const r = await fetch(d.dataset.src + (d.closest("[data-pick]") ? "?pick=1" : ""), { credentials: "same-origin" });
@@ -519,7 +518,8 @@ const dnd = (() => {
     const node = new DOMParser().parseFromString(await r.text(), "text/html").body.firstElementChild;
     if (node) d.append(document.adoptNode(node));
     forbid();
-  }, true);
+  }
+  document.addEventListener("toggle", (e) => { loadDetails(e.target); }, true);
 
   // "Recent activity" box: open or closed, like last time (remembered by this browser). Closed, it
   // loads nothing; it loads when first opened.
@@ -530,6 +530,8 @@ const dnd = (() => {
       try { if (act.open) localStorage.removeItem("bb-activite"); else localStorage.setItem("bb-activite", "0"); } catch (_) { /* private */ }
     });
   }
+  // Open fragments whose initial `toggle` fired before this deferred script ran (e.g. cold cache).
+  $$("details[open][data-src]:not([data-loaded])").forEach(loadDetails);
 
 
   // "Move or copy to…" dialog: a folder goes neither into itself nor into one of its subfolders. The folder the

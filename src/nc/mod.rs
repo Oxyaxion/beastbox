@@ -70,6 +70,13 @@ pub async fn preview(
         NotModified(String),
         NotFound,
     }
+    let u_warm = u.clone();
+    if let Err(e) = u.tenant().index().warm(u.user(), move || u_warm.root()).await {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(tenant = t.name(), "preview: {e}");
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let lookup = blocking(move || -> std::io::Result<Lookup> {
         let root = u.root()?;
         let q = crate::index::Query {

@@ -198,6 +198,7 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/web/files/x/"),
     ("GET", "/web/search"),
     ("GET", "/web/favorites"),
+    ("GET", "/web/favs"),
     ("GET", "/web/activity"),
     ("GET", "/web/trash"),
     ("POST", "/web/trash/restore"),
