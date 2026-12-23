@@ -877,6 +877,18 @@ const FR: &[(&str, &str)] = &[
         "Le dossier des notes ne peut pas être vide.",
     ),
     ("Invalid notes folder path.", "Chemin du dossier des notes invalide."),
+    ("Connect an AI agent (MCP)", "Connecter un agent IA (MCP)"),
+    ("MCP endpoint:", "Adresse MCP :"),
+    (
+        "Create a dedicated key for each agent. It has the same read and write access to your files as WebDAV and can be revoked at any time above.",
+        "Créez une clé dédiée pour chaque agent. Elle donne le même accès en lecture et écriture à vos fichiers que WebDAV et peut être révoquée à tout moment ci-dessus.",
+    ),
+    (
+        "Copy this configuration into your MCP client now. The key will not be shown again.",
+        "Copiez cette configuration dans votre client MCP maintenant. La clé ne sera plus affichée.",
+    ),
+    ("App key alone:", "Clé d'application seule :"),
+    ("Agent name", "Nom de l'agent"),
 ];
 
 #[cfg(test)]

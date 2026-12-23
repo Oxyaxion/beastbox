@@ -5,7 +5,7 @@
 
 mod tools;
 
-use crate::http::{App, Base, ClientIp, require_user};
+use crate::http::{App, Base, ClientIp, require_mcp_user};
 use crate::tenant::TenantCtx;
 use axum::Extension;
 use axum::extract::{Request, State};
@@ -212,7 +212,7 @@ pub async fn endpoint(
     if !origin_allowed(req.headers(), &origin) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let user = match require_user(&app, &t, ip, req.headers()).await {
+    let user = match require_mcp_user(&app, &t, ip, req.headers()).await {
         Ok(u) => u,
         Err(r) => return r,
     };

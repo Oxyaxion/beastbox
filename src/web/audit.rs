@@ -439,6 +439,33 @@ async fn every_page_passes_the_audit() {
             .await
             .2,
     ));
+    let m = crate::http::tests::env_with(crate::http::Settings {
+        mcp: vec![("alpha".into(), true)],
+        ..Default::default()
+    });
+    let (mc, mcsrf) = login(&m, A, "pw-alice").await;
+    let mcp_account = call(&m.app, "GET", "/web/account", &[A, ("cookie", mc.as_str())], "")
+        .await
+        .2;
+    assert!(
+        mcp_account.contains("id=\"mcp-label\""),
+        "the MCP account block itself is audited"
+    );
+    pages.push(("/web/account (mcp)".into(), mcp_account));
+    let mcp_created = call(
+        &m.app,
+        "POST",
+        "/web/account/tokens",
+        &[A, ("cookie", mc.as_str())],
+        &format!("csrf={mcsrf}&for=mcp&label=Claude&password=pw-alice"),
+    )
+    .await
+    .2;
+    assert!(
+        mcp_created.contains("mcpServers"),
+        "the one-time MCP config snippet itself is audited"
+    );
+    pages.push(("/web/account/tokens (mcp)".into(), mcp_created));
     for u in [
         "/login".to_owned(),
         format!("/s/{read}"),

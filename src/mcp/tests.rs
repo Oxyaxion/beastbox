@@ -16,7 +16,7 @@ fn mcp_env() -> Env {
 }
 
 fn auth(e: &Env, tenant: &str) -> String {
-    basic("alice", &token(e, tenant))
+    format!("Bearer {}", token(e, tenant))
 }
 
 async fn raw(e: &Env, host: &str, authorization: &str, content_type: &str, body: &str) -> (StatusCode, Value) {
@@ -110,21 +110,32 @@ async fn protocol_discovery_and_transport_refusals() {
     );
 
     let e = mcp_env();
-    let authorization = auth(&e, "alpha");
-    assert_eq!(
-        rpc(&e, A.1, "", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    let human = basic("alice", "pw-alice");
-    assert_eq!(
-        rpc(&e, A.1, &human, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
-            .await
-            .0,
-        StatusCode::UNAUTHORIZED
-    );
-    // A web session is not an app password, and revocation takes effect immediately.
+    let tok = token(&e, "alpha");
+    let authorization = format!("Bearer {tok}");
+    let (st_unauth, h_unauth, _) = call(
+        &e.app,
+        "POST",
+        "/mcp",
+        &[A, ("content-type", "application/json")],
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+    assert!(h_unauth["www-authenticate"].to_str().unwrap().starts_with("Bearer "));
+    // Human password and HTTP Basic (even with a valid app key) are refused on /mcp.
+    for refused in [
+        "Bearer pw-alice".to_owned(),
+        basic("alice", "pw-alice"),
+        basic("alice", &tok),
+    ] {
+        assert_eq!(
+            rpc(&e, A.1, &refused, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    // A web session is not an app password (neither as Cookie nor as Bearer), and revocation takes effect immediately.
     let login = call(&e.app, "POST", "/login", &[A], "user=alice&password=pw-alice").await;
     let cookie = login.1["set-cookie"]
         .to_str()
@@ -133,6 +144,7 @@ async fn protocol_discovery_and_transport_refusals() {
         .next()
         .unwrap()
         .to_owned();
+    let session_secret = cookie.split_once('=').unwrap().1;
     assert_eq!(
         call(
             &e.app,
@@ -140,6 +152,17 @@ async fn protocol_discovery_and_transport_refusals() {
             "/mcp",
             &[A, ("cookie", cookie.as_str()), ("content-type", "application/json")],
             r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        rpc(
+            &e,
+            A.1,
+            &format!("Bearer {session_secret}"),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
         )
         .await
         .0,
@@ -156,7 +179,7 @@ async fn protocol_discovery_and_transport_refusals() {
         .find(|row| row.label == "mcp-revoke")
         .unwrap();
     assert!(e.state.db.token_delete(&tenant, "alice", &row.token_id).unwrap());
-    let revoked = basic("alice", &revoked);
+    let revoked = format!("Bearer {revoked}");
     assert_eq!(
         rpc(&e, A.1, &revoked, json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}))
             .await
@@ -716,9 +739,9 @@ async fn isolation_read_only_and_hostile_inputs() {
         .ensure_layout()
         .unwrap();
     e.state.db.user_add(&tenant, "bob", "h", false).unwrap();
-    let bob = basic(
-        "bob",
-        &crate::auth::new_app_password(&e.state.db, &tenant, "bob", "test").unwrap(),
+    let bob = format!(
+        "Bearer {}",
+        crate::auth::new_app_password(&e.state.db, &tenant, "bob", "test").unwrap(),
     );
     for name in ["files_get", "files_stat"] {
         let response = tool(&e, A.1, &bob, name, json!({"path": "secret.txt"})).await;
@@ -1003,6 +1026,95 @@ async fn operation_and_argument_edges() {
     .await;
     assert_eq!(response["error"]["code"], -32602);
     assert!(!e.a_root.path().join("alice/too-big").exists());
+}
+
+#[tokio::test]
+async fn account_page_shows_mcp_only_when_enabled() {
+    let disabled = env();
+    let login_off = call(&disabled.app, "POST", "/login", &[A], "user=alice&password=pw-alice").await;
+    let cookie_off = login_off.1["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let page_off = call(
+        &disabled.app,
+        "GET",
+        "/web/account",
+        &[A, ("cookie", cookie_off.as_str())],
+        "",
+    )
+    .await
+    .2;
+    assert!(!page_off.contains("id=\"mcp-label\""), "{page_off}");
+    assert!(!page_off.contains("files.alpha.example/mcp"), "{page_off}");
+
+    let enabled = mcp_env();
+    let login_on = call(&enabled.app, "POST", "/login", &[A], "user=alice&password=pw-alice").await;
+    let cookie_on = login_on.1["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let page_on = call(
+        &enabled.app,
+        "GET",
+        "/web/account",
+        &[A, ("cookie", cookie_on.as_str())],
+        "",
+    )
+    .await
+    .2;
+    assert!(page_on.contains("Connect an AI agent (MCP)"), "{page_on}");
+    assert!(page_on.contains("https://files.alpha.example/mcp"), "{page_on}");
+    assert!(page_on.contains("id=\"mcp-label\""), "{page_on}");
+
+    // Creating a key from the MCP form renders a ready-to-paste Bearer JSON config (no username)
+    // and registers the revocable device in Connected devices.
+    let csrf = page_on
+        .split("name=\"csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let created_page = call(
+        &enabled.app,
+        "POST",
+        "/web/account/tokens",
+        &[A, ("cookie", cookie_on.as_str())],
+        &format!("csrf={csrf}&for=mcp&label=Claude&password=pw-alice"),
+    )
+    .await
+    .2;
+    assert!(created_page.contains("mcpServers"), "{created_page}");
+    assert!(
+        created_page.contains("https://files.alpha.example/mcp"),
+        "{created_page}"
+    );
+    assert!(created_page.contains("Bearer "), "{created_page}");
+    assert!(created_page.contains("<strong>Claude</strong>"), "{created_page}");
+    let bearer = created_page
+        .split("Bearer ")
+        .nth(1)
+        .unwrap()
+        .chars()
+        .take(64)
+        .collect::<String>();
+    assert_eq!(bearer.len(), 64);
+    let (st, ping) = rpc(
+        &enabled,
+        A.1,
+        &format!("Bearer {bearer}"),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ping["result"], json!({}));
 }
 
 #[test]

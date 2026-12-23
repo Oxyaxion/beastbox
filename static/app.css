@@ -260,6 +260,7 @@ input[type="checkbox"], input[type="radio"] { width: 1rem; height: 1rem; margin:
   font-size: .85em; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; }
 .appareils > .info, .appareils > .alerte, .secret { margin: 1rem 0 0; }
 .secret p { margin: 0; }
+.secret pre { margin: .5rem 0 0; overflow-x: auto; }
 .secret code { display: block; margin-top: .5rem; padding: .55rem .7rem; background: var(--surface); border: 1px solid var(--bord);
   border-radius: var(--rayon); user-select: all; word-break: break-all; color: var(--texte); font-size: .95em; }
 .appareils .vide { margin: 1.25rem 0 .5rem; padding: 0; text-align: left; }

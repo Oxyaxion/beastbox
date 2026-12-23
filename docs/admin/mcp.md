@@ -10,9 +10,9 @@ In the chosen `[[tenant]]`:
 mcp = true
 ```
 
-Create a dedicated app password in **Account → App passwords**, named after the agent. Give it only to that agent and revoke it when the agent is retired. It has the same read/write reach as the user's WebDAV app password: it is not restricted to a subfolder. Use HTTPS and do not reuse a person's primary password.
+Create a dedicated app key in **Account → Connect an AI agent (MCP)**, named after the agent. Give it only to that agent and revoke it when the agent is retired. It has the same read/write reach as the user's WebDAV app password: it is not restricted to a subfolder. Use HTTPS and do not reuse a person's primary password.
 
-The MCP URL is `https://<tenant-host>/mcp`. Clients that support HTTP headers can use `Authorization: Basic <base64(user:app-password)>` and `Content-Type: application/json`. A browser `Origin`, when present, must exactly match the tenant origin. Supported protocol negotiations are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`; the transport is stateless JSON over Streamable HTTP POST.
+The MCP URL is `https://<tenant-host>/mcp`. Authenticate with `Authorization: Bearer <app-key>` and `Content-Type: application/json` (no username required: the 256-bit key identifies the account per tenant). A browser `Origin`, when present, must exactly match the tenant origin. Supported protocol negotiations are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`; the transport is stateless JSON over Streamable HTTP POST.
 
 If the reverse proxy requires SSO, exempt `/mcp` from that SSO so the app-password check can happen in Beastbox. Keep the existing trusted-proxy, Host and HTTPS rules.
 

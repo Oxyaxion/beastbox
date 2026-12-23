@@ -314,11 +314,21 @@ pub fn too_many() -> Response {
     (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "300")]).into_response()
 }
 
-pub async fn require_user(app: &Arc<App>, t: &TenantCtx, ip: ClientIp, h: &HeaderMap) -> Result<UserCtx, Response> {
+async fn require_auth<F>(
+    app: &Arc<App>,
+    t: &TenantCtx,
+    ip: ClientIp,
+    h: &HeaderMap,
+    www_auth: &'static str,
+    verify: F,
+) -> Result<UserCtx, Response>
+where
+    F: FnOnce(&Db, &TenantCtx, &str) -> crate::Result<Option<UserCtx>> + Send + 'static,
+{
     let unauthorized = || {
         (
             StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Basic realm=\"Beastbox\", charset=\"UTF-8\"")],
+            [(header::WWW_AUTHENTICATE, www_auth)],
             "App password required: connect the client through the Login Flow.",
         )
             .into_response()
@@ -331,7 +341,7 @@ pub async fn require_user(app: &Arc<App>, t: &TenantCtx, ip: ClientIp, h: &Heade
     // Safe: an app password is a 256-bit random secret (HMAC checked in microseconds,
     // never argon2), which no number of attempts can guess.
     let (app, t2, v) = (app.clone(), t.clone(), v.to_owned());
-    match blocking(move || auth::verify_basic(&app.db, &t2, &v)).await? {
+    match blocking(move || verify(&app.db, &t2, &v)).await? {
         Ok(Some(u)) => Ok(u),
         Ok(None) if t.failures().ip_blocked(ip.0) => Err(too_many()),
         Ok(None) => {
@@ -344,6 +354,22 @@ pub async fn require_user(app: &Arc<App>, t: &TenantCtx, ip: ClientIp, h: &Heade
             Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
         }
     }
+}
+
+pub async fn require_user(app: &Arc<App>, t: &TenantCtx, ip: ClientIp, h: &HeaderMap) -> Result<UserCtx, Response> {
+    require_auth(
+        app,
+        t,
+        ip,
+        h,
+        "Basic realm=\"Beastbox\", charset=\"UTF-8\"",
+        auth::verify_basic,
+    )
+    .await
+}
+
+pub async fn require_mcp_user(app: &Arc<App>, t: &TenantCtx, ip: ClientIp, h: &HeaderMap) -> Result<UserCtx, Response> {
+    require_auth(app, t, ip, h, "Bearer realm=\"Beastbox\"", auth::verify_bearer).await
 }
 
 /// All the values of a repeated field (checkboxes of a selection), at most `max`.
@@ -572,6 +598,7 @@ pub mod fuzz {
         base: PathBuf,
         top: Vec<std::ffi::OsString>,
         auth: String,
+        bearer: String,
         cookie: String,
         csrf: String,
         /// Session of carol, whose password was set by the administrator: opens nothing but `/web/welcome`.
@@ -687,12 +714,12 @@ pub mod fuzz {
                 token
             };
             let (drop, read) = (link("Boite", "drop"), link("Docs", "read"));
+            let app_key = auth::new_app_password(&db, &t, "alice", "fuzz").unwrap();
             let auth = format!(
                 "Basic {}",
-                base64ct::Base64::encode_string(
-                    format!("alice:{}", auth::new_app_password(&db, &t, "alice", "fuzz").unwrap()).as_bytes()
-                )
+                base64ct::Base64::encode_string(format!("alice:{app_key}").as_bytes())
             );
+            let bearer = format!("Bearer {app_key}");
             let state = Arc::new(
                 App::new(
                     reg,
@@ -743,6 +770,7 @@ pub mod fuzz {
                 base,
                 top,
                 auth,
+                bearer,
                 cookie,
                 csrf,
                 forced,
@@ -816,7 +844,12 @@ pub mod fuzz {
             .uri(uri)
             .header("host", if flags & 0x80 != 0 { "files.beta.example" } else { HOST });
         if flags & 1 != 0 {
-            req = req.header("authorization", b.auth.as_str());
+            let hdr = if prefix == "/mcp" {
+                b.bearer.as_str()
+            } else {
+                b.auth.as_str()
+            };
+            req = req.header("authorization", hdr);
         }
         // Method byte, high bits: carol's session (0x80) or dave's (0x40) and form token, instead of alice's.
         let forced = flags & 2 != 0 && m & 0x80 != 0;
@@ -2359,7 +2392,9 @@ pub(crate) mod tests {
         rt.block_on(async {
             use crate::nc::thumb::tests::photo;
             let app = &e.app;
-            let auth = basic("alice", &token(&e, "alpha"));
+            let tok = token(&e, "alpha");
+            let auth = basic("alice", &tok);
+            let bearer = format!("Bearer {tok}");
             let a = [A, ("authorization", auth.as_str())];
             let d1 = [A, ("authorization", auth.as_str()), ("depth", "1")];
             let f = "/remote.php/dav/files/alice";
@@ -2369,7 +2404,7 @@ pub(crate) mod tests {
             );
             let (s, h) = send(app, "PUT", &format!("{f}/Docs/p.jpg"), &a, &photo(64, 32, 1)).await;
             assert_eq!(s, StatusCode::CREATED);
-            let mcp_h = [A, ("authorization", auth.as_str()), ("content-type", "application/json")];
+            let mcp_h = [A, ("authorization", bearer.as_str()), ("content-type", "application/json")];
             let mcp_put = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"files_put","arguments":{"path":"Docs/mcp.txt","content":"cap"}}}"#;
             let (s, _, body) = call(app, "POST", "/mcp", &mcp_h, mcp_put).await;
             assert_eq!(s, StatusCode::OK);

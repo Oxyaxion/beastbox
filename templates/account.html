@@ -23,8 +23,15 @@
     {% if !token_msg.is_empty() %}<p class="{% if token_error %}alerte{% else %}info{% endif %}" role="{% if token_error %}alert{% else %}status{% endif %}">{{ token_msg }}</p>{% endif %}
     {% if !secret.is_empty() %}
     <div class="info secret" role="status">
+      {% if !mcp_config.is_empty() %}
+      <p>{{ lang.t("Copy this configuration into your MCP client now. The key will not be shown again.") }}</p>
+      <pre><code>{{ mcp_config }}</code></pre>
+      <p class="aide">{{ lang.t("App key alone:") }}</p>
+      <code>{{ secret }}</code>
+      {% else %}
       <p>{{ lang.t("Copy this key into your software now. It will not be shown again.") }}</p>
       <code>{{ secret }}</code>
+      {% endif %}
     </div>
     {% endif %}
     {% if tokens.is_empty() %}
@@ -75,7 +82,7 @@
       </div>
       {% endif %}
     </details>
-    <details class="ajout"{% if !secret.is_empty() %} open{% endif %}>
+    <details class="ajout"{% if !secret.is_empty() && mcp_config.is_empty() %} open{% endif %}>
       <summary>{{ lang.t("Add another software (rclone, WebDAV)") }}</summary>
       <form method="post" action="/web/account/tokens">
         <input type="hidden" name="csrf" value="{{ nav.csrf }}">
@@ -87,6 +94,23 @@
         <div class="ligne"><button type="submit">{{ lang.t("Create an app key") }}</button></div>
       </form>
     </details>
+    {% if !mcp_url.is_empty() %}
+    <details class="ajout"{% if !mcp_config.is_empty() %} open{% endif %}>
+      <summary>{{ lang.t("Connect an AI agent (MCP)") }}</summary>
+      <p class="aide">{{ lang.t("MCP endpoint:") }} <code>{{ mcp_url }}</code></p>
+      <p class="aide">{{ lang.t("Create a dedicated key for each agent. It has the same read and write access to your files as WebDAV and can be revoked at any time above.") }}</p>
+      <form method="post" action="/web/account/tokens">
+        <input type="hidden" name="csrf" value="{{ nav.csrf }}">
+        <input type="hidden" name="for" value="mcp">
+        <label for="mcp-label">{{ lang.t("Agent name") }}</label>
+        <div class="ligne"><input id="mcp-label" name="label" maxlength="64" required placeholder="Claude, Cursor…"></div>
+        {% if reproof == "password" %}<div class="champ"><label for="mcp-pw">{{ lang.t("Your password") }}</label><input id="mcp-pw" name="password" type="password" autocomplete="current-password" required></div>
+        {% else if reproof == "code" %}<div class="champ"><label for="mcp-code">{{ lang.t("Code from the app") }}</label><input id="mcp-code" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></div>
+        {% else %}<p class="aide">{{ lang.t("You may be asked to sign in again first.") }}</p>{% endif %}
+        <div class="ligne"><button type="submit">{{ lang.t("Create an app key") }}</button></div>
+      </form>
+    </details>
+    {% endif %}
   </section>
 
     <section id="notes" aria-labelledby="t-notes">

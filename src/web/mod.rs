@@ -3783,18 +3783,28 @@ struct AccountPage {
     notes_state: &'static str,
     notes_msg: &'static str,
     notes_error: bool,
+    mcp_url: String,
+    mcp_config: String,
 }
 
-async fn account(app: &Arc<App>, w: &WebUser, lang: Lang, notice: Notice, extra: (String, String)) -> Response {
-    account_tf(app, w, lang, notice, extra, TwoFaExtra::default()).await
+async fn account(
+    app: &Arc<App>,
+    w: &WebUser,
+    origin: &Base,
+    lang: Lang,
+    notice: Notice,
+    extra: (String, String, bool),
+) -> Response {
+    account_tf(app, w, origin, lang, notice, extra, TwoFaExtra::default()).await
 }
 
 async fn account_tf(
     app: &Arc<App>,
     w: &WebUser,
+    origin: &Base,
     lang: Lang,
     notice: Notice,
-    (secret, qr): (String, String),
+    (secret, qr, for_mcp): (String, String, bool),
     tf: TwoFaExtra,
 ) -> Response {
     let (app2, u) = (app.clone(), w.u.clone());
@@ -3858,6 +3868,27 @@ async fn account_tf(
         twofa.msg = lang.t("Few recovery codes left: create new ones.");
         twofa.error = true;
     }
+    let mcp_url = if app.settings.mcp_enabled(w.u.tenant().name()) {
+        format!("{}/mcp", origin.0)
+    } else {
+        String::new()
+    };
+    let mcp_config = if for_mcp && !secret.is_empty() && !mcp_url.is_empty() {
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "beastbox": {
+                    "type": "http",
+                    "url": &mcp_url,
+                    "headers": {
+                        "Authorization": format!("Bearer {secret}"),
+                    },
+                }
+            }
+        }))
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let page = AccountPage {
         nav: nav(w),
         lang,
@@ -3880,6 +3911,8 @@ async fn account_tf(
         notes_state,
         notes_msg: notes_notice.map_or("", |x| lang.t(x.0)),
         notes_error: notes_notice.is_some_and(|x| x.1),
+        mcp_url,
+        mcp_config,
         tokens: tokens
             .into_iter()
             .map(|t| TokenLine {
@@ -3905,9 +3938,14 @@ async fn account_tf(
     html(code, &page)
 }
 
-async fn account_page(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>, h: HeaderMap) -> Response {
+async fn account_page(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Extension(origin): Extension<Base>,
+    h: HeaderMap,
+) -> Response {
     match need(&app, &t, &h).await {
-        Ok(w) => account(&app, &w, lang(&app, &h), Notice::None, Default::default()).await,
+        Ok(w) => account(&app, &w, &origin, lang(&app, &h), Notice::None, Default::default()).await,
         Err(r) => r,
     }
 }
@@ -3916,6 +3954,7 @@ async fn account_page(State(app): State<Arc<App>>, Extension(t): Extension<Tenan
 async fn account_notes(
     State(app): State<Arc<App>>,
     Extension(t): Extension<TenantCtx>,
+    Extension(origin): Extension<Base>,
     h: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -3928,6 +3967,7 @@ async fn account_notes(
         return account(
             &app,
             &w,
+            &origin,
             lang,
             Notice::Notes(StatusCode::SERVICE_UNAVAILABLE, "The server is read-only for now."),
             Default::default(),
@@ -3941,6 +3981,7 @@ async fn account_notes(
             return account(
                 &app,
                 &w,
+                &origin,
                 lang,
                 Notice::Notes(StatusCode::BAD_REQUEST, msg),
                 Default::default(),
@@ -3956,6 +3997,7 @@ async fn account_notes(
             account(
                 &app,
                 &w,
+                &origin,
                 lang,
                 Notice::Notes(StatusCode::OK, "Notes folder saved."),
                 Default::default(),
@@ -3988,6 +4030,7 @@ async fn account_language(
 async fn account_password(
     State(app): State<Arc<App>>,
     Extension(t): Extension<TenantCtx>,
+    Extension(origin): Extension<Base>,
     Extension(ip): Extension<ClientIp>,
     h: HeaderMap,
     body: Bytes,
@@ -4001,6 +4044,7 @@ async fn account_password(
         return account(
             &app,
             &w,
+            &origin,
             lang,
             Notice::Password(StatusCode::BAD_REQUEST, "Missing fields."),
             Default::default(),
@@ -4008,7 +4052,7 @@ async fn account_password(
         .await;
     };
     match change_password(&app, &t, &h, ip, &w, cur, new).await {
-        Ok((code, msg)) => account(&app, &w, lang, Notice::Password(code, msg), Default::default()).await,
+        Ok((code, msg)) => account(&app, &w, &origin, lang, Notice::Password(code, msg), Default::default()).await,
         Err(r) => r,
     }
 }
@@ -4100,7 +4144,7 @@ async fn totp_start(
     }
     if w.totp {
         let n = Notice::TwoFa(StatusCode::CONFLICT, "Two-step verification is already on.");
-        return account(&app, &w, lang, n, Default::default()).await;
+        return account(&app, &w, &origin, lang, n, Default::default()).await;
     }
     // SSO accounts need a fresh sign-in to confirm setup; check before showing a session-derived QR that would become
     // an orphan entry in the authenticator app if `totp_confirm` had to end the session.
@@ -4112,7 +4156,7 @@ async fn totp_start(
         setup: Some(setup),
         ..Default::default()
     };
-    account_tf(&app, &w, lang, Notice::None, Default::default(), tf).await
+    account_tf(&app, &w, &origin, lang, Notice::None, Default::default(), tf).await
 }
 
 /// Confirms a setup with a code from the app: stores the secret and returns the recovery codes, shown once. Wrong
@@ -4168,7 +4212,7 @@ async fn totp_confirm(
     }
     if w.totp {
         let n = Notice::TwoFa(StatusCode::CONFLICT, "Two-step verification is already on.");
-        return account(&app, &w, lang, n, Default::default()).await;
+        return account(&app, &w, &origin, lang, n, Default::default()).await;
     }
     match reproof(&app, &w, &h, ip, &body, crate::db::now_secs()).await {
         Ok(()) => {}
@@ -4179,7 +4223,7 @@ async fn totp_confirm(
                 setup: Some(setup),
                 ..Default::default()
             };
-            return account_tf(&app, &w, lang, n, Default::default(), tf).await;
+            return account_tf(&app, &w, &origin, lang, n, Default::default(), tf).await;
         }
         Err(Unproven::TooMany) => return too_many(),
         Err(Unproven::Stale) => return sign_in_again(&app, &w, "/web/account").await,
@@ -4195,7 +4239,7 @@ async fn totp_confirm(
                 recovery: codes,
                 ..Default::default()
             };
-            account_tf(&app, &w, lang, n, Default::default(), tf).await
+            account_tf(&app, &w, &origin, lang, n, Default::default(), tf).await
         }
         Ok(None) => {
             let n = Notice::TwoFa(
@@ -4207,7 +4251,7 @@ async fn totp_confirm(
                 setup: Some(setup),
                 ..Default::default()
             };
-            account_tf(&app, &w, lang, n, Default::default(), tf).await
+            account_tf(&app, &w, &origin, lang, n, Default::default(), tf).await
         }
         Err(r) => r,
     }
@@ -4224,6 +4268,7 @@ enum Proof {
 async fn totp_manage(
     State(app): State<Arc<App>>,
     Extension(t): Extension<TenantCtx>,
+    Extension(origin): Extension<Base>,
     Extension(ip): Extension<ClientIp>,
     h: HeaderMap,
     body: Bytes,
@@ -4236,7 +4281,7 @@ async fn totp_manage(
     let notice = |c, m| Notice::TwoFa(c, m);
     if !w.totp {
         let n = notice(StatusCode::CONFLICT, "Two-step verification is off.");
-        return account(&app, &w, lang, n, Default::default()).await;
+        return account(&app, &w, &origin, lang, n, Default::default()).await;
     }
     let op = form_field(&body, "op").unwrap_or_default();
     // The password when the account has one; an account bound to single sign-on has none, its code is the proof.
@@ -4247,14 +4292,14 @@ async fn totp_manage(
     };
     let (Some(pw), Some(code), true) = (pw, form_field(&body, "code"), op == "codes" || op == "off") else {
         let n = notice(StatusCode::BAD_REQUEST, "Missing fields.");
-        return account(&app, &w, lang, n, Default::default()).await;
+        return account(&app, &w, &origin, lang, n, Default::default()).await;
     };
     if op == "off" && app.settings.two_factor(t.name()) == crate::config::TwoFactor::Required {
         let n = notice(
             StatusCode::FORBIDDEN,
             "Required for this space by the administrator: it cannot be turned off.",
         );
-        return account(&app, &w, lang, n, Default::default()).await;
+        return account(&app, &w, &origin, lang, n, Default::default()).await;
     }
     let known = is_known_device(&app, &t, &h, w.u.user()).await;
     if t.failures().ip_blocked(ip.0)
@@ -4289,7 +4334,7 @@ async fn totp_manage(
             tracing::info!(tenant = t.name(), user = w.u.user(), "two-step verification off");
             w.totp = false;
             let n = notice(StatusCode::OK, "Two-step verification is off.");
-            account(&app, &w, lang, n, Default::default()).await
+            account(&app, &w, &origin, lang, n, Default::default()).await
         }
         Ok(Ok(Ok(Some(codes)))) => {
             tracing::info!(tenant = t.name(), user = w.u.user(), "new recovery codes");
@@ -4298,19 +4343,19 @@ async fn totp_manage(
                 recovery: codes,
                 ..Default::default()
             };
-            account_tf(&app, &w, lang, n, Default::default(), tf).await
+            account_tf(&app, &w, &origin, lang, n, Default::default(), tf).await
         }
         Ok(Ok(Err(Proof::Password))) => {
             t.failures().record_ip(ip.0);
             t.failures().record_account(w.u.user());
             let n = notice(StatusCode::UNAUTHORIZED, "Wrong password: nothing was changed.");
-            account(&app, &w, lang, n, Default::default()).await
+            account(&app, &w, &origin, lang, n, Default::default()).await
         }
         Ok(Ok(Err(Proof::Code))) => {
             t.failures().record_ip(ip.0);
             t.failures().record_code(w.u.user());
             let n = notice(StatusCode::UNAUTHORIZED, "Wrong code: nothing was changed.");
-            account(&app, &w, lang, n, Default::default()).await
+            account(&app, &w, &origin, lang, n, Default::default()).await
         }
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
@@ -4550,11 +4595,11 @@ async fn welcome_post(
 }
 
 /// The Account page after a refused `Reproof`: nothing created.
-async fn unproven(app: &Arc<App>, w: &WebUser, lang: Lang, e: Unproven) -> Response {
+async fn unproven(app: &Arc<App>, w: &WebUser, origin: &Base, lang: Lang, e: Unproven) -> Response {
     match e {
         Unproven::Wrong => {
             let n = Notice::Tokens(StatusCode::UNAUTHORIZED, "Wrong password or code: nothing was created.");
-            account(app, w, lang, n, Default::default()).await
+            account(app, w, origin, lang, n, Default::default()).await
         }
         Unproven::TooMany => too_many(),
         Unproven::Stale => sign_in_again(app, w, "/web/account").await,
@@ -4566,6 +4611,7 @@ async fn unproven(app: &Arc<App>, w: &WebUser, lang: Lang, e: Unproven) -> Respo
 async fn token_create(
     State(app): State<Arc<App>>,
     Extension(t): Extension<TenantCtx>,
+    Extension(origin): Extension<Base>,
     Extension(ip): Extension<ClientIp>,
     h: HeaderMap,
     body: Bytes,
@@ -4576,7 +4622,7 @@ async fn token_create(
     };
     let lang = lang(&app, &h);
     if let Err(e) = reproof(&app, &w, &h, ip, &body, crate::db::now_secs()).await {
-        return unproven(&app, &w, lang, e).await;
+        return unproven(&app, &w, &origin, lang, e).await;
     }
     let label: String = form_field(&body, "label")
         .unwrap_or_default()
@@ -4584,15 +4630,17 @@ async fn token_create(
         .filter(|c| !c.is_control())
         .take(64)
         .collect();
+    let for_mcp = form_field(&body, "for").as_deref() == Some("mcp");
     let (app2, u) = (app.clone(), w.u.clone());
     match blocking(move || auth::new_app_password(&app2.db, u.tenant(), u.user(), &label)).await {
         Ok(Ok(secret)) => {
             account(
                 &app,
                 &w,
+                &origin,
                 lang,
                 Notice::Tokens(StatusCode::OK, "App key created."),
-                (secret, String::new()),
+                (secret, String::new(), for_mcp),
             )
             .await
         }
@@ -4629,7 +4677,7 @@ async fn qr_create(
     };
     let lang = lang(&app, &h);
     if let Err(e) = reproof(&app, &w, &h, ip, &body, crate::db::now_secs()).await {
-        return unproven(&app, &w, lang, e).await;
+        return unproven(&app, &w, &origin, lang, e).await;
     }
     let label = lang.t("Mobile app (QR code)");
     let (app2, u) = (app.clone(), w.u.clone());
@@ -4640,12 +4688,13 @@ async fn qr_create(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     tracing::info!(tenant = t.name(), user = w.u.user(), "mobile app QR code shown");
-    account(&app, &w, lang, Notice::None, (String::new(), qr)).await
+    account(&app, &w, &origin, lang, Notice::None, (String::new(), qr, false)).await
 }
 
 async fn token_revoke(
     State(app): State<Arc<App>>,
     Extension(t): Extension<TenantCtx>,
+    Extension(origin): Extension<Base>,
     h: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -4662,5 +4711,5 @@ async fn token_revoke(
     } else {
         Notice::Tokens(StatusCode::NOT_FOUND, "App password not found.")
     };
-    account(&app, &w, lang, notice, Default::default()).await
+    account(&app, &w, &origin, lang, notice, Default::default()).await
 }

@@ -390,6 +390,25 @@ pub fn verify_basic(db: &Db, t: &TenantCtx, header: &str) -> Result<Option<UserC
     })
 }
 
+/// Checks an app password presented as `Authorization: Bearer <64-hex>` (MCP, blocking: database).
+/// Resolves the active owner directly from the 256-bit secret's per-tenant HMAC (`UNIQUE (tenant_id, mac)`).
+pub fn verify_bearer(db: &Db, t: &TenantCtx, header: &str) -> Result<Option<UserCtx>> {
+    let Some((scheme, rest)) = header.split_once(' ') else {
+        return Ok(None);
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Ok(None);
+    }
+    let secret = rest.trim();
+    if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    Ok(db.token_user(t, &t.mac(secret.as_bytes()))?.map(|user| UserCtx {
+        tenant: t.clone(),
+        user,
+    }))
+}
+
 // ---------------------------------------------------------------- web sessions (§8)
 
 /// Duration of a web session (absolute, no extension).
@@ -711,6 +730,37 @@ pub(crate) mod tests {
         }
         // The secret is never stored in clear.
         assert_ne!(t_mac_hex(&a, &pw), pw);
+
+        // Bearer (MCP) resolves the exact active owner per tenant from the 256-bit secret alone.
+        db.user_add(&a, "bob", "h", false).unwrap();
+        let bob_pw = new_app_password(&db, &a, "bob", "mcp-bob").unwrap();
+        assert_eq!(
+            verify_bearer(&db, &a, &format!("Bearer {pw}")).unwrap().unwrap().user(),
+            "alice"
+        );
+        assert_eq!(
+            verify_bearer(&db, &a, &format!("bearer {bob_pw}"))
+                .unwrap()
+                .unwrap()
+                .user(),
+            "bob"
+        );
+        assert!(verify_bearer(&db, &b, &format!("Bearer {pw}")).unwrap().is_none()); // other tenant
+        let sess = new_session(&db, &UserCtx::local_admin(&a, "alice").unwrap()).unwrap();
+        for bad in [
+            "",
+            "Bearer",
+            "Bearer ",
+            "Bearer pw-alice",
+            &format!("Bearer {sess}"),
+            &basic("alice", &pw),
+            &format!("Bearer {}", &pw[1..]),
+            &format!("Bearer {}", "a".repeat(2000)),
+        ] {
+            assert!(verify_bearer(&db, &a, bad).unwrap().is_none(), "{bad}");
+        }
+        db.user_set_active(&a, "bob", false).unwrap();
+        assert!(verify_bearer(&db, &a, &format!("Bearer {bob_pw}")).unwrap().is_none());
     }
 
     fn t_mac_hex(t: &TenantCtx, s: &str) -> String {
