@@ -7,6 +7,7 @@ use super::write::{
     Pre, check_space, destination, in_batches, journaled, oc_mtime, oc_sha1, writable, write_status, written,
 };
 use super::{Dav, io_status, propfind, small_body};
+use crate::auth::UserCtx;
 use crate::fs::{MAX_CHUNKS, SafePath};
 use crate::http::{App, Base, ClientIp, blocking, require_user};
 use crate::tenant::TenantCtx;
@@ -50,19 +51,44 @@ pub async fn uploads(
         .get("path")
         .map(|p| p.trim_matches('/').to_owned())
         .unwrap_or_default();
+    let files_base = format!("/remote.php/dav/files/{}/", u.user());
+    dispatch_upload(
+        Dav {
+            app,
+            u,
+            base: files_base,
+            origin,
+        },
+        &rest,
+        req,
+    )
+    .await
+}
+
+/// Internal chunked upload dispatch (MCP): reuses `.beastbox-uploads/` staging, quota, read-only,
+/// `heavy_io`, ETag journal and index refresh.
+pub(crate) async fn web_upload(app: Arc<App>, u: UserCtx, origin: Base, raw: &str, req: Request) -> Response {
+    dispatch_upload(
+        Dav {
+            app,
+            u,
+            base: "/web/dav/".into(),
+            origin,
+        },
+        raw,
+        req,
+    )
+    .await
+}
+
+async fn dispatch_upload(d: Dav, raw: &str, req: Request) -> Response {
+    let rest = raw.trim_matches('/');
     let (id, sub) = match rest.split_once('/') {
         Some((i, s)) => (i, Some(s)),
-        None => (rest.as_str(), None),
+        None => (rest, None),
     };
     let Some(id) = upload_id(id) else {
         return StatusCode::NOT_FOUND.into_response();
-    };
-    let files_base = format!("/remote.php/dav/files/{}/", u.user());
-    let d = Dav {
-        app,
-        u,
-        base: files_base,
-        origin,
     };
     let (parts, body) = req.into_parts();
     let h = &parts.headers;
@@ -187,7 +213,11 @@ async fn assemble(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
     let r = blocking(move || -> io::Result<Result<crate::fs::Written, StatusCode>> {
         let root = u.root()?;
         let up = root.uploads()?;
-        let chunks = up.chunks(&id)?;
+        let chunks = match up.chunks(&id) {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Err(StatusCode::NOT_FOUND)),
+            Err(e) => return Err(e),
+        };
         let contiguous = chunks
             .iter()
             .enumerate()

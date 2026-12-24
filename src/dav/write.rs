@@ -381,6 +381,7 @@ pub(super) fn written(w: &Written, mtime_accepted: bool) -> Response {
     if mtime_accepted {
         h.insert("x-oc-mtime", HeaderValue::from_static("accepted"));
     }
+    r.extensions_mut().insert(w.meta.size);
     r
 }
 

@@ -1,4 +1,4 @@
-use super::tools::MAX_CONTENT;
+use super::tools::{MAX_GET_CONTENT, MAX_PUT_CONTENT};
 use super::*;
 use crate::http::Settings;
 use crate::http::tests::{A, Env, basic, call, env, env_with, token};
@@ -321,7 +321,7 @@ async fn protocol_discovery_and_transport_refusals() {
     )
     .await;
     let tools = discovered["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 13);
     assert!(tools.iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
     let search = tools.iter().find(|t| t["name"] == "files_search").unwrap();
     let query_desc = search["inputSchema"]["properties"]["query"]["description"]
@@ -709,7 +709,7 @@ async fn ranges_binary_and_size_boundaries() {
 
     for arguments in [
         json!({"path": "unicode.txt", "length": 0}),
-        json!({"path": "unicode.txt", "length": MAX_CONTENT + 1}),
+        json!({"path": "unicode.txt", "length": MAX_GET_CONTENT + 1}),
         json!({"path": "unicode.txt", "unknown": true}),
     ] {
         let response = tool(&e, A.1, &authorization, "files_get", arguments).await;
@@ -724,11 +724,23 @@ async fn ranges_binary_and_size_boundaries() {
     )
     .await;
     assert_eq!(bad_base64["error"]["code"], -32602);
-    let too_big = put(&e, &authorization, "big.txt", &"x".repeat(MAX_CONTENT + 1)).await;
+    let too_big = put(&e, &authorization, "big.txt", &"x".repeat(MAX_PUT_CONTENT + 1)).await;
     assert_eq!(too_big["error"]["code"], -32602);
     assert!(!e.a_root.path().join("alice/big.txt").exists());
-    let exact = put(&e, &authorization, "exact.txt", &"x".repeat(MAX_CONTENT)).await;
-    assert_eq!(succeeded(&exact)["size"], MAX_CONTENT);
+    let exact = put(&e, &authorization, "exact.txt", &"x".repeat(MAX_PUT_CONTENT)).await;
+    assert_eq!(succeeded(&exact)["size"], MAX_PUT_CONTENT);
+    let max_read = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &authorization,
+            "files_get",
+            json!({"path": "exact.txt", "length": MAX_GET_CONTENT}),
+        )
+        .await,
+    );
+    assert_eq!(max_read["length"], MAX_GET_CONTENT);
+    assert_eq!(max_read["truncated"], true);
 }
 
 #[tokio::test]
@@ -905,7 +917,7 @@ async fn protocol_edge_cases() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
     )
     .await;
-    assert_eq!(without_params["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(without_params["result"]["tools"].as_array().unwrap().len(), 13);
     let (status, _) = rpc(
         &e,
         A.1,
@@ -1027,7 +1039,7 @@ async fn operation_and_argument_edges() {
         let response = tool(&e, A.1, &authorization, name, arguments).await;
         assert_eq!(response["error"]["code"], -32602, "{name}: {response}");
     }
-    let oversized_bytes = vec![b'x'; MAX_CONTENT + 1];
+    let oversized_bytes = vec![b'x'; MAX_PUT_CONTENT + 1];
     let oversized = base64ct::Base64::encode_string(&oversized_bytes);
     let response = tool(
         &e,
@@ -1233,13 +1245,13 @@ async fn mutation_boundaries_and_edge_guards() {
         assert_eq!(resp["error"]["message"], expected_msg, "{resp}");
     }
 
-    // Default files_get length is 64 KiB (not 64 + 1024), and exact 512 KiB base64 write succeeds.
+    // Default files_get length is 64 KiB (not 64 + 1024), and exact 4 MiB base64 write succeeds.
     let big65k = vec![b'z'; 64 * 1024 + 1];
     std::fs::write(e.a_root.path().join("alice/big65k.txt"), &big65k).unwrap();
     let g = succeeded(&tool(&e, A.1, &authorization, "files_get", json!({"path": "big65k.txt"})).await);
     assert_eq!(g["length"], 64 * 1024);
     assert_eq!(g["truncated"], true);
-    let exact_b64 = base64ct::Base64::encode_string(&vec![b'b'; MAX_CONTENT]);
+    let exact_b64 = base64ct::Base64::encode_string(&vec![b'b'; MAX_PUT_CONTENT]);
     let put_b64 = succeeded(
         &tool(
             &e,
@@ -1250,7 +1262,7 @@ async fn mutation_boundaries_and_edge_guards() {
         )
         .await,
     );
-    assert_eq!(put_b64["size"], MAX_CONTENT);
+    assert_eq!(put_b64["size"], MAX_PUT_CONTENT);
 
     // Search query length boundary (200 ok, 201 refused) and exact `more` boundary against limit.
     for i in 1..=3 {
@@ -1297,6 +1309,557 @@ async fn mutation_boundaries_and_edge_guards() {
     assert_eq!(max_page["entries"].as_array().unwrap().len(), 0);
     let listed = succeeded(&tool(&e, A.1, &authorization, "files_list", json!({"limit": 100})).await);
     assert_eq!(listed["skipped"], 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn large_body_limits_and_concurrency() {
+    let e = mcp_env();
+    let authorization = auth(&e, "alpha");
+    let padded_ping = |len: usize| {
+        let base = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        format!("{base}{}", " ".repeat(len - base.len()))
+    };
+
+    // Exact MAX_BODY with matching Content-Length succeeds.
+    let exact_max = padded_ping(MAX_BODY);
+    let max_len = MAX_BODY.to_string();
+    let (st, _, _) = call(
+        &e.app,
+        "POST",
+        "/mcp",
+        &[
+            A,
+            ("authorization", authorization.as_str()),
+            ("content-type", "application/json"),
+            ("content-length", max_len.as_str()),
+        ],
+        &exact_max,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Saturate the large-body semaphore: small bodies (up to SMALL_BODY) still pass,
+    // announced Content-Length > MAX_BODY fails fast with 413, and > SMALL_BODY waits then gets 503.
+    let busy = e
+        .state
+        .mcp_large
+        .acquire_many(e.state.mcp_large.available_permits() as u32)
+        .await
+        .unwrap();
+
+    let over_len = (MAX_BODY + 1).to_string();
+    let (st_fast_413, _, _) = call(
+        &e.app,
+        "POST",
+        "/mcp",
+        &[
+            A,
+            ("authorization", authorization.as_str()),
+            ("content-type", "application/json"),
+            ("content-length", over_len.as_str()),
+        ],
+        "",
+    )
+    .await;
+    assert_eq!(st_fast_413, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let at_small = padded_ping(SMALL_BODY);
+    let (st_small, _, _) = call(
+        &e.app,
+        "POST",
+        "/mcp",
+        &[
+            A,
+            ("authorization", authorization.as_str()),
+            ("content-type", "application/json"),
+        ],
+        &at_small,
+    )
+    .await;
+    assert_eq!(st_small, StatusCode::OK);
+
+    let over_small = padded_ping(SMALL_BODY + 1);
+    let (st_busy, hdr_busy, _) = call(
+        &e.app,
+        "POST",
+        "/mcp",
+        &[
+            A,
+            ("authorization", authorization.as_str()),
+            ("content-type", "application/json"),
+        ],
+        &over_small,
+    )
+    .await;
+    assert_eq!(st_busy, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(hdr_busy["retry-after"], "5");
+
+    drop(busy);
+    let (st_ok, _, _) = call(
+        &e.app,
+        "POST",
+        "/mcp",
+        &[
+            A,
+            ("authorization", authorization.as_str()),
+            ("content-type", "application/json"),
+        ],
+        &over_small,
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK);
+
+    // Multi-frame large body acquires mcp_large only once (not once per frame), and a broken body stream returns 400.
+    let _one = e.state.mcp_large.acquire().await.unwrap();
+    let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![
+        Ok(axum::body::Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        )),
+        Ok(axum::body::Bytes::from(vec![b' '; SMALL_BODY])),
+        Ok(axum::body::Bytes::from(vec![b' '; 64])),
+    ];
+    let streamed = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(A.0, A.1)
+        .header("authorization", authorization.as_str())
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from_stream(futures_util::stream::iter(chunks)))
+        .unwrap();
+    let res = tower::ServiceExt::oneshot(e.app.clone(), streamed).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let broken: Vec<Result<axum::body::Bytes, std::io::Error>> = vec![Err(std::io::Error::other("stream failed"))];
+    let err_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header(A.0, A.1)
+        .header("authorization", authorization.as_str())
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from_stream(futures_util::stream::iter(broken)))
+        .unwrap();
+    let err_res = tower::ServiceExt::oneshot(e.app.clone(), err_req).await.unwrap();
+    assert_eq!(err_res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn chunked_upload_end_to_end_edges_and_isolation() {
+    use sha1::{Digest as _, Sha1};
+
+    let e = mcp_env();
+    let alpha = auth(&e, "alpha");
+    let beta = auth(&e, "beta");
+
+    // Start a 5 MiB (> MAX_PUT_CONTENT) multi-part upload, send part 2 then part 1 (re-sending part 1),
+    // and finish with totalSize + uppercase SHA-1 verification.
+    let part1_bad = vec![0x11u8; 3 * 1024 * 1024];
+    let part1 = vec![0xABu8; 3 * 1024 * 1024];
+    let part2 = vec![0xCDu8; 2 * 1024 * 1024];
+    let total = (part1.len() + part2.len()) as u64;
+    let mut hasher = Sha1::new();
+    hasher.update(&part1);
+    hasher.update(&part2);
+    let sha1_upper = crate::hex(&hasher.finalize()).to_ascii_uppercase();
+
+    let started = succeeded(&tool(&e, A.1, &alpha, "files_upload_start", json!({"totalSize": total})).await);
+    let upload_id = started["uploadId"].as_str().unwrap().to_owned();
+    assert!(upload_id.starts_with("mcp-") && upload_id.len() == 36, "{upload_id}");
+    assert_eq!(started["maxChunkBytes"], MAX_PUT_CONTENT);
+    assert_eq!(started["maxParts"], crate::fs::MAX_CHUNKS);
+
+    let c2 = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_chunk",
+            json!({
+                "uploadId": upload_id,
+                "part": 2,
+                "content": base64ct::Base64::encode_string(&part2),
+                "encoding": "base64",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(c2["part"], 2);
+    assert_eq!(c2["size"], part2.len());
+
+    // Missing part 1 -> 400 (non-contiguous), staging kept.
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": upload_id, "path": "large.bin"}),
+            )
+            .await,
+        ),
+        400
+    );
+
+    // Send part 1, then overwrite part 1 (idempotent retry).
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_chunk",
+            json!({
+                "uploadId": upload_id,
+                "part": 1,
+                "content": base64ct::Base64::encode_string(&part1_bad),
+                "encoding": "base64",
+            }),
+        )
+        .await,
+    );
+    let c1 = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_chunk",
+            json!({
+                "uploadId": upload_id,
+                "part": 1,
+                "content": base64ct::Base64::encode_string(&part1),
+                "encoding": "base64",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(c1["size"], part1.len());
+
+    // Wrong totalSize and wrong SHA-1 both fail with 400 and leave staging intact.
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": upload_id, "path": "large.bin", "totalSize": total + 1}),
+            )
+            .await,
+        ),
+        400
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": upload_id, "path": "large.bin", "sha1": "00".repeat(20)}),
+            )
+            .await,
+        ),
+        400
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": upload_id, "path": "missing/large.bin"}),
+            )
+            .await,
+        ),
+        409
+    );
+    assert!(!e.a_root.path().join("alice/large.bin").exists());
+
+    // Another user (bob in alpha) and another tenant (alice in beta) cannot touch Alice's upload.
+    let tenant = e.state.registry.by_name("alpha").unwrap();
+    std::fs::create_dir(e.a_root.path().join("bob")).unwrap();
+    crate::fs::Root::open_dir(&e.a_root.path().join("bob"))
+        .unwrap()
+        .ensure_layout()
+        .unwrap();
+    e.state.db.user_add(&tenant, "bob", "h", false).unwrap();
+    let bob = format!(
+        "Bearer {}",
+        crate::auth::new_app_password(&e.state.db, &tenant, "bob", "test").unwrap(),
+    );
+    for (host, token) in [(A.1, bob.as_str()), (B.1, beta.as_str())] {
+        assert_eq!(
+            error_status(
+                &tool(
+                    &e,
+                    host,
+                    token,
+                    "files_upload_chunk",
+                    json!({"uploadId": upload_id, "part": 3, "content": "evil"}),
+                )
+                .await,
+            ),
+            404
+        );
+        assert_eq!(
+            error_status(
+                &tool(
+                    &e,
+                    host,
+                    token,
+                    "files_upload_finish",
+                    json!({"uploadId": upload_id, "path": "stolen.bin"}),
+                )
+                .await,
+            ),
+            404
+        );
+        assert_eq!(
+            error_status(&tool(&e, host, token, "files_upload_abort", json!({"uploadId": upload_id}),).await,),
+            404
+        );
+    }
+
+    // Finish succeeds, writes exact 5 MiB, cleans staging, and updates the search index.
+    let finished = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_finish",
+            json!({
+                "uploadId": upload_id,
+                "path": "large.bin",
+                "totalSize": total,
+                "sha1": sha1_upper,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(finished["path"], "large.bin");
+    assert_eq!(finished["created"], true);
+    assert_eq!(finished["size"], total);
+    let first_etag = finished["etag"].as_str().unwrap().to_owned();
+    assert_eq!(first_etag.len(), 32);
+    assert!(finished["fileId"].is_u64());
+    let disk_bytes = std::fs::read(e.a_root.path().join("alice/large.bin")).unwrap();
+    assert_eq!(disk_bytes.len() as u64, total);
+    assert_eq!(&disk_bytes[..part1.len()], part1.as_slice());
+    assert_eq!(&disk_bytes[part1.len()..], part2.as_slice());
+    assert!(
+        !e.a_root
+            .path()
+            .join("alice/.beastbox-uploads")
+            .join(&upload_id)
+            .exists()
+    );
+    let search = succeeded(&tool(&e, A.1, &alpha, "files_search", json!({"query": "large.bin"})).await);
+    assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+
+    // Guarded replace via expectedEtag: create-only fails 412, wrong ETag fails 412, right ETag replaces.
+    let up2 = succeeded(&tool(&e, A.1, &alpha, "files_upload_start", json!({})).await)["uploadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_chunk",
+            json!({"uploadId": up2, "part": 1, "content": "replaced-via-chunks"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": up2, "path": "large.bin"}),
+            )
+            .await,
+        ),
+        412
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": up2, "path": "large.bin", "expectedEtag": "00".repeat(16)}),
+            )
+            .await,
+        ),
+        412
+    );
+    let replaced = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_finish",
+            json!({"uploadId": up2, "path": "large.bin", "expectedEtag": first_etag}),
+        )
+        .await,
+    );
+    assert_eq!(replaced["created"], false);
+    assert_eq!(replaced["size"], "replaced-via-chunks".len());
+    assert_eq!(replaced["fileId"], finished["fileId"]);
+    assert_ne!(replaced["etag"], first_etag);
+    assert_eq!(
+        std::fs::read(e.a_root.path().join("alice/large.bin")).unwrap(),
+        b"replaced-via-chunks"
+    );
+
+    // Abort deletes staging, and part bounds (0, MAX_CHUNKS, MAX_CHUNKS+1) + empty finish are checked.
+    let up3 = succeeded(&tool(&e, A.1, &alpha, "files_upload_start", json!({})).await)["uploadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": up3, "path": "empty.bin"}),
+            )
+            .await,
+        ),
+        400
+    );
+    assert_eq!(
+        tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_chunk",
+            json!({"uploadId": up3, "part": 0, "content": "x"}),
+        )
+        .await["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_chunk",
+            json!({"uploadId": up3, "part": crate::fs::MAX_CHUNKS + 1, "content": "x"}),
+        )
+        .await["error"]["code"],
+        -32602
+    );
+    let max_part = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_chunk",
+            json!({"uploadId": up3, "part": crate::fs::MAX_CHUNKS, "content": "tail"}),
+        )
+        .await,
+    );
+    assert_eq!(max_part["part"], crate::fs::MAX_CHUNKS);
+    let aborted = succeeded(&tool(&e, A.1, &alpha, "files_upload_abort", json!({"uploadId": up3})).await);
+    assert_eq!(aborted["aborted"], true);
+    assert!(!e.a_root.path().join("alice/.beastbox-uploads").join(&up3).exists());
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_chunk",
+                json!({"uploadId": up3, "part": 1, "content": "late"}),
+            )
+            .await,
+        ),
+        404
+    );
+
+    // Invalid uploadIds (including WebDAV client upload IDs, uppercase, wrong length, traversal),
+    // oversized chunk, bad SHA-1 format, and impossible totalSize (507).
+    for bad_id in [
+        "",
+        "web-file-upload-1234",
+        &"0".repeat(32),
+        &format!("mcp-{}", "0".repeat(31)),
+        &format!("mcp-{}", "0".repeat(33)),
+        &format!("mcp-{}", "A".repeat(32)),
+        &format!("mcp-{}", "g".repeat(32)),
+        "mcp-../escape",
+    ] {
+        for (name, args) in [
+            (
+                "files_upload_chunk",
+                json!({"uploadId": bad_id, "part": 1, "content": "x"}),
+            ),
+            ("files_upload_finish", json!({"uploadId": bad_id, "path": "out.txt"})),
+            ("files_upload_abort", json!({"uploadId": bad_id})),
+        ] {
+            let r = tool(&e, A.1, &alpha, name, args).await;
+            assert_eq!(r["error"]["code"], -32602, "{name} {bad_id:?}: {r}");
+        }
+    }
+    let up4 = succeeded(&tool(&e, A.1, &alpha, "files_upload_start", json!({})).await)["uploadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        tool(
+            &e,
+            A.1,
+            &alpha,
+            "files_upload_chunk",
+            json!({"uploadId": up4, "part": 1, "content": "x".repeat(MAX_PUT_CONTENT + 1)}),
+        )
+        .await["error"]["code"],
+        -32602
+    );
+    for bad_sha1 in ["0".repeat(39), "0".repeat(41), "g".repeat(40)] {
+        assert_eq!(
+            tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": up4, "path": "x.txt", "sha1": bad_sha1}),
+            )
+            .await["error"]["code"],
+            -32602
+        );
+    }
+    assert_eq!(
+        error_status(&tool(&e, A.1, &alpha, "files_upload_start", json!({"totalSize": u64::MAX}),).await,),
+        507
+    );
+
+    // Read-only mode refuses all four upload operations with 503.
+    let ro = env_with(Settings {
+        read_only: true,
+        mcp: vec![("alpha".into(), true)],
+        ..Settings::default()
+    });
+    let ro_auth = auth(&ro, "alpha");
+    let fake_id = format!("mcp-{}", "0".repeat(32));
+    for (name, args) in [
+        ("files_upload_start", json!({})),
+        (
+            "files_upload_chunk",
+            json!({"uploadId": fake_id, "part": 1, "content": "x"}),
+        ),
+        ("files_upload_finish", json!({"uploadId": fake_id, "path": "ro.bin"})),
+        ("files_upload_abort", json!({"uploadId": fake_id})),
+    ] {
+        assert_eq!(error_status(&tool(&ro, A.1, &ro_auth, name, args).await), 503, "{name}");
+    }
 }
 
 #[test]

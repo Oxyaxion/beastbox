@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"files_upload_finish","arguments":{"uploadId":"mcp-0123456789abcdef0123456789abcdef","path":"Notes/big.bin","expectedEtag":"0123456789abcdef0123456789abcdef","totalSize":5242880,"sha1":"0123456789abcdef0123456789abcdef01234567"}}}

@@ -10,6 +10,7 @@ pub(crate) mod write;
 pub use search::dav_root;
 pub use trashbin::trashbin;
 pub use upload::uploads;
+pub(crate) use upload::web_upload;
 
 use crate::auth::UserCtx;
 use crate::etag;

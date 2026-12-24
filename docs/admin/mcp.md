@@ -24,7 +24,11 @@ If the reverse proxy requires SSO, exempt `/mcp` from that SSO so the app-passwo
 | `files_list` | List one directory with `page`, `limit` and optional `includeHidden`. |
 | `files_stat` | Read path, type, size, dates, tags, favorite, `fileId` and `etag`. |
 | `files_get` | Read `offset`/`length` bytes as `text` or `base64`, with size, ETag and truncation flag. |
-| `files_put` | Create or replace a text/base64 file. Without `expectedEtag`, existing paths are refused; with it, only that version can be replaced. |
+| `files_put` | Create or replace a text/base64 file up to 4 MiB. Without `expectedEtag`, existing paths are refused; with it, only that version can be replaced. |
+| `files_upload_start` | Start a chunked upload for files larger than 4 MiB; returns an `uploadId` valid for 24 hours. Optional `totalSize` checks quota upfront. |
+| `files_upload_chunk` | Upload one numbered part (`1..=10000`, up to 4 MiB decoded) of an in-progress upload. Re-sending a part overwrites it. |
+| `files_upload_finish` | Assemble contiguous parts (`1..=N`) atomically into `path` and remove staging. Supports `expectedEtag`, optional `totalSize` and `sha1`. |
+| `files_upload_abort` | Discard an in-progress chunked upload and free its staging space. |
 | `files_mkdir` | Create one directory whose parent exists. |
 | `files_move` | Move/rename; `overwrite` defaults to `false`. |
 | `files_copy` | Copy with new file identities; `overwrite` defaults to `false`. |
@@ -34,7 +38,8 @@ Paths are relative to the authenticated user's root; leading/trailing slashes ar
 
 ## Limits and agent safety
 
-- JSON request body: **1 MiB**. Decoded write content and each read: **512 KiB** maximum. Default read: 64 KiB; use ranges for larger files.
+- JSON request body: **6 MiB** (at most 2 bodies above 256 KiB buffered concurrently; 503 with `Retry-After: 5` beyond). Decoded write content (`files_put` and each `files_upload_chunk`): **4 MiB** maximum. Each `files_get` read: **512 KiB** maximum (default 64 KiB; use ranges for larger files).
+- Larger files use `files_upload_start` → `files_upload_chunk` (`1..=10000` parts) → `files_upload_finish` (staged in the user's `.beastbox-uploads/`, counted against quota, auto-expired after 24 hours).
 - Search: at most **200** results. Listings: at most **500** entries per page and the existing 10,000-entry folder bound.
 - Text reads must start and end on UTF-8 codepoint boundaries; otherwise use `base64` or align the range.
 - MCP transfers bytes, not document conversions. PDF/Office parsing belongs to the client. Complete large-file transfers remain on WebDAV.

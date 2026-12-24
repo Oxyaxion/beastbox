@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
-pub(crate) const MAX_CONTENT: usize = 512 * 1024;
+pub(crate) const MAX_GET_CONTENT: usize = 512 * 1024;
+pub(crate) const MAX_PUT_CONTENT: usize = 4 * 1024 * 1024;
 const DEFAULT_GET: usize = 64 * 1024;
 const MAX_LIST: usize = 500;
 const MAX_PAGE: usize = 10_000;
@@ -105,6 +106,37 @@ struct PutInput {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct UploadStartInput {
+    total_size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct UploadChunkInput {
+    upload_id: String,
+    part: u32,
+    content: String,
+    encoding: Option<ContentEncoding>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct UploadFinishInput {
+    upload_id: String,
+    path: String,
+    expected_etag: Option<String>,
+    total_size: Option<u64>,
+    sha1: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct UploadAbortInput {
+    upload_id: String,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PathInput {
     path: String,
@@ -149,6 +181,48 @@ fn etag(raw: &str) -> Result<String, CallError> {
     } else {
         invalid("expectedEtag must be the 32 hexadecimal characters returned by Beastbox")
     }
+}
+
+fn upload_id(raw: &str) -> Result<&str, CallError> {
+    let ok = raw
+        .strip_prefix("mcp-")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    if ok {
+        Ok(raw)
+    } else {
+        invalid("uploadId must be an upload identifier returned by files_upload_start")
+    }
+}
+
+fn sha1_checksum(raw: &str) -> Result<String, CallError> {
+    if raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(format!("SHA1:{raw}"))
+    } else {
+        invalid("sha1 must be 40 hexadecimal characters")
+    }
+}
+
+fn precondition(expected_etag: Option<&str>) -> Result<(&'static str, String), CallError> {
+    match expected_etag {
+        Some(value) => Ok(("if-match", etag(value)?)),
+        None => Ok(("if-none-match", "*".into())),
+    }
+}
+
+fn decode_content(content: String, encoding: Option<ContentEncoding>) -> Result<Vec<u8>, CallError> {
+    let bytes = match encoding.unwrap_or(ContentEncoding::Text) {
+        ContentEncoding::Text => content.into_bytes(),
+        ContentEncoding::Base64 => {
+            let decoded = base64ct::Base64::decode_vec(&content)
+                .map_err(|_| CallError::Invalid("invalid base64 content".into()))?;
+            drop(content);
+            decoded
+        }
+    };
+    if bytes.len() > MAX_PUT_CONTENT {
+        return invalid("decoded content exceeds 4 MiB");
+    }
+    Ok(bytes)
 }
 
 fn bounded(value: Option<usize>, default: usize, max: usize, name: &str) -> Result<usize, CallError> {
@@ -308,7 +382,7 @@ async fn stat(ctx: &Context, input: StatInput) -> Result<Value, CallError> {
 
 async fn get(ctx: &Context, input: GetInput) -> Result<Value, CallError> {
     let path = required_path(&input.path)?;
-    let length = bounded(input.length, DEFAULT_GET, MAX_CONTENT, "length")?;
+    let length = bounded(input.length, DEFAULT_GET, MAX_GET_CONTENT, "length")?;
     let offset = input.offset.unwrap_or(0);
     let encoding = input.encoding.unwrap_or(ContentEncoding::Text);
     let user = ctx.user.clone();
@@ -350,6 +424,16 @@ async fn get(ctx: &Context, input: GetInput) -> Result<Value, CallError> {
     }))
 }
 
+fn build_request(method: Method, headers: Vec<(&str, String)>, body: Vec<u8>) -> Result<Request<Body>, CallError> {
+    let mut builder = Request::builder().method(method).uri("/");
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .body(Body::from(body))
+        .map_err(|_| CallError::Invalid("could not build the internal request".into()))
+}
+
 async fn dav_call(
     ctx: &Context,
     method: Method,
@@ -357,44 +441,22 @@ async fn dav_call(
     headers: Vec<(&str, String)>,
     body: Vec<u8>,
 ) -> Result<Response, CallError> {
-    let mut builder = Request::builder().method(method).uri("/");
-    for (name, value) in headers {
-        builder = builder.header(name, value);
-    }
-    let request = builder
-        .body(Body::from(body))
-        .map_err(|_| CallError::Invalid("could not build the internal request".into()))?;
+    let request = build_request(method, headers, body)?;
     Ok(crate::dav::web_dav(ctx.app.clone(), ctx.user.clone(), ctx.origin.clone(), raw_path, request).await)
 }
 
-async fn put(ctx: &Context, input: PutInput) -> Result<Value, CallError> {
-    let path = required_path(&input.path)?;
-    let encoding = input.encoding.unwrap_or(ContentEncoding::Text);
-    let bytes = match encoding {
-        ContentEncoding::Text => input.content.into_bytes(),
-        ContentEncoding::Base64 => base64ct::Base64::decode_vec(&input.content)
-            .map_err(|_| CallError::Invalid("invalid base64 content".into()))?,
-    };
-    if bytes.len() > MAX_CONTENT {
-        return invalid("decoded content exceeds 512 KiB");
-    }
-    let precondition = match input.expected_etag.as_deref() {
-        Some(value) => ("if-match", etag(value)?),
-        None => ("if-none-match", "*".into()),
-    };
-    let size = bytes.len();
-    let response = dav_call(
-        ctx,
-        Method::PUT,
-        path.as_str(),
-        vec![
-            precondition,
-            ("content-length", size.to_string()),
-            ("content-type", "application/octet-stream".into()),
-        ],
-        bytes,
-    )
-    .await?;
+async fn upload_call(
+    ctx: &Context,
+    method: Method,
+    raw_path: &str,
+    headers: Vec<(&str, String)>,
+    body: Vec<u8>,
+) -> Result<Response, CallError> {
+    let request = build_request(method, headers, body)?;
+    Ok(crate::dav::web_upload(ctx.app.clone(), ctx.user.clone(), ctx.origin.clone(), raw_path, request).await)
+}
+
+fn written_result(path: &SafePath, response: &Response) -> Result<Value, CallError> {
     let status = response.status();
     if status != StatusCode::CREATED && status != StatusCode::NO_CONTENT {
         return Err(status_error(status));
@@ -412,12 +474,119 @@ async fn put(ctx: &Context, input: PutInput) -> Result<Value, CallError> {
     let fileid = raw_fileid
         .strip_suffix("ocbeastbox")
         .and_then(|dec| dec.parse::<u64>().ok());
+    let size = response.extensions().get::<u64>().copied();
     Ok(json!({
         "path": path.as_str(),
         "created": status == StatusCode::CREATED,
         "size": size,
         "etag": raw_etag.trim_matches('"'),
         "fileId": fileid,
+    }))
+}
+
+async fn put(ctx: &Context, input: PutInput) -> Result<Value, CallError> {
+    let path = required_path(&input.path)?;
+    let bytes = decode_content(input.content, input.encoding)?;
+    let pre = precondition(input.expected_etag.as_deref())?;
+    let size = bytes.len();
+    let response = dav_call(
+        ctx,
+        Method::PUT,
+        path.as_str(),
+        vec![
+            pre,
+            ("content-length", size.to_string()),
+            ("content-type", "application/octet-stream".into()),
+        ],
+        bytes,
+    )
+    .await?;
+    written_result(&path, &response)
+}
+
+async fn upload_start(ctx: &Context, input: UploadStartInput) -> Result<Value, CallError> {
+    let token = crate::auth::random_hex::<16>().map_err(|_| status_error(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let id = format!("mcp-{token}");
+    let method = Method::from_bytes(b"MKCOL").map_err(|_| CallError::Invalid("invalid internal method".into()))?;
+    let mut headers = Vec::new();
+    if let Some(total) = input.total_size {
+        headers.push(("oc-total-length", total.to_string()));
+    }
+    let response = upload_call(ctx, method, &id, headers, Vec::new()).await?;
+    if response.status() != StatusCode::CREATED {
+        return Err(status_error(response.status()));
+    }
+    Ok(json!({
+        "uploadId": id,
+        "maxChunkBytes": MAX_PUT_CONTENT,
+        "maxParts": crate::fs::MAX_CHUNKS,
+    }))
+}
+
+async fn upload_chunk(ctx: &Context, input: UploadChunkInput) -> Result<Value, CallError> {
+    let id = upload_id(&input.upload_id)?;
+    if !(1..=crate::fs::MAX_CHUNKS).contains(&input.part) {
+        return invalid(format!("part must be between 1 and {}", crate::fs::MAX_CHUNKS));
+    }
+    let bytes = decode_content(input.content, input.encoding)?;
+    let size = bytes.len();
+    let response = upload_call(
+        ctx,
+        Method::PUT,
+        &format!("{id}/{}", input.part),
+        vec![
+            ("content-length", size.to_string()),
+            ("content-type", "application/octet-stream".into()),
+        ],
+        bytes,
+    )
+    .await?;
+    if response.status() != StatusCode::CREATED {
+        return Err(status_error(response.status()));
+    }
+    Ok(json!({
+        "uploadId": id,
+        "part": input.part,
+        "size": size,
+    }))
+}
+
+async fn upload_finish(ctx: &Context, input: UploadFinishInput) -> Result<Value, CallError> {
+    let id = upload_id(&input.upload_id)?;
+    let path = required_path(&input.path)?;
+    let pre = precondition(input.expected_etag.as_deref())?;
+    let mut headers = vec![
+        ("destination", crate::dav::href("/web/dav/", Some(path.as_str()), false)),
+        pre,
+        ("content-length", "0".into()),
+    ];
+    if let Some(total) = input.total_size {
+        headers.push(("oc-total-length", total.to_string()));
+    }
+    if let Some(sha1) = input.sha1.as_deref() {
+        headers.push(("oc-checksum", sha1_checksum(sha1)?));
+    }
+    let method = Method::from_bytes(b"MOVE").map_err(|_| CallError::Invalid("invalid internal method".into()))?;
+    let response = upload_call(ctx, method, &format!("{id}/.file"), headers, Vec::new()).await?;
+    written_result(&path, &response)
+}
+
+async fn upload_abort(ctx: &Context, input: UploadAbortInput) -> Result<Value, CallError> {
+    let id = upload_id(&input.upload_id)?;
+    let response = upload_call(
+        ctx,
+        Method::DELETE,
+        id,
+        vec![("content-length", "0".into())],
+        Vec::new(),
+    )
+    .await?;
+    if response.status() != StatusCode::NO_CONTENT {
+        return Err(status_error(response.status()));
+    }
+    Ok(json!({
+        "uploadId": id,
+        "aborted": true,
     }))
 }
 
@@ -493,6 +662,10 @@ pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<
         "files_stat" => stat(ctx, parse(arguments)?).await,
         "files_get" => get(ctx, parse(arguments)?).await,
         "files_put" => put(ctx, parse(arguments)?).await,
+        "files_upload_start" => upload_start(ctx, parse(arguments)?).await,
+        "files_upload_chunk" => upload_chunk(ctx, parse(arguments)?).await,
+        "files_upload_finish" => upload_finish(ctx, parse(arguments)?).await,
+        "files_upload_abort" => upload_abort(ctx, parse(arguments)?).await,
         "files_mkdir" => mkdir(ctx, parse(arguments)?).await,
         "files_move" => move_copy(ctx, parse(arguments)?, false).await,
         "files_copy" => move_copy(ctx, parse(arguments)?, true).await,
@@ -572,7 +745,7 @@ pub(crate) fn tool_list() -> Vec<Value> {
             "files_get",
             "Read a file byte range as UTF-8 text or base64. Text ranges must not split a UTF-8 codepoint. Maximum 512 KiB per call.",
             schema(
-                json!({"path": path.clone(), "offset": {"type": "integer", "minimum": 0, "default": 0}, "length": {"type": "integer", "minimum": 1, "maximum": MAX_CONTENT, "default": DEFAULT_GET}, "encoding": {"type": "string", "enum": ["text", "base64"], "default": "text"}}),
+                json!({"path": path.clone(), "offset": {"type": "integer", "minimum": 0, "default": 0}, "length": {"type": "integer", "minimum": 1, "maximum": MAX_GET_CONTENT, "default": DEFAULT_GET}, "encoding": {"type": "string", "enum": ["text", "base64"], "default": "text"}}),
                 &["path"],
             ),
             true,
@@ -580,13 +753,64 @@ pub(crate) fn tool_list() -> Vec<Value> {
         ),
         tool(
             "files_put",
-            "Create a text or base64 file up to 512 KiB. Without expectedEtag, creation fails if the path exists. With expectedEtag, atomically replace only that version. Confirm with the user first.",
+            "Create a text or base64 file up to 4 MiB. Use files_upload_start/chunk/finish for larger files. Without expectedEtag, creation fails if the path exists. With expectedEtag, atomically replace only that version. Confirm with the user first.",
             schema(
                 json!({"path": path.clone(), "content": {"type": "string"}, "encoding": {"type": "string", "enum": ["text", "base64"], "default": "text"}, "expectedEtag": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"}}),
                 &["path", "content"],
             ),
             false,
             true,
+        ),
+        tool(
+            "files_upload_start",
+            "Start a chunked upload for files larger than 4 MiB. Returns an uploadId valid for 24 hours; send numbered parts with files_upload_chunk and commit with files_upload_finish.",
+            schema(
+                json!({"totalSize": {"type": "integer", "minimum": 0, "description": "Optional total file size in bytes for early quota check"}}),
+                &[],
+            ),
+            false,
+            false,
+        ),
+        tool(
+            "files_upload_chunk",
+            "Upload one numbered chunk (1..=10000, up to 4 MiB decoded) of an in-progress chunked upload. Re-sending the same part overwrites it.",
+            schema(
+                json!({
+                    "uploadId": {"type": "string", "pattern": "^mcp-[0-9a-f]{32}$"},
+                    "part": {"type": "integer", "minimum": 1, "maximum": crate::fs::MAX_CHUNKS},
+                    "content": {"type": "string"},
+                    "encoding": {"type": "string", "enum": ["text", "base64"], "default": "text"}
+                }),
+                &["uploadId", "part", "content"],
+            ),
+            false,
+            false,
+        ),
+        tool(
+            "files_upload_finish",
+            "Assemble contiguous uploaded chunks (1..=N) atomically into path and remove the staging upload. Without expectedEtag, creation fails if path exists. With expectedEtag, atomically replace only that version. Confirm with the user first.",
+            schema(
+                json!({
+                    "uploadId": {"type": "string", "pattern": "^mcp-[0-9a-f]{32}$"},
+                    "path": path.clone(),
+                    "expectedEtag": {"type": "string", "pattern": "^[0-9a-fA-F]{32}$"},
+                    "totalSize": {"type": "integer", "minimum": 0, "description": "Optional expected total assembled size in bytes"},
+                    "sha1": {"type": "string", "pattern": "^[0-9a-fA-F]{40}$", "description": "Optional expected SHA-1 checksum of the full assembled file"}
+                }),
+                &["uploadId", "path"],
+            ),
+            false,
+            true,
+        ),
+        tool(
+            "files_upload_abort",
+            "Discard an in-progress chunked upload and free its staging space.",
+            schema(
+                json!({"uploadId": {"type": "string", "pattern": "^mcp-[0-9a-f]{32}$"}}),
+                &["uploadId"],
+            ),
+            false,
+            false,
         ),
         tool(
             "files_mkdir",
@@ -636,6 +860,10 @@ pub(crate) fn fuzz_inputs(data: &[u8]) {
     let _ = parse::<StatInput>(value.clone());
     let _ = parse::<GetInput>(value.clone());
     let _ = parse::<PutInput>(value.clone());
+    let _ = parse::<UploadStartInput>(value.clone());
+    let _ = parse::<UploadChunkInput>(value.clone());
+    let _ = parse::<UploadFinishInput>(value.clone());
+    let _ = parse::<UploadAbortInput>(value.clone());
     let _ = parse::<PathInput>(value.clone());
     let _ = parse::<MoveInput>(value.clone());
     let _ = parse::<DeleteInput>(value);
