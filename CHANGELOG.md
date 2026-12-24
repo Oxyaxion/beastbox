@@ -4,6 +4,20 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## 0.19.2 — 2026-12-24
+
+### Added
+- **Chunked file uploads in MCP** (`files_upload_start`, `files_upload_chunk`, `files_upload_finish`, `files_upload_abort`): allows AI agents to upload files larger than 4 MiB in numbered parts (`1..=10,000`, up to 4 MiB decoded per part, out-of-order and idempotent retries supported) by reusing Beastbox's `.beastbox-uploads/` WebDAV v2 staging, 24 h expiration, quota checks, `heavy_io` assembly cap, `expectedEtag` preconditions, optional `totalSize`/`sha1` verification, ETag journal and search index refresh. Server-generated `mcp-<32-hex>` upload identifiers stay isolated from WebDAV client uploads.
+
+### Changed
+- **Higher single-shot MCP write limit** (`mcp`): raised `files_put` decoded content limit from 512 KiB to **4 MiB** and `POST /mcp` JSON-RPC request body limit from 1 MiB to **6 MiB** (`files_get` remains capped at 512 KiB per ranged read). Large bodies (> 256 KiB) are bounded to 2 concurrent requests via a dedicated `mcp_large` semaphore (`503` with `Retry-After: 5` beyond), raw request buffers are dropped before tool dispatch, and oversized `Content-Length` headers fail fast with `413`.
+
+### Fixed
+- **Missing chunked upload assembly status** (`dav::upload`): `MOVE <id>/.file` on a nonexistent upload folder now returns `404 Not Found` instead of `409 Conflict` (which remains reserved for a missing destination parent folder).
+
+### Tests
+- Added MCP boundary, concurrency and streaming tests (`mcp::tests::large_body_limits_and_concurrency`), end-to-end chunked upload, precondition, SHA-1, abort, read-only, quota and cross-user/cross-tenant isolation tests (`mcp::tests::chunked_upload_end_to_end_edges_and_isolation`), and a new MCP fuzz corpus seed (`fuzz/corpus/mcp/seed-upload.json`).
+
 ## 0.19.1 — 2026-12-23
 
 ### Fixed
