@@ -1313,6 +1313,10 @@ async fn mutation_boundaries_and_edge_guards() {
 
 #[tokio::test(start_paused = true)]
 async fn large_body_limits_and_concurrency() {
+    assert_eq!(SMALL_BODY, 262_144);
+    assert_eq!(MAX_BODY, 6_291_456);
+    assert_eq!(MAX_GET_CONTENT, 524_288);
+    assert_eq!(MAX_PUT_CONTENT, 4_194_304);
     let e = mcp_env();
     let authorization = auth(&e, "alpha");
     let padded_ping = |len: usize| {
@@ -1573,6 +1577,24 @@ async fn chunked_upload_end_to_end_edges_and_isolation() {
         ),
         409
     );
+    // A non-directory entry under .beastbox-uploads yields ENOTDIR (409), not 404.
+    let not_dir_id = format!("mcp-{}", "1".repeat(32));
+    let not_dir_path = e.a_root.path().join("alice/.beastbox-uploads").join(&not_dir_id);
+    std::fs::write(&not_dir_path, b"not-a-dir").unwrap();
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &alpha,
+                "files_upload_finish",
+                json!({"uploadId": not_dir_id, "path": "large.bin"}),
+            )
+            .await,
+        ),
+        409
+    );
+    std::fs::remove_file(&not_dir_path).unwrap();
     assert!(!e.a_root.path().join("alice/large.bin").exists());
 
     // Another user (bob in alpha) and another tenant (alice in beta) cannot touch Alice's upload.
