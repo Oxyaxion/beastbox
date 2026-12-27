@@ -157,6 +157,20 @@ struct DeleteInput {
     expected_etag: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetTagsInput {
+    path: String,
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetFavoriteInput {
+    path: String,
+    favorite: bool,
+}
+
 fn path(raw: &str, root: bool) -> Result<Option<SafePath>, CallError> {
     let trimmed = raw.trim_matches('/');
     if trimmed.is_empty() {
@@ -703,6 +717,82 @@ async fn delete(ctx: &Context, input: DeleteInput) -> Result<Value, CallError> {
     Ok(json!({"path": path.as_str(), "deleted": true, "trashed": true}))
 }
 
+async fn set_tags(ctx: &Context, input: SetTagsInput) -> Result<Value, CallError> {
+    let path = required_path(&input.path)?;
+    if !ctx.user.allows_write(Some(&path)) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
+    if input.tags.len() > crate::fs::MAX_TAGS * 2 {
+        return invalid(format!("at most {} tags per item", crate::fs::MAX_TAGS));
+    }
+    let mut normalized = Vec::with_capacity(input.tags.len().min(crate::fs::MAX_TAGS));
+    for raw in &input.tags {
+        let Some(tag) = crate::fs::normalize_tag(raw) else {
+            return invalid(format!(
+                "each tag must be 1 to {} letters, digits, spaces, - or _",
+                crate::fs::MAX_TAG_LEN
+            ));
+        };
+        if !normalized.contains(&tag) {
+            if normalized.len() >= crate::fs::MAX_TAGS {
+                return invalid(format!("at most {} tags per item", crate::fs::MAX_TAGS));
+            }
+            normalized.push(tag);
+        }
+    }
+    if let Err(r) = crate::dav::write::writable_tenant(&ctx.app, ctx.user.tenant()).await {
+        return Err(status_error(r.status()));
+    }
+    let user = ctx.user.clone();
+    let p = path.clone();
+    let tags_out = normalized.clone();
+    let meta = run_blocking(move || {
+        let _write = user.tenant().write_lock(user.user())?;
+        let root = user.root()?;
+        let meta = root.meta(Some(&p))?;
+        root.set_tags(Some(&p), &normalized)?;
+        user.tenant()
+            .index()
+            .refresh(user.user(), &root, &[p.split_parent().0.as_ref()]);
+        Ok(meta)
+    })
+    .await?;
+    Ok(json!({
+        "path": path.as_str(),
+        "tags": tags_out,
+        "etag": crate::etag::of(&meta),
+    }))
+}
+
+async fn set_favorite(ctx: &Context, input: SetFavoriteInput) -> Result<Value, CallError> {
+    let path = required_path(&input.path)?;
+    if !ctx.user.allows_write(Some(&path)) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
+    if let Err(r) = crate::dav::write::writable_tenant(&ctx.app, ctx.user.tenant()).await {
+        return Err(status_error(r.status()));
+    }
+    let user = ctx.user.clone();
+    let p = path.clone();
+    let fav = input.favorite;
+    let meta = run_blocking(move || {
+        let _write = user.tenant().write_lock(user.user())?;
+        let root = user.root()?;
+        let meta = root.meta(Some(&p))?;
+        root.set_favorite(Some(&p), fav)?;
+        user.tenant()
+            .index()
+            .refresh(user.user(), &root, &[p.split_parent().0.as_ref()]);
+        Ok(meta)
+    })
+    .await?;
+    Ok(json!({
+        "path": path.as_str(),
+        "favorite": fav,
+        "etag": crate::etag::of(&meta),
+    }))
+}
+
 pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, CallError> {
     let is_write = matches!(
         name,
@@ -715,6 +805,8 @@ pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<
             | "files_move"
             | "files_copy"
             | "files_delete"
+            | "files_set_tags"
+            | "files_set_favorite"
     );
     if is_write && ctx.user.is_read_only() {
         return Err(status_error(StatusCode::FORBIDDEN));
@@ -733,6 +825,8 @@ pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<
         "files_move" => move_copy(ctx, parse(arguments)?, false).await,
         "files_copy" => move_copy(ctx, parse(arguments)?, true).await,
         "files_delete" => delete(ctx, parse(arguments)?).await,
+        "files_set_tags" => set_tags(ctx, parse(arguments)?).await,
+        "files_set_favorite" => set_favorite(ctx, parse(arguments)?).await,
         _ => invalid("unknown tool"),
     }
 }
@@ -917,6 +1011,33 @@ pub(crate) fn tool_list(read_only: bool) -> Vec<Value> {
             false,
             true,
         ),
+        tool(
+            "files_set_tags",
+            "Replace the normalized tags on a file or directory (at most 20 tags, 1 to 32 letters, digits, spaces, - or _). Pass an empty list to clear all tags.",
+            schema(
+                json!({
+                    "path": path.clone(),
+                    "tags": {
+                        "type": "array",
+                        "maxItems": crate::fs::MAX_TAGS,
+                        "items": {"type": "string", "minLength": 1, "maxLength": crate::fs::MAX_TAG_LEN}
+                    }
+                }),
+                &["path", "tags"],
+            ),
+            false,
+            false,
+        ),
+        tool(
+            "files_set_favorite",
+            "Set or clear the favorite flag on a file or directory.",
+            schema(
+                json!({"path": path, "favorite": {"type": "boolean"}}),
+                &["path", "favorite"],
+            ),
+            false,
+            false,
+        ),
     ]);
     tools
 }
@@ -935,5 +1056,7 @@ pub(crate) fn fuzz_inputs(data: &[u8]) {
     let _ = parse::<UploadAbortInput>(value.clone());
     let _ = parse::<PathInput>(value.clone());
     let _ = parse::<MoveInput>(value.clone());
-    let _ = parse::<DeleteInput>(value);
+    let _ = parse::<DeleteInput>(value.clone());
+    let _ = parse::<SetTagsInput>(value.clone());
+    let _ = parse::<SetFavoriteInput>(value);
 }

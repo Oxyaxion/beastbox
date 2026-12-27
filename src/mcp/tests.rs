@@ -321,7 +321,7 @@ async fn protocol_discovery_and_transport_refusals() {
     )
     .await;
     let tools = discovered["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 15);
     assert!(tools.iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
     let search = tools.iter().find(|t| t["name"] == "files_search").unwrap();
     let query_desc = search["inputSchema"]["properties"]["query"]["description"]
@@ -917,7 +917,7 @@ async fn protocol_edge_cases() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
     )
     .await;
-    assert_eq!(without_params["result"]["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(without_params["result"]["tools"].as_array().unwrap().len(), 15);
     let (status, _) = rpc(
         &e,
         A.1,
@@ -1938,8 +1938,8 @@ async fn restricted_tokens_mcp_profiles_and_isolation() {
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(names(rpc(&e, A.1, &full, list_req.clone()).await.1).len(), 13);
-    assert_eq!(names(rpc(&e, A.1, &scoped, list_req.clone()).await.1).len(), 13);
+    assert_eq!(names(rpc(&e, A.1, &full, list_req.clone()).await.1).len(), 15);
+    assert_eq!(names(rpc(&e, A.1, &scoped, list_req.clone()).await.1).len(), 15);
     let expected_ro = vec!["files_search", "files_list", "files_stat", "files_get"];
     assert_eq!(names(rpc(&e, A.1, &ro, list_req.clone()).await.1), expected_ro);
     assert_eq!(names(rpc(&e, A.1, &scoped_ro, list_req).await.1), expected_ro);
@@ -2355,6 +2355,292 @@ async fn restricted_tokens_mcp_profiles_and_isolation() {
     assert_eq!(
         error_status(&tool(&e, B.1, &beta_scoped, "files_get", json!({"path": "mcp/a.txt"})).await),
         404
+    );
+}
+
+#[tokio::test]
+async fn tags_and_favorites_tools() {
+    let e = mcp_env();
+    let full = auth(&e, "alpha");
+    create(&e, &full, "note.md", "hello").await;
+    succeeded(&mkdir(&e, &full, "docs").await);
+    succeeded(&mkdir(&e, &full, "mcp").await);
+    create(&e, &full, "mcp/a.txt", "scoped").await;
+
+    // 1. Set, normalize, deduplicate tags on a file and a folder; search index updates immediately.
+    let res = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_set_tags",
+            json!({"path": "note.md", "tags": ["  Projet-A ", "projet-a", "Été  2026"]}),
+        )
+        .await,
+    );
+    assert_eq!(res["path"], "note.md");
+    assert_eq!(res["tags"], json!(["projet-a", "été 2026"]));
+    assert!(res["etag"].as_str().is_some_and(|s| s.len() == 32));
+
+    let st = succeeded(&tool(&e, A.1, &full, "files_stat", json!({"path": "note.md"})).await);
+    assert_eq!(st["tags"], json!(["projet-a", "été 2026"]));
+    let found = succeeded(&tool(&e, A.1, &full, "files_search", json!({"query": "tag:projet-a"})).await);
+    assert_eq!(found["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(found["hits"][0]["path"], "note.md");
+
+    let dir_tags = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_set_tags",
+            json!({"path": "docs", "tags": ["work"]}),
+        )
+        .await,
+    );
+    assert_eq!(dir_tags["tags"], json!(["work"]));
+
+    // Clear tags with empty list.
+    let cleared = succeeded(&tool(&e, A.1, &full, "files_set_tags", json!({"path": "note.md", "tags": []})).await);
+    assert_eq!(cleared["tags"], json!([]));
+    let after_clear = succeeded(&tool(&e, A.1, &full, "files_search", json!({"query": "tag:projet-a"})).await);
+    assert!(after_clear["hits"].as_array().unwrap().is_empty());
+
+    // 2. Validation and missing path errors.
+    for bad in [
+        json!({"path": "note.md", "tags": ["bad/tag"]}),
+        json!({"path": "note.md", "tags": ["   "]}),
+        json!({"path": "note.md", "tags": ["a".repeat(33)]}),
+        json!({"path": "note.md", "tags": (0..21).map(|i| format!("t{i}")).collect::<Vec<_>>()}),
+        json!({"path": "", "tags": ["ok"]}),
+    ] {
+        let r = tool(&e, A.1, &full, "files_set_tags", bad).await;
+        assert_eq!(r["error"]["code"], -32602, "{r}");
+    }
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &full,
+                "files_set_tags",
+                json!({"path": "missing.txt", "tags": ["ok"]})
+            )
+            .await
+        ),
+        404
+    );
+
+    // 3. Set and clear favorite; search index updates immediately.
+    let fav_on = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_set_favorite",
+            json!({"path": "note.md", "favorite": true}),
+        )
+        .await,
+    );
+    assert_eq!(fav_on["favorite"], true);
+    let fav_hits = succeeded(&tool(&e, A.1, &full, "files_search", json!({"query": "is:fav"})).await);
+    assert_eq!(fav_hits["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(fav_hits["hits"][0]["path"], "note.md");
+
+    let fav_off = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_set_favorite",
+            json!({"path": "note.md", "favorite": false}),
+        )
+        .await,
+    );
+    assert_eq!(fav_off["favorite"], false);
+    let fav_empty = succeeded(&tool(&e, A.1, &full, "files_search", json!({"query": "is:fav"})).await);
+    assert!(fav_empty["hits"].as_array().unwrap().is_empty());
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &full,
+                "files_set_favorite",
+                json!({"path": "missing.txt", "favorite": true})
+            )
+            .await
+        ),
+        404
+    );
+    assert_eq!(
+        tool(
+            &e,
+            A.1,
+            &full,
+            "files_set_favorite",
+            json!({"path": "", "favorite": true})
+        )
+        .await["error"]["code"],
+        -32602
+    );
+
+    // 4. Restricted tokens: read-only refused; scoped allowed inside scope, refused on root & outside.
+    let t_alpha = e.state.registry.by_name("alpha").unwrap();
+    let ro = format!(
+        "Bearer {}",
+        crate::auth::new_app_password_with_access(
+            &e.state.db,
+            &t_alpha,
+            "alice",
+            "ro-meta",
+            &crate::auth::TokenAccess::new(true, Vec::new()),
+        )
+        .unwrap()
+    );
+    let scoped = format!(
+        "Bearer {}",
+        crate::auth::new_app_password_with_access(
+            &e.state.db,
+            &t_alpha,
+            "alice",
+            "sc-meta",
+            &crate::auth::TokenAccess::new(false, vec![crate::fs::SafePath::new("mcp").unwrap()]),
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &ro,
+                "files_set_tags",
+                json!({"path": "note.md", "tags": ["x"]})
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &ro,
+                "files_set_favorite",
+                json!({"path": "note.md", "favorite": true})
+            )
+            .await
+        ),
+        403
+    );
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &scoped,
+            "files_set_tags",
+            json!({"path": "mcp/a.txt", "tags": ["ok"]}),
+        )
+        .await,
+    );
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &scoped,
+            "files_set_favorite",
+            json!({"path": "mcp/a.txt", "favorite": true}),
+        )
+        .await,
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_set_tags",
+                json!({"path": "mcp", "tags": ["x"]})
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_set_favorite",
+                json!({"path": "mcp", "favorite": true})
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_set_tags",
+                json!({"path": "note.md", "tags": ["x"]})
+            )
+            .await
+        ),
+        403
+    );
+
+    // 5. Server read_only mode refuses metadata writes with 503 and mutates nothing.
+    let ro_srv = env_with(Settings {
+        mcp: vec![("alpha".into(), true)],
+        read_only: true,
+        ..Settings::default()
+    });
+    let ro_srv_auth = auth(&ro_srv, "alpha");
+    let root = ro_srv
+        .state
+        .registry
+        .by_name("alpha")
+        .unwrap()
+        .data_root()
+        .open_subdir(&crate::fs::SafePath::new("alice").unwrap())
+        .unwrap();
+    root.atomic_write(&crate::fs::SafePath::new("x.txt").unwrap(), &mut &b"hi"[..])
+        .unwrap();
+    assert_eq!(
+        error_status(
+            &tool(
+                &ro_srv,
+                A.1,
+                &ro_srv_auth,
+                "files_set_tags",
+                json!({"path": "x.txt", "tags": ["t"]})
+            )
+            .await
+        ),
+        503
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &ro_srv,
+                A.1,
+                &ro_srv_auth,
+                "files_set_favorite",
+                json!({"path": "x.txt", "favorite": true})
+            )
+            .await
+        ),
+        503
+    );
+    assert_eq!(
+        root.labels(Some(&crate::fs::SafePath::new("x.txt").unwrap())).unwrap(),
+        (vec![], false)
     );
 }
 
