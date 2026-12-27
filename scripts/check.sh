@@ -170,7 +170,7 @@ if [ "$long" = "--long" ]; then
         unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
         accounts_model hiding_removes_exactly_the_hidden type_order_is_total favorite_order_is_total looks_text_holds \
         move_takes_the_first_free_name other_site_rule notes_sanitizers_never_escape_or_panic \
-        arbitrary_parser_input_never_panics
+        arbitrary_parser_input_never_panics token_access_rules_hold
     step "fuzz: http 10 minutes on 3 workers, the others 60 s each"
     # The whole HTTP surface is slow per input (router, SQLite, disk): 10 minutes on 3 workers (TESTING.md); the
     # parsers 60 s each. -jobs/-workers, not -fork (it hangs on FreeBSD); the workers write fuzz-N.log.

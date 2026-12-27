@@ -117,7 +117,16 @@ same root, same checks as a URL path (reserved names refused). Read-only (`read_
 `oc:favorite` only).
 
 **Authentication**: WebDAV, OCS and MCP accept only app passwords (256 bits, HMAC-SHA-256 digest with the tenant key and the tenant
-name, never stored in clear). An MCP app password has the same account-wide reach as WebDAV; use a dedicated revocable token. The human password is refused there without any argon2 computation. Argon2id runs (under a
+name, never stored in clear). Each app password may optionally be restricted at creation time (`/web/account`) to **read-only**
+(`read_only = 1`) and/or a single canonical folder prefix (`scope`, validated `SafePath`, NFC; malformed stored values fail closed).
+Restrictions are carried on `UserCtx` and enforced uniformly across all app-password surfaces: WebDAV files (no writes when read-only,
+no access outside `scope` or modification of the `scope` folder itself, narrowed `Allow` / `oc:permissions` / `ocs:share-permissions`),
+chunked uploads (`403` when read-only; `.beastbox-uploads/<id>/` tagged with `beastbox.scope` xattr to isolate staging across scopes),
+WebDAV `SEARCH` (forced under `scope`), WebDAV trashbin (`403` when scoped; `PROPFIND`-only when read-only), thumbnails (`/index.php/core/preview`
+bounded to `scope`), OCS shares (bare HTTP `403` on writes when restricted and on all methods when scoped), OCS capabilities (`notes_path`
+omitted when uncovered), Nextcloud Notes (`403` when uncovered or read-only writes; `PUT /settings` `403` when restricted), and MCP
+(`initialize` instructions advertise restrictions, `tools/list` omits write tools when read-only, `tools/call` enforces `403` across all tools).
+Use a dedicated revocable token per agent or tool. The human password is refused there without any argon2 computation. Argon2id runs (under a
 bounded semaphore, 2 permits) only on human-password verification and hashing paths: `/login`, `/web/welcome`, `/activate`,
 re-authentication (`web::guard::reproof` for Login Flow, QR, app passwords, 2FA changes), password change, and password-protected
 share links (nonexistent accounts use the same cost via a dummy digest).
@@ -163,7 +172,7 @@ it, every request counts against the proxy's IP); with upstream HTTP/1.1 keep-al
 | `<state_dir>/keys/<tenant>.key` | read, created 0600 if missing | tenant HMAC key (32 bytes) |
 | `<state_dir>/keys/<tenant>.links.key` | read, created 0600 if missing | public link tokens and their password cookies (renewable alone) |
 | `<data_root>/` of each tenant | read + probe xattr (`beastbox.probe`, set then removed at startup) | must be local ZFS/UFS |
-| `<data_root>/<user>/.beastbox-tmp/`, `.trash/`, `.beastbox-uploads/` | created; `.beastbox-tmp` emptied at startup; uploads abandoned > 24 h deleted when a new one is created | reserved names, refused by `SafePath` |
+| `<data_root>/<user>/.beastbox-tmp/`, `.trash/`, `.beastbox-uploads/` | created; `.beastbox-tmp` emptied at startup; uploads abandoned > 24 h deleted when a new one is created; scoped uploads tagged with xattr `beastbox.scope` | reserved names, refused by `SafePath` |
 | `<data_root>/<user>/.beastbox-manifest` | written by `beastbox manifest` (atomic, 0600); read by `rescan` (≤ 1 GiB, versioned header required, invalid line ignored, paths validated by `SafePath`, tags and `trash.*` bounded as a write bounds them, only sets xattrs on existing items, and the time of a file whose content it rereads and finds identical by SHA-1); **fuzzed** (`fuzz/fuzz_targets/manifest.rs`) | reserved name, refused by `SafePath`, hidden from listings |
 | `<state_dir>/journal/<tenant>.log` | append + `fsync` before each write, replayed then emptied at startup; `flock` lock (single instance) | ETag propagation intents |
 | `<data_root>/<user>/**` | read and write (regular files and folders only; links and FIFOs ignored); xattrs `beastbox.id`, `beastbox.etag`, `beastbox.cksum.sha1`, `beastbox.trash.*` | `beastbox verify`: read-only; `beastbox rescan`: sets identities and ETags |
