@@ -27,6 +27,8 @@ const THUMB_CONCURRENCY: usize = 2;
 const HEAVY_IO_CONCURRENCY: usize = 2;
 /// Large MCP JSON-RPC bodies buffered at the same time (> `mcp::SMALL_BODY`, up to `mcp::MAX_BODY`).
 const MCP_LARGE_CONCURRENCY: usize = 2;
+/// Concurrent MCP `files_grep` content scans (disk I/O bounded).
+const MCP_GREP_CONCURRENCY: usize = 2;
 /// Buffered bodies (PROPFIND, forms): small by construction. File transfers are streamed.
 const BODY_LIMIT: usize = 64 * 1024;
 
@@ -38,6 +40,7 @@ pub struct App {
     pub thumbs: Semaphore,
     pub heavy_io: Arc<Semaphore>,
     pub mcp_large: Arc<Semaphore>,
+    pub mcp_grep: Arc<Semaphore>,
     pub drop_slots: crate::web::share::DropSlots,
     pub dummy_hash: String,
     pub settings: Settings,
@@ -111,6 +114,7 @@ impl App {
             thumbs: Semaphore::new(THUMB_CONCURRENCY),
             heavy_io: Arc::new(Semaphore::new(HEAVY_IO_CONCURRENCY)),
             mcp_large: Arc::new(Semaphore::new(MCP_LARGE_CONCURRENCY)),
+            mcp_grep: Arc::new(Semaphore::new(MCP_GREP_CONCURRENCY)),
             drop_slots: Default::default(),
             dummy_hash: auth::dummy_hash()?,
             settings,

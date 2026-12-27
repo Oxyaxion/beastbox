@@ -112,6 +112,10 @@ pub struct Query {
     /// Only the entry with this `oc:fileid`.
     /// shortcut: a full scan of the user's index per lookup (a few ms at 1 M entries); add a map if it shows up in the metrics.
     pub fileid: Option<u64>,
+    /// Override the result cap (default `LIMIT` = 200; clamped to `1..=1000`).
+    pub max_hits: Option<usize>,
+    /// Keep only entries with `size <= max_size` (used by bounded content grep so oversized files never evict smaller ones).
+    pub max_size: Option<u64>,
 }
 
 /// Filter on file names.
@@ -196,6 +200,7 @@ impl Query {
             && self.before.is_none_or(|b| e.mtime < b)
             && (!self.dirs_only || e.dir != NONE)
             && self.files_named.is_none_or(|f| e.dir == NONE && f(&e.name))
+            && self.max_size.is_none_or(|m| e.size <= m)
             && self.tags.iter().all(|t| e.tags.iter().any(|x| folded_eq(x, t)));
         if !pass {
             return None;
@@ -293,6 +298,26 @@ fn glob(p: &str, n: &str) -> bool {
         }
     }
     p.get(i..).is_some_and(|rest| rest.iter().all(|&c| c == '*'))
+}
+
+/// Parses an explicit filename glob (folded, `**` merged, at most `GLOB_MAX` chars, no path separators).
+pub fn parse_glob(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    let mut g = String::new();
+    for c in fold(trimmed).chars() {
+        if !(c == '*' && g.ends_with('*')) {
+            g.push(c);
+        }
+    }
+    (!g.is_empty() && g.chars().count() <= GLOB_MAX).then_some(g)
+}
+
+/// Tests whether a filename matches a glob previously returned by `parse_glob`.
+pub fn matches_glob(pattern: &str, name: &str) -> bool {
+    glob(pattern, &fold(name))
 }
 
 /// `Query::files_named` filter that keeps every file (and no folder).
@@ -763,7 +788,8 @@ impl UserIndex {
             }
             stack.push((top, init_anc));
         }
-        let mut heap = std::collections::BinaryHeap::with_capacity(LIMIT + 1);
+        let cap = q.max_hits.unwrap_or(LIMIT).clamp(1, 1_000);
+        let mut heap = std::collections::BinaryHeap::with_capacity(cap + 1);
         let mut more = false;
         while let Some((s, anc)) = stack.pop() {
             let Some(d) = self.dir(s).filter(|d| d.live) else {
@@ -776,7 +802,7 @@ impl UserIndex {
                         s as usize,
                         i,
                     )));
-                    if heap.len() > LIMIT {
+                    if heap.len() > cap {
                         heap.pop();
                         more = true;
                     }
@@ -1800,5 +1826,63 @@ mod tests {
         assert!(ix.slot("alice").last.load(Ordering::Relaxed) >= 1);
         ix.sweep(Duration::from_secs(1));
         assert_eq!(ix.entries(), 3);
+    }
+
+    #[test]
+    fn glob_helpers_and_query_bounds() {
+        // Explicit glob helper accepts wildcards and plain names (folded, bounded length).
+        assert_eq!(parse_glob("*.MD").as_deref(), Some("*.md"));
+        assert_eq!(parse_glob("notes**?.txt").as_deref(), Some("notes*?.txt"));
+        assert_eq!(parse_glob("README").as_deref(), Some("readme"));
+        assert!(parse_glob("").is_none());
+        assert!(parse_glob("   ").is_none());
+        assert!(parse_glob("a/b.md").is_none());
+        assert!(parse_glob(&"a".repeat(GLOB_MAX + 1)).is_none());
+
+        let pat = parse_glob("*.md").unwrap();
+        assert!(matches_glob(&pat, "Été.MD"));
+        assert!(!matches_glob(&pat, "notes.txt"));
+
+        // `max_hits` allows returning > LIMIT entries (up to 1000) and `max_size` excludes oversized files
+        // before the cap so smaller files are never evicted.
+        let (_t, root) = tree();
+        for i in 0..210 {
+            root.atomic_write(&sp(&format!("s{i:03}.txt")), &mut &b"hi"[..])
+                .unwrap();
+        }
+        let big = vec![b'x'; 200];
+        root.atomic_write(&sp("big.txt"), &mut big.as_slice()).unwrap();
+        let ix = Indexes::default();
+        let found = ix
+            .search(
+                "alice",
+                &root,
+                &Query {
+                    files_named: Some(any_file),
+                    max_hits: Some(250),
+                    max_size: Some(10),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(found.hits.len(), 210);
+        assert!(!found.more);
+        assert!(found.hits.iter().all(|h| h.name != "big.txt"));
+
+        // Smaller max_hits caps cleanly and sets `more`.
+        let capped = ix
+            .search(
+                "alice",
+                &root,
+                &Query {
+                    files_named: Some(any_file),
+                    max_hits: Some(50),
+                    max_size: Some(10),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(capped.hits.len(), 50);
+        assert!(capped.more);
     }
 }
