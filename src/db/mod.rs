@@ -196,6 +196,11 @@ CREATE INDEX session_by_user ON session(tenant_id, user_id);
 ",
     // Nextcloud Notes API v1: per-user notes folder inside the user's dataset (default "Notes").
     "ALTER TABLE user ADD COLUMN notes_path TEXT NOT NULL DEFAULT 'Notes';",
+    // Per-token access restrictions: read-only flag and optional canonical folder scope (NULL = whole account).
+    "
+ALTER TABLE app_token ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0 CHECK (read_only IN (0, 1));
+ALTER TABLE app_token ADD COLUMN scope TEXT;
+",
 ];
 
 /// Precision of an app password's last use (seconds).
@@ -239,8 +244,8 @@ const Q_USER_NOTES_PATH_SET: &str =
 const Q_USER_LIST: &str =
     "SELECT user_id, role, active, totp_secret IS NOT NULL FROM user WHERE tenant_id = ?1 ORDER BY user_id LIMIT ?2";
 const Q_USER_HASH: &str = "SELECT password_hash FROM user WHERE tenant_id = ?1 AND user_id = ?2 AND active = 1";
-const Q_TOKEN_ADD: &str =
-    "INSERT INTO app_token (tenant_id, token_id, user_id, mac, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const Q_TOKEN_ADD: &str = "INSERT INTO app_token (tenant_id, token_id, user_id, mac, label, created_at, read_only, scope) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 const Q_TOKEN_ADD_PENDING: &str = "INSERT INTO app_token (tenant_id, token_id, user_id, mac, label, created_at, expires_at) \
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
 // `expires_at` is only set on a password waiting for its first use (QR code): used once, it no longer expires.
@@ -250,13 +255,14 @@ const Q_TOKEN_EXPIRED_DEL: &str =
     "DELETE FROM app_token WHERE tenant_id = ?1 AND expires_at IS NOT NULL AND expires_at <= ?2";
 const Q_TOKEN_KEEP: &str =
     "UPDATE app_token SET expires_at = NULL, last_used_at = ?3 WHERE tenant_id = ?1 AND mac = ?2";
-const Q_TOKEN_USER: &str = "SELECT t.user_id, t.last_used_at, t.expires_at FROM app_token t JOIN user u ON u.tenant_id = t.tenant_id AND u.user_id = t.user_id \
+const Q_TOKEN_USER: &str = "SELECT t.user_id, t.last_used_at, t.expires_at, t.read_only, t.scope \
+     FROM app_token t JOIN user u ON u.tenant_id = t.tenant_id AND u.user_id = t.user_id \
      WHERE t.tenant_id = ?1 AND t.mac = ?2 AND u.active = 1 AND (t.expires_at IS NULL OR t.expires_at > ?3)";
 const Q_USER_SET_HASH: &str =
     "UPDATE user SET password_hash = ?3, must_change = ?4 WHERE tenant_id = ?1 AND user_id = ?2";
 const Q_USER_MUST_CHANGE: &str = "SELECT must_change FROM user WHERE tenant_id = ?1 AND user_id = ?2 AND active = 1";
 const Q_USER_SET_ACTIVE: &str = "UPDATE user SET active = ?3 WHERE tenant_id = ?1 AND user_id = ?2";
-const Q_TOKEN_LIST: &str = "SELECT token_id, label, created_at, last_used_at, expires_at FROM app_token \
+const Q_TOKEN_LIST: &str = "SELECT token_id, label, created_at, last_used_at, expires_at, read_only, scope FROM app_token \
      WHERE tenant_id = ?1 AND user_id = ?2 AND (expires_at IS NULL OR expires_at > ?3) ORDER BY created_at DESC LIMIT 200";
 const Q_TOKEN_SEEN: &str = "UPDATE app_token SET last_used_at = ?3 WHERE tenant_id = ?1 AND mac = ?2";
 const Q_TOKEN_DEL: &str = "DELETE FROM app_token WHERE tenant_id = ?1 AND user_id = ?2 AND token_id = ?3";
@@ -416,6 +422,16 @@ pub struct TokenRow {
     pub last_used_at: Option<i64>,
     /// Waiting for its first use (QR code): gone at this time if unused.
     pub expires_at: Option<i64>,
+    pub read_only: bool,
+    pub scope: Option<String>,
+}
+
+/// Active account and access restrictions resolved from an app password digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenAuth {
+    pub user_id: String,
+    pub read_only: bool,
+    pub scope: Option<String>,
 }
 
 /// Share link (§8). The public token is not stored: it is derived from `share_id` and the tenant key.
@@ -1051,9 +1067,30 @@ impl Db {
     }
 
     /// Records an app password (only its HMAC digest is stored).
-    pub fn token_add(&self, t: &TenantCtx, token_id: &str, user: &str, mac: &[u8; 32], label: &str) -> Result<()> {
-        self.conn()?
-            .execute(Q_TOKEN_ADD, params![t.name(), token_id, user, &mac[..], label, now()])?;
+    #[allow(clippy::too_many_arguments)]
+    pub fn token_add(
+        &self,
+        t: &TenantCtx,
+        token_id: &str,
+        user: &str,
+        mac: &[u8; 32],
+        label: &str,
+        read_only: bool,
+        scope: Option<&str>,
+    ) -> Result<()> {
+        self.conn()?.execute(
+            Q_TOKEN_ADD,
+            params![
+                t.name(),
+                token_id,
+                user,
+                &mac[..],
+                label,
+                now(),
+                i64::from(read_only),
+                scope
+            ],
+        )?;
         Ok(())
     }
 
@@ -1090,6 +1127,8 @@ impl Db {
                 created_at: r.get(2)?,
                 last_used_at: r.get(3)?,
                 expires_at: r.get(4)?,
+                read_only: r.get::<_, i64>(5)? != 0,
+                scope: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1508,25 +1547,33 @@ impl Db {
 
     /// Owner (active account) of the token with digest `mac` if it is valid; records its last use, at most
     /// one write per hour and per token (a WebDAV request must not cost a database write).
-    pub fn token_user(&self, t: &TenantCtx, mac: &[u8; 32]) -> Result<Option<String>> {
+    pub fn token_user(&self, t: &TenantCtx, mac: &[u8; 32]) -> Result<Option<TokenAuth>> {
         use rusqlite::OptionalExtension;
         let conn = self.conn()?;
         let now = now();
         let mut st = conn.prepare_cached(Q_TOKEN_USER)?;
-        let row: Option<(String, Option<i64>, Option<i64>)> = st
+        let row = st
             .query_row(params![t.name(), &mac[..], now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((
+                    TokenAuth {
+                        user_id: r.get(0)?,
+                        read_only: r.get::<_, i64>(3)? != 0,
+                        scope: r.get(4)?,
+                    },
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
             })
             .optional()?;
         drop(st);
-        let Some((user, seen, expires)) = row else {
+        let Some((auth, seen, expires)) = row else {
             return Ok(None);
         };
         // First use of a password waiting for it (QR code): it is kept from now on.
         if expires.is_some() {
             conn.prepare_cached(Q_TOKEN_KEEP)?
                 .execute(params![t.name(), &mac[..], now])?;
-            return Ok(Some(user));
+            return Ok(Some(auth));
         }
         if seen.is_none_or(|s| now - s >= TOKEN_SEEN_EVERY)
             && let Err(e) = conn
@@ -1535,7 +1582,7 @@ impl Db {
         {
             tracing::warn!(tenant = t.name(), "token last use not recorded: {e}");
         }
-        Ok(Some(user))
+        Ok(Some(auth))
     }
 }
 
@@ -1690,16 +1737,61 @@ mod tests {
         db.sync_tenants(reg.all()).unwrap();
         let a = reg.by_name("alpha").unwrap();
         db.user_add(&a, "alice", "h", false).unwrap();
-        db.token_add(&a, "t", "alice", &[7; 32], "l").unwrap();
+        db.token_add(&a, "t", "alice", &[7; 32], "l", false, None).unwrap();
         // Last use `ago` seconds ago, then a use: is it written again?
         let rewritten = |ago: i64| {
             let was = now() - ago;
             db.exec_for_test(&format!("UPDATE app_token SET last_used_at = {was}"));
-            assert_eq!(db.token_user(&a, &[7; 32]).unwrap().as_deref(), Some("alice"));
+            assert_eq!(
+                db.token_user(&a, &[7; 32]).unwrap().map(|t| t.user_id).as_deref(),
+                Some("alice")
+            );
             db.token_list(&a, "alice").unwrap()[0].last_used_at != Some(was)
         };
         assert!(!rewritten(1000) && !rewritten(TOKEN_SEEN_EVERY - 60));
         assert!(rewritten(TOKEN_SEEN_EVERY) && rewritten(2 * TOKEN_SEEN_EVERY));
+    }
+
+    #[test]
+    fn token_access_round_trip() {
+        let (reg, _a, _b) = two_tenants();
+        let d = tempfile::tempdir().unwrap();
+        let db = Db::open(&d.path().join("app.db")).unwrap();
+        db.sync_tenants(reg.all()).unwrap();
+        let a = reg.by_name("alpha").unwrap();
+        db.user_add(&a, "alice", "h", false).unwrap();
+        db.token_add(&a, "t1", "alice", &[1; 32], "full", false, None).unwrap();
+        db.token_add(&a, "t2", "alice", &[2; 32], "ro", true, None).unwrap();
+        db.token_add(&a, "t3", "alice", &[3; 32], "scoped", false, Some("mcp"))
+            .unwrap();
+        db.token_add(&a, "t4", "alice", &[4; 32], "both", true, Some("Work/MCP"))
+            .unwrap();
+        let u1 = db.token_user(&a, &[1; 32]).unwrap().unwrap();
+        assert_eq!(
+            (u1.user_id.as_str(), u1.read_only, u1.scope.as_deref()),
+            ("alice", false, None)
+        );
+        let u2 = db.token_user(&a, &[2; 32]).unwrap().unwrap();
+        assert_eq!(
+            (u2.user_id.as_str(), u2.read_only, u2.scope.as_deref()),
+            ("alice", true, None)
+        );
+        let u3 = db.token_user(&a, &[3; 32]).unwrap().unwrap();
+        assert_eq!(
+            (u3.user_id.as_str(), u3.read_only, u3.scope.as_deref()),
+            ("alice", false, Some("mcp"))
+        );
+        let u4 = db.token_user(&a, &[4; 32]).unwrap().unwrap();
+        assert_eq!(
+            (u4.user_id.as_str(), u4.read_only, u4.scope.as_deref()),
+            ("alice", true, Some("Work/MCP"))
+        );
+        let list = db.token_list(&a, "alice").unwrap();
+        assert_eq!(list.len(), 4);
+        assert!(
+            list.iter()
+                .any(|r| r.token_id == "t4" && r.read_only && r.scope.as_deref() == Some("Work/MCP"))
+        );
     }
 
     #[test]
