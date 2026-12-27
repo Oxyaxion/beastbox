@@ -17,6 +17,7 @@ pub(crate) const MAX_GET_CONTENT: usize = 512 * 1024;
 pub(crate) const MAX_PUT_CONTENT: usize = 4 * 1024 * 1024;
 const DEFAULT_GET: usize = 64 * 1024;
 const MAX_LIST: usize = 500;
+const MAX_TRASH_LIST: usize = 200;
 const MAX_PAGE: usize = 10_000;
 
 pub(crate) struct Context {
@@ -171,6 +172,19 @@ struct SetFavoriteInput {
     favorite: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrashListInput {
+    page: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrashRestoreInput {
+    slot: String,
+}
+
 fn path(raw: &str, root: bool) -> Result<Option<SafePath>, CallError> {
     let trimmed = raw.trim_matches('/');
     if trimmed.is_empty() {
@@ -205,6 +219,14 @@ fn upload_id(raw: &str) -> Result<&str, CallError> {
         Ok(raw)
     } else {
         invalid("uploadId must be an upload identifier returned by files_upload_start")
+    }
+}
+
+fn trash_slot(raw: &str) -> Result<&str, CallError> {
+    if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        Ok(raw)
+    } else {
+        invalid("slot must be a 32-character lowercase hexadecimal identifier from trash_list")
     }
 }
 
@@ -793,6 +815,66 @@ async fn set_favorite(ctx: &Context, input: SetFavoriteInput) -> Result<Value, C
     }))
 }
 
+async fn trash_list(ctx: &Context, input: TrashListInput) -> Result<Value, CallError> {
+    if ctx.user.is_scoped() {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
+    let limit = bounded(input.limit, 50, MAX_TRASH_LIST, "limit")?;
+    let page = input.page.unwrap_or(0);
+    if page > MAX_PAGE {
+        return invalid(format!("page must be at most {MAX_PAGE}"));
+    }
+    let user = ctx.user.clone();
+    let items = run_blocking(move || user.root()?.trash_list()).await?;
+    let total = items.len();
+    let truncated = total >= crate::fs::TRASH_LIST_MAX;
+    let pages = total.div_ceil(limit).max(1);
+    let current_page = page.min(pages.saturating_sub(1));
+    let start = current_page.saturating_mul(limit);
+    let entries: Vec<Value> = items
+        .into_iter()
+        .skip(start)
+        .take(limit)
+        .map(|item| {
+            json!({
+                "slot": item.slot,
+                "name": item.name,
+                "origin": item.origin.as_ref().map(SafePath::as_str),
+                "deleted": item.deleted,
+                "by": item.by,
+                "isDir": item.is_dir,
+                "size": item.size,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "entries": entries,
+        "page": current_page,
+        "limit": limit,
+        "total": total,
+        "pages": pages,
+        "hasMore": current_page.saturating_add(1) < pages,
+        "truncated": truncated,
+    }))
+}
+
+async fn trash_restore(ctx: &Context, input: TrashRestoreInput) -> Result<Value, CallError> {
+    if ctx.user.is_scoped() {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
+    let slot = trash_slot(&input.slot)?.to_owned();
+    if let Err(r) = crate::dav::write::writable_tenant(&ctx.app, ctx.user.tenant()).await {
+        return Err(status_error(r.status()));
+    }
+    let user = ctx.user.clone();
+    let slot_for_io = slot.clone();
+    let restored = run_blocking(move || crate::dav::write::restore(&user, &slot_for_io)).await?;
+    Ok(json!({
+        "slot": slot,
+        "restoredPath": restored.as_str(),
+    }))
+}
+
 pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, CallError> {
     let is_write = matches!(
         name,
@@ -807,6 +889,7 @@ pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<
             | "files_delete"
             | "files_set_tags"
             | "files_set_favorite"
+            | "trash_restore"
     );
     if is_write && ctx.user.is_read_only() {
         return Err(status_error(StatusCode::FORBIDDEN));
@@ -816,6 +899,7 @@ pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<
         "files_list" => list(ctx, parse(arguments)?).await,
         "files_stat" => stat(ctx, parse(arguments)?).await,
         "files_get" => get(ctx, parse(arguments)?).await,
+        "trash_list" => trash_list(ctx, parse(arguments)?).await,
         "files_put" => put(ctx, parse(arguments)?).await,
         "files_upload_start" => upload_start(ctx, parse(arguments)?).await,
         "files_upload_chunk" => upload_chunk(ctx, parse(arguments)?).await,
@@ -827,6 +911,7 @@ pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<
         "files_delete" => delete(ctx, parse(arguments)?).await,
         "files_set_tags" => set_tags(ctx, parse(arguments)?).await,
         "files_set_favorite" => set_favorite(ctx, parse(arguments)?).await,
+        "trash_restore" => trash_restore(ctx, parse(arguments)?).await,
         _ => invalid("unknown tool"),
     }
 }
@@ -859,7 +944,7 @@ fn tool(name: &str, description: &str, input: Value, read_only: bool, destructiv
 }
 
 /// Tool discovery is built per call: no mutable or global protocol state.
-pub(crate) fn tool_list(read_only: bool) -> Vec<Value> {
+pub(crate) fn tool_list(read_only: bool, scoped: bool) -> Vec<Value> {
     let path = json!({"type": "string", "description": "Relative path; leading and trailing slashes are ignored"});
     let optional_path = json!({"type": "string", "description": "Relative directory; omit for the user root"});
     let mut tools = vec![
@@ -909,6 +994,21 @@ pub(crate) fn tool_list(read_only: bool) -> Vec<Value> {
             false,
         ),
     ];
+    if !scoped {
+        tools.push(tool(
+            "trash_list",
+            "List items in the user's trash with pagination (newest first). Permanent deletion is not available.",
+            schema(
+                json!({
+                    "page": {"type": "integer", "minimum": 0, "maximum": MAX_PAGE},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TRASH_LIST, "default": 50}
+                }),
+                &[],
+            ),
+            true,
+            false,
+        ));
+    }
     if read_only {
         return tools;
     }
@@ -1039,6 +1139,18 @@ pub(crate) fn tool_list(read_only: bool) -> Vec<Value> {
             false,
         ),
     ]);
+    if !scoped {
+        tools.push(tool(
+            "trash_restore",
+            "Restore a trashed file or directory by its slot identifier from trash_list. Existing destinations are never overwritten (a '(restored)' suffix is used instead).",
+            schema(
+                json!({"slot": {"type": "string", "pattern": "^[0-9a-f]{32}$"}}),
+                &["slot"],
+            ),
+            false,
+            false,
+        ));
+    }
     tools
 }
 
@@ -1058,5 +1170,7 @@ pub(crate) fn fuzz_inputs(data: &[u8]) {
     let _ = parse::<MoveInput>(value.clone());
     let _ = parse::<DeleteInput>(value.clone());
     let _ = parse::<SetTagsInput>(value.clone());
-    let _ = parse::<SetFavoriteInput>(value);
+    let _ = parse::<SetFavoriteInput>(value.clone());
+    let _ = parse::<TrashListInput>(value.clone());
+    let _ = parse::<TrashRestoreInput>(value);
 }

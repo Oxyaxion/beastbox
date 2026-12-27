@@ -200,7 +200,10 @@ async fn dispatch(ctx: &tools::Context, request: RpcRequest) -> Option<Value> {
             let parsed = params.map(serde_json::from_value::<ListParams>).transpose();
             match parsed {
                 Ok(Some(p)) if p.cursor.is_some() => rpc_error(id, -32602, "pagination cursor is not supported"),
-                Ok(_) => result(id, json!({"tools": tools::tool_list(ctx.user.is_read_only())})),
+                Ok(_) => result(
+                    id,
+                    json!({"tools": tools::tool_list(ctx.user.is_read_only(), ctx.user.is_scoped())}),
+                ),
                 Err(_) => rpc_error(id, -32602, "invalid tools/list params"),
             }
         }

@@ -321,7 +321,7 @@ async fn protocol_discovery_and_transport_refusals() {
     )
     .await;
     let tools = discovered["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 17);
     assert!(tools.iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
     let search = tools.iter().find(|t| t["name"] == "files_search").unwrap();
     let query_desc = search["inputSchema"]["properties"]["query"]["description"]
@@ -917,7 +917,7 @@ async fn protocol_edge_cases() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
     )
     .await;
-    assert_eq!(without_params["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(without_params["result"]["tools"].as_array().unwrap().len(), 17);
     let (status, _) = rpc(
         &e,
         A.1,
@@ -1938,11 +1938,12 @@ async fn restricted_tokens_mcp_profiles_and_isolation() {
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(names(rpc(&e, A.1, &full, list_req.clone()).await.1).len(), 15);
+    assert_eq!(names(rpc(&e, A.1, &full, list_req.clone()).await.1).len(), 17);
     assert_eq!(names(rpc(&e, A.1, &scoped, list_req.clone()).await.1).len(), 15);
-    let expected_ro = vec!["files_search", "files_list", "files_stat", "files_get"];
+    let expected_ro = vec!["files_search", "files_list", "files_stat", "files_get", "trash_list"];
+    let expected_sro = vec!["files_search", "files_list", "files_stat", "files_get"];
     assert_eq!(names(rpc(&e, A.1, &ro, list_req.clone()).await.1), expected_ro);
-    assert_eq!(names(rpc(&e, A.1, &scoped_ro, list_req).await.1), expected_ro);
+    assert_eq!(names(rpc(&e, A.1, &scoped_ro, list_req).await.1), expected_sro);
 
     // 3. Writable scoped key can create `mcp` and operate strictly inside it.
     succeeded(&mkdir(&e, &scoped, "mcp").await);
@@ -2642,6 +2643,181 @@ async fn tags_and_favorites_tools() {
         root.labels(Some(&crate::fs::SafePath::new("x.txt").unwrap())).unwrap(),
         (vec![], false)
     );
+}
+
+#[tokio::test]
+async fn trash_list_and_restore_tools() {
+    let e = mcp_env();
+    let full = auth(&e, "alpha");
+    let beta = auth(&e, "beta");
+    succeeded(&mkdir(&e, &full, "docs").await);
+    let a = create(&e, &full, "docs/a.txt", "original-a").await;
+    let b = create(&e, &full, "b.txt", "original-b").await;
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_delete",
+            json!({"path": "docs/a.txt", "expectedEtag": a["etag"]}),
+        )
+        .await,
+    );
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_delete",
+            json!({"path": "b.txt", "expectedEtag": b["etag"]}),
+        )
+        .await,
+    );
+
+    // 1. Paginated trash_list returns both entries with metadata.
+    let p0 = succeeded(&tool(&e, A.1, &full, "trash_list", json!({"page": 0, "limit": 1})).await);
+    assert_eq!(p0["total"], 2);
+    assert_eq!(p0["pages"], 2);
+    assert_eq!(p0["hasMore"], true);
+    assert_eq!(p0["entries"].as_array().unwrap().len(), 1);
+    let p1 = succeeded(&tool(&e, A.1, &full, "trash_list", json!({"page": 1, "limit": 1})).await);
+    assert_eq!(p1["hasMore"], false);
+    assert_eq!(p1["entries"].as_array().unwrap().len(), 1);
+
+    let all = succeeded(&tool(&e, A.1, &full, "trash_list", json!({})).await);
+    let entries = all["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let slot_a = entries.iter().find(|x| x["origin"] == "docs/a.txt").unwrap()["slot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let slot_b = entries.iter().find(|x| x["origin"] == "b.txt").unwrap()["slot"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 2. Cross-tenant isolation: beta sees empty trash and cannot restore alpha's slot.
+    let beta_trash = succeeded(&tool(&e, B.1, &beta, "trash_list", json!({})).await);
+    assert_eq!(beta_trash["total"], 0);
+    assert_eq!(
+        error_status(&tool(&e, B.1, &beta, "trash_restore", json!({"slot": slot_a})).await),
+        404
+    );
+
+    // 3. Restricted tokens: scoped hides and refuses both; unscoped RO allows trash_list and refuses trash_restore.
+    let t_alpha = e.state.registry.by_name("alpha").unwrap();
+    let ro = format!(
+        "Bearer {}",
+        crate::auth::new_app_password_with_access(
+            &e.state.db,
+            &t_alpha,
+            "alice",
+            "ro-trash",
+            &crate::auth::TokenAccess::new(true, Vec::new()),
+        )
+        .unwrap()
+    );
+    let scoped = format!(
+        "Bearer {}",
+        crate::auth::new_app_password_with_access(
+            &e.state.db,
+            &t_alpha,
+            "alice",
+            "sc-trash",
+            &crate::auth::TokenAccess::new(false, vec![crate::fs::SafePath::new("docs").unwrap()]),
+        )
+        .unwrap()
+    );
+    let ro_list = succeeded(&tool(&e, A.1, &ro, "trash_list", json!({})).await);
+    assert_eq!(ro_list["total"], 2);
+    assert_eq!(
+        error_status(&tool(&e, A.1, &ro, "trash_restore", json!({"slot": slot_a})).await),
+        403
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "trash_list", json!({})).await),
+        403
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "trash_restore", json!({"slot": slot_a})).await),
+        403
+    );
+
+    // 4. Restore with name collision appends "(restored)" without overwriting; restores clean item to original path.
+    create(&e, &full, "docs/a.txt", "replacement").await;
+    let ra = succeeded(&tool(&e, A.1, &full, "trash_restore", json!({"slot": slot_a})).await);
+    assert_eq!(ra["slot"], slot_a);
+    assert_eq!(ra["restoredPath"], "docs/a (restored).txt");
+    assert_eq!(
+        succeeded(&tool(&e, A.1, &full, "files_get", json!({"path": "docs/a.txt"})).await)["content"],
+        "replacement"
+    );
+    assert_eq!(
+        succeeded(&tool(&e, A.1, &full, "files_get", json!({"path": "docs/a (restored).txt"})).await)["content"],
+        "original-a"
+    );
+    let rb = succeeded(&tool(&e, A.1, &full, "trash_restore", json!({"slot": slot_b})).await);
+    assert_eq!(rb["restoredPath"], "b.txt");
+    let found_b = succeeded(&tool(&e, A.1, &full, "files_search", json!({"query": "b.txt"})).await);
+    assert_eq!(found_b["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        succeeded(&tool(&e, A.1, &full, "trash_list", json!({})).await)["total"],
+        0
+    );
+
+    // 5. Validation and unknown slot.
+    for bad in [
+        "",
+        "not-a-slot",
+        &"A".repeat(32),
+        &"0".repeat(31),
+        "../00000000000000000000000000000000",
+    ] {
+        assert_eq!(
+            tool(&e, A.1, &full, "trash_restore", json!({"slot": bad})).await["error"]["code"],
+            -32602,
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        error_status(&tool(&e, A.1, &full, "trash_restore", json!({"slot": "0".repeat(32)})).await),
+        404
+    );
+    assert_eq!(
+        tool(&e, A.1, &full, "trash_list", json!({"limit": 0})).await["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        tool(&e, A.1, &full, "trash_list", json!({"limit": 201})).await["error"]["code"],
+        -32602
+    );
+
+    // 6. Server read_only mode allows trash_list (200) and refuses trash_restore (503).
+    let ro_srv = env_with(Settings {
+        mcp: vec![("alpha".into(), true)],
+        read_only: true,
+        ..Settings::default()
+    });
+    let ro_srv_auth = auth(&ro_srv, "alpha");
+    let root = ro_srv
+        .state
+        .registry
+        .by_name("alpha")
+        .unwrap()
+        .data_root()
+        .open_subdir(&crate::fs::SafePath::new("alice").unwrap())
+        .unwrap();
+    let p = crate::fs::SafePath::new("gone.txt").unwrap();
+    root.atomic_write(&p, &mut &b"bye"[..]).unwrap();
+    root.trash(&p, "alice").unwrap();
+    let listed = succeeded(&tool(&ro_srv, A.1, &ro_srv_auth, "trash_list", json!({})).await);
+    assert_eq!(listed["total"], 1);
+    let slot = listed["entries"][0]["slot"].as_str().unwrap();
+    assert_eq!(
+        error_status(&tool(&ro_srv, A.1, &ro_srv_auth, "trash_restore", json!({"slot": slot})).await),
+        503
+    );
+    assert_eq!(root.trash_list().unwrap().len(), 1);
 }
 
 #[test]
