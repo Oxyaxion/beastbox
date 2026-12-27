@@ -1928,7 +1928,7 @@ async fn restricted_tokens_mcp_profiles_and_isolation() {
             && ins(&init_sro).contains("This key is restricted to folder 'mcp'.")
     );
 
-    // 2. tools/list omits write tools on read-only keys and keeps all 13 on writable keys.
+    // 2. tools/list omits write tools on read-only keys, trash tools on scoped keys, and keeps all 18 on full keys.
     let list_req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
     let names = |v: Value| -> Vec<String> {
         v["result"]["tools"]
@@ -2419,6 +2419,7 @@ async fn tags_and_favorites_tools() {
         json!({"path": "note.md", "tags": ["bad/tag"]}),
         json!({"path": "note.md", "tags": ["   "]}),
         json!({"path": "note.md", "tags": ["a".repeat(33)]}),
+        json!({"path": "note.md", "tags": ["a ".repeat(1_000)]}),
         json!({"path": "note.md", "tags": (0..21).map(|i| format!("t{i}")).collect::<Vec<_>>()}),
         json!({"path": "", "tags": ["ok"]}),
     ] {
@@ -2906,8 +2907,10 @@ async fn files_grep_content_bounds_and_scopes() {
     assert!(!paths.contains(&"llm/blob"), "{paths:?}");
     assert!(!paths.contains(&"llm/huge.log"), "{paths:?}");
     assert!(all["skippedBinary"].as_u64().unwrap() >= 2, "{all}");
+    assert_eq!(all["skippedLarge"], 1, "{all}");
+    assert_eq!(all["truncated"], true, "{all}");
 
-    // Excerpt on the 4000-char minified line is bounded and contains the needle.
+    // Excerpt on the 4000-char minified line is bounded (<= 200 chars including ellipses) and contains the needle.
     let mini = all["matches"]
         .as_array()
         .unwrap()
@@ -2917,7 +2920,7 @@ async fn files_grep_content_bounds_and_scopes() {
     let excerpt = mini["excerpt"].as_str().unwrap();
     assert!(excerpt.contains("needle-here"), "{excerpt}");
     assert!(
-        excerpt.chars().count() <= 202,
+        excerpt.chars().count() <= 200,
         "excerpt too long: {}",
         excerpt.chars().count()
     );
@@ -2989,6 +2992,32 @@ async fn files_grep_content_bounds_and_scopes() {
     assert!(single_huge["matches"].as_array().unwrap().is_empty());
     assert_eq!(single_huge["skippedLarge"], 1);
     assert_eq!(single_huge["truncated"], true);
+
+    // Direct single-file binary & glob mismatch branches.
+    let single_png = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "needle", "path": "llm/pic.png"}),
+        )
+        .await,
+    );
+    assert_eq!(single_png["skippedBinary"], 1);
+    assert_eq!(single_png["scannedFiles"], 0);
+    let single_miss = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "timeout", "path": "reboot/grub/grub.cfg", "glob": "*.md"}),
+        )
+        .await,
+    );
+    assert_eq!(single_miss["scannedFiles"], 0);
+    assert_eq!(single_miss["skippedBinary"], 0);
 
     // 4. maxMatches and maxMatchesPerFile bounds.
     create(&e, &full, "llm/many.txt", "hit 1\nhit 2\nhit 3\nhit 4\n").await;

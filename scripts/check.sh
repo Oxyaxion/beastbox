@@ -144,7 +144,7 @@ FLOORS = {
     "dav/upload.rs": 89, "dav/trashbin.rs": 93, "dav/search.rs": 94, "admin/mod.rs": 92,
     "web/mod.rs": 95, "web/guard.rs": 92, "web/oidc.rs": 95, "index/mod.rs": 96, "i18n.rs": 93, "lib.rs": 95,
     "http.rs": 94, "dav/mod.rs": 94, "dav/write.rs": 94, "nc/mod.rs": 94,
-    "mcp/mod.rs": 98, "mcp/tools.rs": 94,
+    "mcp/mod.rs": 98, "mcp/tools.rs": 94, "mcp/grep.rs": 95,
 }
 TOTAL = 94.5
 TOTAL_LINES = 96.5

@@ -755,7 +755,7 @@ async fn set_tags(ctx: &Context, input: SetTagsInput) -> Result<Value, CallError
     if !ctx.user.allows_write(Some(&path)) {
         return Err(status_error(StatusCode::FORBIDDEN));
     }
-    if input.tags.len() > crate::fs::MAX_TAGS * 2 {
+    if input.tags.len() > crate::fs::MAX_TAGS {
         return invalid(format!("at most {} tags per item", crate::fs::MAX_TAGS));
     }
     let mut normalized = Vec::with_capacity(input.tags.len().min(crate::fs::MAX_TAGS));
@@ -1005,11 +1005,16 @@ async fn grep(ctx: &Context, input: GrepInput) -> Result<Value, CallError> {
         }
         let found = user.tenant().index().search(user.user(), &root, &q)?;
         let candidates: Vec<SafePath> = found.hits.iter().filter_map(|h| SafePath::new(&h.path).ok()).collect();
-        let out = super::grep::scan_paths(&root, &candidates, &opts, found.more || found.incomplete);
+        let out = super::grep::scan_paths(
+            &root,
+            &candidates,
+            &opts,
+            found.more || found.incomplete || found.skipped_size > 0,
+        );
         Ok(json!({
             "matches": out.matches,
             "scannedFiles": out.scanned_files,
-            "skippedLarge": out.skipped_large,
+            "skippedLarge": out.skipped_large.saturating_add(found.skipped_size),
             "skippedBinary": out.skipped_binary,
             "truncated": out.truncated,
             "scope": scope_label,

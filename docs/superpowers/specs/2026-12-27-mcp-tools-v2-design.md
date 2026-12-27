@@ -29,7 +29,7 @@ Extend Beastbox's stateless authenticated MCP endpoint (`POST /mcp`) with five z
 3. **Server writability & concurrency**:
    - `files_set_tags`, `files_set_favorite`, and `trash_restore` check `dav::write::writable_tenant` (`503` when server is read-only or free-space reserve reached).
    - `files_set_tags` and `files_set_favorite` hold `tenant.write_lock(user)` while mutating xattrs and refreshing the index.
-   - `files_grep` acquires a dedicated `app.mcp_grep` semaphore (2 permits, 5 s wait -> `503`).
+   - `files_grep` acquires a dedicated `app.mcp_grep` semaphore (2 permits, 2 s wait -> `503`).
 4. **`files_grep` bounds (zero regex, zero ReDoS, zero binary I/O)**:
    - Literal query: 1..=200 chars, case-insensitive by default (`caseSensitive: bool`).
    - Candidate selection via in-memory index (with `Query.max_hits = Some(500)` and `Query.max_size = Some(1 MiB)`), filtered by `is_grep_candidate` (`Kind::Text | Kind::Markdown` or `no_extension`), plus optional filename `glob` (reusing `index::parse_glob` / `index::matches_glob`). If `path` directly names a file, scan that single file directly (without index).

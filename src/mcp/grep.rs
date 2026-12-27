@@ -81,31 +81,35 @@ impl Matcher {
     }
 
     /// Returns the character index in `line` where the first match starts, or `None`.
-    fn find_char_index(&self, line: &str) -> Option<usize> {
+    /// Uses linear-time `str::find` via a reusable scratch buffer for ASCII case-insensitive matching,
+    /// and maps lowercased byte offsets back to original `line` char indices for expanding Unicode case-folds.
+    fn find_char_index(&self, line: &str, scratch: &mut String) -> Option<usize> {
         if self.case_sensitive {
             let pos = line.find(&self.needle)?;
             return Some(line.get(..pos).map_or(0, |s| s.chars().count()));
         }
         if self.ascii {
-            let pos = find_ascii_ci(line.as_bytes(), self.needle_lower.as_bytes())?;
+            scratch.clear();
+            scratch.push_str(line);
+            scratch.make_ascii_lowercase();
+            let pos = scratch.find(&self.needle_lower)?;
             return Some(line.get(..pos).map_or(0, |s| s.chars().count()));
         }
         let lower = line.to_lowercase();
         let pos = lower.find(&self.needle_lower)?;
-        Some(lower.get(..pos).map_or(0, |s| s.chars().count()))
+        let mut lower_bytes = 0usize;
+        for (orig_idx, c) in line.chars().enumerate() {
+            let next = lower_bytes + c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if pos < next {
+                return Some(orig_idx);
+            }
+            lower_bytes = next;
+        }
+        Some(0)
     }
 }
 
-fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
-        return None;
-    }
-    haystack
-        .windows(needle_lower.len())
-        .position(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
-}
-
-/// Slices at most `EXCERPT_CHARS` characters centered around `match_char`, adding `…` on truncated ends.
+/// Slices at most `EXCERPT_CHARS` characters (including ellipses) centered around `match_char`.
 fn excerpt(line: &str, match_char: usize, needle_chars: usize) -> String {
     let line = line.strip_suffix('\r').unwrap_or(line);
     let chars: Vec<char> = line.chars().collect();
@@ -113,20 +117,23 @@ fn excerpt(line: &str, match_char: usize, needle_chars: usize) -> String {
         return line.to_owned();
     }
     let at = match_char.min(chars.len());
-    let span = needle_chars.min(EXCERPT_CHARS);
-    let context = EXCERPT_CHARS.saturating_sub(span) / 2;
-    let start = at
-        .saturating_sub(context)
-        .min(chars.len().saturating_sub(EXCERPT_CHARS));
-    let end = (start + EXCERPT_CHARS).min(chars.len());
-    let mut out = String::with_capacity(EXCERPT_CHARS + 6);
-    if start > 0 {
+    let body_cap = EXCERPT_CHARS - 2;
+    let span = needle_chars.min(body_cap);
+    let context = body_cap.saturating_sub(span) / 2;
+    let start = at.saturating_sub(context).min(chars.len().saturating_sub(body_cap));
+    let lead = usize::from(start > 0);
+    let max_body = EXCERPT_CHARS.saturating_sub(lead);
+    let end = (start + max_body).min(chars.len());
+    let trail = usize::from(end < chars.len());
+    let end = (start + EXCERPT_CHARS.saturating_sub(lead + trail)).min(chars.len());
+    let mut out = String::with_capacity(EXCERPT_CHARS + 4);
+    if lead > 0 {
         out.push('…');
     }
     if let Some(slice) = chars.get(start..end) {
         out.extend(slice);
     }
-    if end < chars.len() {
+    if trail > 0 {
         out.push('…');
     }
     out
@@ -143,9 +150,15 @@ pub(crate) fn scan_paths(root: &Root, paths: &[SafePath], opts: &Options, initia
     let mut truncated = initial_truncated;
     let mut total_read = 0u64;
     let mut buf = Vec::new();
+    let mut scratch = String::new();
 
     for p in paths {
         if matches.len() >= opts.max_matches || Instant::now() >= opts.deadline {
+            truncated = true;
+            break;
+        }
+        let remaining = opts.max_total_bytes.saturating_sub(total_read);
+        if remaining == 0 {
             truncated = true;
             break;
         }
@@ -157,7 +170,6 @@ pub(crate) fn scan_paths(root: &Root, paths: &[SafePath], opts: &Options, initia
             truncated = true;
             continue;
         }
-        let remaining = opts.max_total_bytes.saturating_sub(total_read);
         if meta.size > remaining {
             truncated = true;
             break;
@@ -189,7 +201,11 @@ pub(crate) fn scan_paths(root: &Root, paths: &[SafePath], opts: &Options, initia
         scanned_files += 1;
         let mut file_hits = 0usize;
         for (idx, line) in text.split('\n').enumerate() {
-            if let Some(ch) = matcher.find_char_index(line) {
+            if idx & 0xff == 0 && Instant::now() >= opts.deadline {
+                truncated = true;
+                break;
+            }
+            if let Some(ch) = matcher.find_char_index(line, &mut scratch) {
                 matches.push(json!({
                     "path": p.as_str(),
                     "line": idx + 1,
@@ -229,20 +245,29 @@ mod tests {
     fn excerpt_and_matcher_edges() {
         // Short line returned intact (CRLF stripped).
         assert_eq!(excerpt("hello world\r", 6, 5), "hello world");
-        // Match at start, middle and end of a long UTF-8 line stays <= EXCERPT_CHARS + 2 ellipses.
+        // Match at start, middle and end of a long UTF-8 line stays <= EXCERPT_CHARS (including ellipses).
         let long = format!("{}é{}", "α".repeat(300), "β".repeat(300));
         let mid = excerpt(&long, 300, 1);
         assert!(mid.starts_with('…') && mid.ends_with('…'));
         assert!(mid.contains('é'));
-        assert!(mid.chars().count() <= EXCERPT_CHARS + 2);
+        assert!(mid.chars().count() <= EXCERPT_CHARS);
 
         let head = excerpt(&long, 0, 1);
         assert!(!head.starts_with('…') && head.ends_with('…'));
+        assert!(head.chars().count() <= EXCERPT_CHARS);
         let tail = excerpt(&long, 600, 1);
         assert!(tail.starts_with('…') && !tail.ends_with('…'));
+        assert!(tail.chars().count() <= EXCERPT_CHARS);
 
-        assert!(find_ascii_ci(b"abc", b"").is_none());
-        assert!(find_ascii_ci(b"ab", b"abc").is_none());
+        // Expanding Unicode case-fold ('İ' -> "i\u{307}") before the match still centers excerpt on the match.
+        let expanding = format!("{}été{}", "İ".repeat(250), "a".repeat(250));
+        let m = Matcher::new("Été", false);
+        let mut scratch = String::new();
+        let ch = m.find_char_index(&expanding, &mut scratch).unwrap();
+        assert_eq!(ch, 250);
+        let ex = excerpt(&expanding, ch, 3);
+        assert!(ex.contains("été"), "{ex}");
+        assert!(ex.chars().count() <= EXCERPT_CHARS);
     }
 
     #[test]
@@ -253,6 +278,7 @@ mod tests {
         let big_a = "needle ".repeat(200);
         root.atomic_write(&sp("a.txt"), &mut big_a.as_bytes()).unwrap();
         root.atomic_write(&sp("b.txt"), &mut big_a.as_bytes()).unwrap();
+        root.atomic_write(&sp("empty.txt"), &mut &b""[..]).unwrap();
         root.atomic_write(&sp("bad.txt"), &mut &b"hello \xff\xfe needle"[..])
             .unwrap();
 
@@ -262,10 +288,10 @@ mod tests {
         assert_eq!(out.skipped_binary, 1);
         assert!(out.matches.is_empty());
 
-        // Total byte budget stops cleanly before scanning b.txt and marks truncated.
+        // Total byte budget stops cleanly before scanning even an empty file once remaining == 0.
         let mut tight = Options::new("needle".into(), false, 10, 5);
         tight.max_total_bytes = big_a.len() as u64;
-        let out = scan_paths(&root, &[sp("a.txt"), sp("b.txt")], &tight, false);
+        let out = scan_paths(&root, &[sp("a.txt"), sp("empty.txt"), sp("b.txt")], &tight, false);
         assert_eq!(out.scanned_files, 1);
         assert!(out.truncated);
 

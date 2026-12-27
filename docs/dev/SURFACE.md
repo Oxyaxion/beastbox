@@ -126,7 +126,7 @@ chunked uploads (`403` when read-only; `.beastbox-uploads/<id>/` tagged with `be
 WebDAV `SEARCH` (forced under `scopes`), WebDAV trashbin (`403` when scoped; `PROPFIND`-only when read-only), thumbnails (`/index.php/core/preview`
 bounded to `scopes`), OCS shares (bare HTTP `403` on writes when restricted and on all methods when scoped), OCS capabilities (`notes_path`
 omitted when uncovered), Nextcloud Notes (`403` when uncovered or read-only writes; `PUT /settings` `403` when restricted), and MCP
-(`initialize` instructions advertise restrictions, `tools/list` omits write tools when read-only, `tools/call` enforces `403` across all tools).
+(`initialize` instructions advertise restrictions, `tools/list` omits write tools when read-only and trash tools when folder-scoped, `tools/call` enforces `403` across all tools).
 Use a dedicated revocable token per agent or tool. The human password is refused there without any argon2 computation. Argon2id runs (under a
 bounded semaphore, 2 permits) only on human-password verification and hashing paths: `/login`, `/web/welcome`, `/activate`,
 re-authentication (`web::guard::reproof` for Login Flow, QR, app passwords, 2FA changes), password change, and password-protected

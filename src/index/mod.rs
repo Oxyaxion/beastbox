@@ -80,6 +80,8 @@ pub struct Found {
     pub more: bool,
     /// Index stopped at the tenant's cap: files are missing.
     pub incomplete: bool,
+    /// Entries that matched every other criterion in `Query` but exceeded `Query::max_size`.
+    pub skipped_size: usize,
 }
 
 /// Query: every word in the name (case, accents and punctuation ignored), every pattern (`*.md`), every `tag:x`, the
@@ -200,7 +202,6 @@ impl Query {
             && self.before.is_none_or(|b| e.mtime < b)
             && (!self.dirs_only || e.dir != NONE)
             && self.files_named.is_none_or(|f| e.dir == NONE && f(&e.name))
-            && self.max_size.is_none_or(|m| e.size <= m)
             && self.tags.iter().all(|t| e.tags.iter().any(|x| folded_eq(x, t)));
         if !pass {
             return None;
@@ -303,7 +304,7 @@ fn glob(p: &str, n: &str) -> bool {
 /// Parses an explicit filename glob (folded, `**` merged, at most `GLOB_MAX` chars, no path separators).
 pub fn parse_glob(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains(['/', '\\', '\0']) {
+    if trimmed.is_empty() || trimmed.len() > GLOB_MAX * 8 || trimmed.contains(['/', '\\', '\0']) {
         return None;
     }
     let mut g = String::new();
@@ -791,20 +792,25 @@ impl UserIndex {
         let cap = q.max_hits.unwrap_or(LIMIT).clamp(1, 1_000);
         let mut heap = std::collections::BinaryHeap::with_capacity(cap + 1);
         let mut more = false;
+        let mut skipped_size = 0usize;
         while let Some((s, anc)) = stack.pop() {
             let Some(d) = self.dir(s).filter(|d| d.live) else {
                 continue;
             };
             for (i, e) in d.entries.iter().enumerate() {
                 if let Some(rank) = q.score(e, anc) {
-                    heap.push(Reverse((
-                        (Reverse(rank), if q.by_activity { e.ctime } else { e.mtime }),
-                        s as usize,
-                        i,
-                    )));
-                    if heap.len() > cap {
-                        heap.pop();
-                        more = true;
+                    if q.max_size.is_some_and(|m| e.size > m) {
+                        skipped_size += 1;
+                    } else {
+                        heap.push(Reverse((
+                            (Reverse(rank), if q.by_activity { e.ctime } else { e.mtime }),
+                            s as usize,
+                            i,
+                        )));
+                        if heap.len() > cap {
+                            heap.pop();
+                            more = true;
+                        }
                     }
                 }
                 if e.dir != NONE {
@@ -823,6 +829,7 @@ impl UserIndex {
             hits: v.into_iter().map(|(_, _, e, s)| self.hit(s, e)).collect(),
             more,
             incomplete: self.truncated,
+            skipped_size,
         }
     }
 }
@@ -1867,6 +1874,7 @@ mod tests {
             .unwrap();
         assert_eq!(found.hits.len(), 210);
         assert!(!found.more);
+        assert_eq!(found.skipped_size, 1);
         assert!(found.hits.iter().all(|h| h.name != "big.txt"));
 
         // Smaller max_hits caps cleanly and sets `more`.

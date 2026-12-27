@@ -609,6 +609,10 @@ pub const MAX_TAG_LEN: usize = 32;
 /// Normalized tag: NFC, lowercase, inner spaces collapsed, letters, digits, space, `-`, `_`; 1 to 32 characters.
 pub fn normalize_tag(raw: &str) -> Option<String> {
     use unicode_normalization::UnicodeNormalization;
+    // Reject oversized raw input before allocating normalized strings or splitting whitespace.
+    if raw.len() > MAX_TAG_LEN * 8 {
+        return None;
+    }
     let t: String = raw.nfc().collect::<String>().to_lowercase();
     let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
     let ok = (1..=MAX_TAG_LEN).contains(&t.chars().count())
