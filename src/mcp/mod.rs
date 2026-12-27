@@ -161,8 +161,17 @@ fn initialize(params: Option<Value>, user: &crate::auth::UserCtx) -> Result<Valu
     if user.is_read_only() {
         instructions.push_str(" This key is read-only.");
     }
-    if let Some(scope) = user.scope() {
-        instructions.push_str(&format!(" This key is restricted to folder '{}'.", scope.as_str()));
+    match user.scopes() {
+        [] => {}
+        [one] => instructions.push_str(&format!(" This key is restricted to folder '{}'.", one.as_str())),
+        many => {
+            let list = many
+                .iter()
+                .map(|s| format!("'{}'", s.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            instructions.push_str(&format!(" This key is restricted to folders: {list}."));
+        }
     }
     Ok(json!({
         "protocolVersion": version,

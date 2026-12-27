@@ -52,8 +52,10 @@ pub async fn dav_root(
             let Some(mut s) = parse(&body, u.user()) else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
-            if let (Some(q), Some(scope)) = (s.query.as_mut(), u.scope()) {
-                q.under = Some(scope.clone());
+            if let Some(q) = s.query.as_mut()
+                && u.is_scoped()
+            {
+                q.under_any = u.scopes().to_vec();
             }
             if s.query.is_some() {
                 let u_warm = u.clone();

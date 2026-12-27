@@ -5947,19 +5947,34 @@ async fn account_restricted_app_keys_form_and_display() {
     .await;
     assert_eq!(s, StatusCode::OK);
     assert!(page.contains("Read only · Folder: été"), "{page}");
+    // 4b. Multi-folder scope (repeated `scope=` fields, empty entries ignored, deduplicated/sorted).
+    let (s, _, page) = call(
+        app,
+        "POST",
+        "/web/account/tokens",
+        &h,
+        &format!(
+            "csrf={csrf}&for=mcp&label=Multi&access=rw&scope=%2Freboot%2Fgrub%2F&scope=&scope=llm&password=pw-alice"
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(page.contains("Folders: llm, reboot/grub"), "{page}");
     let (_, _, page_fr) = call(app, "GET", "/web/account", &h_fr, "").await;
     assert!(
         page_fr.contains("Accès complet")
             && page_fr.contains("Lecture seule")
             && page_fr.contains("Dossier : mcp")
-            && page_fr.contains("Lecture seule · Dossier : été"),
+            && page_fr.contains("Lecture seule · Dossier : été")
+            && page_fr.contains("Dossiers : llm, reboot/grub"),
         "{page_fr}"
     );
 
     // 5. Invalid inputs: 400 and no new token created.
     let t = e.state.registry.by_name("alpha").unwrap();
     let count_before = e.state.db.token_list(&t, "alice").unwrap().len();
-    assert_eq!(count_before, 4);
+    assert_eq!(count_before, 5);
+    let over_16: String = (0..17).map(|i| format!("&scope=d{i}")).collect();
     for (body, needle) in [
         (
             format!("csrf={csrf}&label=bad&access=admin&password=pw-alice"),
@@ -5980,6 +5995,10 @@ async fn account_restricted_app_keys_form_and_display() {
         (
             format!("csrf={csrf}&label=bad&access=rw&scope=plain.txt%2Fsub&password=pw-alice"),
             "A file already exists at this path",
+        ),
+        (
+            format!("csrf={csrf}&label=bad&access=rw{over_16}&password=pw-alice"),
+            "Too many folders",
         ),
     ] {
         let (s, _, page) = call(app, "POST", "/web/account/tokens", &h, &body).await;

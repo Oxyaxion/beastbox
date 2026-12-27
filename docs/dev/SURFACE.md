@@ -118,12 +118,13 @@ same root, same checks as a URL path (reserved names refused). Read-only (`read_
 
 **Authentication**: WebDAV, OCS and MCP accept only app passwords (256 bits, HMAC-SHA-256 digest with the tenant key and the tenant
 name, never stored in clear). Each app password may optionally be restricted at creation time (`/web/account`) to **read-only**
-(`read_only = 1`) and/or a single canonical folder prefix (`scope`, validated `SafePath`, NFC; malformed stored values fail closed).
+(`read_only = 1`) and/or up to 16 canonical folder prefixes (`scope`, `\n`-delimited validated `SafePath`s in NFC, sorted and
+deduplicated with nested redundant scopes dropped; malformed or oversized stored values fail closed).
 Restrictions are carried on `UserCtx` and enforced uniformly across all app-password surfaces: WebDAV files (no writes when read-only,
-no access outside `scope` or modification of the `scope` folder itself, narrowed `Allow` / `oc:permissions` / `ocs:share-permissions`),
-chunked uploads (`403` when read-only; `.beastbox-uploads/<id>/` tagged with `beastbox.scope` xattr to isolate staging across scopes),
-WebDAV `SEARCH` (forced under `scope`), WebDAV trashbin (`403` when scoped; `PROPFIND`-only when read-only), thumbnails (`/index.php/core/preview`
-bounded to `scope`), OCS shares (bare HTTP `403` on writes when restricted and on all methods when scoped), OCS capabilities (`notes_path`
+no access outside the allowed folders or modification of a boundary folder itself, narrowed `Allow` / `oc:permissions` / `ocs:share-permissions`),
+chunked uploads (`403` when read-only; `.beastbox-uploads/<id>/` tagged with `beastbox.scope` xattr carrying the canonical scope key to isolate staging across scopes),
+WebDAV `SEARCH` (forced under `scopes`), WebDAV trashbin (`403` when scoped; `PROPFIND`-only when read-only), thumbnails (`/index.php/core/preview`
+bounded to `scopes`), OCS shares (bare HTTP `403` on writes when restricted and on all methods when scoped), OCS capabilities (`notes_path`
 omitted when uncovered), Nextcloud Notes (`403` when uncovered or read-only writes; `PUT /settings` `403` when restricted), and MCP
 (`initialize` instructions advertise restrictions, `tools/list` omits write tools when read-only, `tools/call` enforces `403` across all tools).
 Use a dedicated revocable token per agent or tool. The human password is refused there without any argon2 computation. Argon2id runs (under a

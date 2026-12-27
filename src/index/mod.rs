@@ -107,6 +107,8 @@ pub struct Query {
     pub by_activity: bool,
     /// Only inside this folder (its subfolders included).
     pub under: Option<SafePath>,
+    /// Only inside any of these disjoint folders (overrides `under` when non-empty).
+    pub under_any: Vec<SafePath>,
     /// Only the entry with this `oc:fileid`.
     /// shortcut: a full scan of the user's index per lookup (a few ms at 1 M entries); add a map if it shows up in the metrics.
     pub fileid: Option<u64>,
@@ -720,28 +722,49 @@ impl UserIndex {
     /// memory, the whole space is considered, not the first ones found).
     fn search(&self, q: &Query) -> Found {
         use std::cmp::Reverse;
-        let top = match &q.under {
-            None => 0,
-            Some(p) => match self.resolve(Some(p)) {
-                (s, Some(at)) if at == *p => s,
-                // Folder missing (or not indexed): nothing under it.
-                _ => {
-                    return Found {
-                        incomplete: self.truncated,
-                        ..Found::default()
-                    };
+        let mut stack = Vec::new();
+        if !q.under_any.is_empty() {
+            for p in &q.under_any {
+                if let (s, Some(at)) = self.resolve(Some(p))
+                    && at == *p
+                {
+                    let mut init_anc = 0u128;
+                    for comp in p.as_str().split('/') {
+                        init_anc |= q.word_mask(comp);
+                    }
+                    stack.push((s, init_anc));
                 }
-            },
-        };
-        let mut init_anc = 0u128;
-        if let Some(p) = &q.under {
-            for comp in p.as_str().split('/') {
-                init_anc |= q.word_mask(comp);
             }
+            if stack.is_empty() {
+                return Found {
+                    incomplete: self.truncated,
+                    ..Found::default()
+                };
+            }
+        } else {
+            let top = match &q.under {
+                None => 0,
+                Some(p) => match self.resolve(Some(p)) {
+                    (s, Some(at)) if at == *p => s,
+                    // Folder missing (or not indexed): nothing under it.
+                    _ => {
+                        return Found {
+                            incomplete: self.truncated,
+                            ..Found::default()
+                        };
+                    }
+                },
+            };
+            let mut init_anc = 0u128;
+            if let Some(p) = &q.under {
+                for comp in p.as_str().split('/') {
+                    init_anc |= q.word_mask(comp);
+                }
+            }
+            stack.push((top, init_anc));
         }
         let mut heap = std::collections::BinaryHeap::with_capacity(LIMIT + 1);
         let mut more = false;
-        let mut stack = vec![(top, init_anc)];
         while let Some((s, anc)) = stack.pop() {
             let Some(d) = self.dir(s).filter(|d| d.live) else {
                 continue;

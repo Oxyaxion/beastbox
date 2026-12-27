@@ -433,7 +433,7 @@ pub(super) async fn put(d: &Dav, path: Option<SafePath>, h: &HeaderMap, body: Bo
 
 /// `MKCOL`: creates a folder (body forbidden). Already exists → 405; parent missing → 409.
 pub(super) async fn mkcol(d: &Dav, path: Option<SafePath>, h: &HeaderMap) -> Response {
-    if d.u.is_read_only() || (d.u.scope().is_some() && path.is_none()) {
+    if d.u.is_read_only() || (d.u.is_scoped() && path.is_none()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(path) = path else { return not_allowed() };

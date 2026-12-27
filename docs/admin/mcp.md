@@ -10,7 +10,7 @@ In the chosen `[[tenant]]`:
 mcp = true
 ```
 
-Create a dedicated app key in **Account → Connect an AI agent (MCP)**, named after the agent. You can restrict each key to **read-only** access and/or confine it to a **single folder** (for example `mcp` or `Notes`, leaving it empty for the whole account). Give each key only to that agent and revoke it when the agent is retired. Restrictions are enforced identically across MCP, WebDAV, OCS, previews and Notes so a restricted key cannot escape its bounds by switching protocols. Use HTTPS and do not reuse a person's primary password.
+Create a dedicated app key in **Account → Connect an AI agent (MCP)**, named after the agent. You can restrict each key to **read-only** access and/or confine it to **one or more folders** (up to 16, for example `llm` and `reboot/grub`, leaving it empty for the whole account). Give each key only to that agent and revoke it when the agent is retired. Restrictions are enforced identically across MCP, WebDAV, OCS, previews and Notes so a restricted key cannot escape its bounds by switching protocols. Use HTTPS and do not reuse a person's primary password.
 
 The MCP URL is `https://<tenant-host>/mcp`. Authenticate with `Authorization: Bearer <app-key>` and `Content-Type: application/json` (no username required: the 256-bit key identifies the account per tenant). A browser `Origin`, when present, must exactly match the tenant origin. Supported protocol negotiations are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`; the transport is stateless JSON over Streamable HTTP POST.
 

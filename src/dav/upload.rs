@@ -109,7 +109,7 @@ async fn dispatch_upload(d: Dav, raw: &str, req: Request) -> Response {
             let u = d.u.clone();
             match blocking(move || {
                 let up = u.root()?.uploads()?;
-                up.check_upload_scope(&id, u.scope())?;
+                up.check_upload_scope(&id, u.scope_key().as_deref())?;
                 up.remove_upload(&id)
             })
             .await
@@ -130,7 +130,7 @@ async fn dispatch_upload(d: Dav, raw: &str, req: Request) -> Response {
             propfind(
                 move || {
                     let up = u.root()?.uploads()?;
-                    up.check_upload_scope(&id_check, u.scope())?;
+                    up.check_upload_scope(&id_check, u.scope_key().as_deref())?;
                     Ok(up)
                 },
                 Default::default,
@@ -148,7 +148,7 @@ async fn dispatch_upload(d: Dav, raw: &str, req: Request) -> Response {
 
 /// Checks an optional `Destination` header on `MKCOL`/`PUT` against the token's scope.
 fn check_optional_dest(d: &Dav, h: &HeaderMap) -> Result<(), Response> {
-    if d.u.scope().is_none() || !h.contains_key("destination") {
+    if !d.u.is_scoped() || !h.contains_key("destination") {
         return Ok(());
     }
     match destination(d, &d.base, h) {
@@ -183,7 +183,7 @@ async fn create(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
             ),
             Err(e) => tracing::warn!("upload purge: {e}"),
         }
-        up.create_upload(&id, u.scope())
+        up.create_upload(&id, u.scope_key().as_deref())
     })
     .await;
     match r {
@@ -218,7 +218,7 @@ async fn chunk(d: &Dav, id: SafePath, n: u32, h: &HeaderMap, body: axum::body::B
     // Upload folder missing (no MKCOL, or purged): 404.
     let file = match blocking(move || {
         let up = u.root()?.uploads()?;
-        up.check_upload_scope(&id, u.scope())?;
+        up.check_upload_scope(&id, u.scope_key().as_deref())?;
         up.create_chunk(&id, n)
     })
     .await
@@ -263,7 +263,7 @@ async fn assemble(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
     let r = blocking(move || -> io::Result<Result<crate::fs::Written, StatusCode>> {
         let root = u.root()?;
         let up = root.uploads()?;
-        match up.check_upload_scope(&id, u.scope()) {
+        match up.check_upload_scope(&id, u.scope_key().as_deref()) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Err(StatusCode::NOT_FOUND)),
             Err(e) => return Err(e),

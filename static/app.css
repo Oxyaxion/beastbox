@@ -281,10 +281,13 @@ html.redim-cote, html.redim-cote * { cursor: col-resize !important; user-select:
 .liste-appareils form { margin: 0; }
 .liste-appareils .discret:hover { color: var(--alerte); border-color: var(--alerte); background: var(--alerte-fond); }
 .ajout { margin-top: .5rem; padding-top: .9rem; border-top: 1px solid var(--bord); }
+.connecter .ajout:first-of-type { margin-top: .75rem; padding-top: 0; border-top: 0; }
 .ajout summary, .mdp summary { cursor: pointer; color: var(--accent); width: fit-content; }
 .ajout form { display: grid; gap: .35rem; margin-top: .8rem; max-width: 34rem; }
 .ajout label { font-weight: 600; font-size: .92em; }
 .ajout .ligne { display: flex; flex-wrap: wrap; gap: .5rem; } .ajout .ligne input { flex: 1 1 14rem; }
+.scopes { display: grid; gap: .35rem; }
+.scope-btn { min-width: 2.25rem; padding-inline: 0; font-weight: 600; flex: none; justify-content: center; }
 /* Account: connect the mobile app with a QR code. The code stays dark on light in every theme (scanners need it). */
 .ajout-qr + .ajout { margin-top: .9rem; }
 .ajout-qr .aide { margin-top: .6rem; }

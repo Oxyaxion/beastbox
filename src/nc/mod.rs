@@ -80,7 +80,7 @@ pub async fn preview(
         let q = crate::index::Query {
             fileid: Some(id),
             files_named: Some(|n| thumb::Format::from_name(n).is_some()),
-            under: u.scope().cloned(),
+            under_any: u.scopes().to_vec(),
             ..Default::default()
         };
         let hits = u.tenant().index().search(u.user(), &root, &q)?.hits;

@@ -879,10 +879,11 @@ const FR: &[(&str, &str)] = &[
     ),
     ("Invalid notes folder path.", "Chemin du dossier des notes invalide."),
     ("Connect an AI agent (MCP)", "Connecter un agent IA (MCP)"),
+    ("Connect a device or software", "Connecter un appareil ou un logiciel"),
     ("MCP endpoint:", "Adresse MCP :"),
     (
-        "Create a dedicated key for each agent. You can limit it to read-only access or a single folder, and revoke it at any time above.",
-        "Créez une clé dédiée pour chaque agent. Vous pouvez la limiter à la lecture seule ou à un seul dossier, et la révoquer à tout moment ci-dessus.",
+        "Create a dedicated key for each agent. You can limit it to read-only access or specific folders, and revoke it at any time above.",
+        "Créez une clé dédiée pour chaque agent. Vous pouvez la limiter à la lecture seule ou à certains dossiers, et la révoquer à tout moment ci-dessus.",
     ),
     (
         "Copy this configuration into your MCP client now. The key will not be shown again.",
@@ -894,9 +895,11 @@ const FR: &[(&str, &str)] = &[
     ("Full access", "Accès complet"),
     ("Read and write", "Lecture et écriture"),
     ("Read only", "Lecture seule"),
-    ("Folder (optional)", "Dossier (facultatif)"),
+    ("Folders (optional)", "Dossiers (facultatif)"),
+    ("Add a folder", "Ajouter un dossier"),
     ("Leave empty for all files.", "Laisser vide pour tous les fichiers."),
     ("Folder:", "Dossier :"),
+    ("Folders:", "Dossiers :"),
     (
         "Invalid access level: nothing was created.",
         "Niveau d'accès invalide : rien n'a été créé.",
@@ -904,6 +907,10 @@ const FR: &[(&str, &str)] = &[
     (
         "Invalid folder path: nothing was created.",
         "Chemin de dossier invalide : rien n'a été créé.",
+    ),
+    (
+        "Too many folders (16 maximum): nothing was created.",
+        "Trop de dossiers (16 maximum) : rien n'a été créé.",
     ),
     (
         "A file already exists at this path: choose a folder.",

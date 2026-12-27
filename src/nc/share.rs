@@ -326,7 +326,7 @@ pub async fn shares(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if u.scope().is_some() || (u.is_read_only() && method != Method::GET) {
+    if u.is_scoped() || (u.is_read_only() && method != Method::GET) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let lang = Lang::from(&h, None);
@@ -440,7 +440,7 @@ pub async fn share(
         Ok(u) => u,
         Err(r) => return r,
     };
-    if u.scope().is_some() || (u.is_read_only() && method != Method::GET) {
+    if u.is_scoped() || (u.is_read_only() && method != Method::GET) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let lang = Lang::from(&h, None);

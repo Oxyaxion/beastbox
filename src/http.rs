@@ -3805,10 +3805,7 @@ pub(crate) mod tests {
         let b_host = ("host", "files.beta.example");
 
         let mk_tok = |t: &crate::tenant::TenantCtx, user: &str, label: &str, ro: bool, scope: Option<&str>| {
-            let access = crate::auth::TokenAccess {
-                read_only: ro,
-                scope: scope.map(sp),
-            };
+            let access = crate::auth::TokenAccess::new(ro, scope.into_iter().map(sp).collect());
             basic(
                 user,
                 &crate::auth::new_app_password_with_access(&e.state.db, t, user, label, &access).unwrap(),
@@ -4356,10 +4353,7 @@ pub(crate) mod tests {
         let t_alpha = e.state.registry.by_name("alpha").unwrap();
         let sp = |s: &str| crate::fs::SafePath::new(s).unwrap();
         let mk_tok = |label: &str, ro: bool, scope: Option<&str>| {
-            let access = crate::auth::TokenAccess {
-                read_only: ro,
-                scope: scope.map(sp),
-            };
+            let access = crate::auth::TokenAccess::new(ro, scope.into_iter().map(sp).collect());
             basic(
                 "alice",
                 &crate::auth::new_app_password_with_access(&e.state.db, &t_alpha, "alice", label, &access).unwrap(),

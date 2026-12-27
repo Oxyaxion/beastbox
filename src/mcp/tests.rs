@@ -1891,10 +1891,7 @@ async fn restricted_tokens_mcp_profiles_and_isolation() {
     let t_beta = e.state.registry.by_name("beta").unwrap();
     let sp = |s: &str| crate::fs::SafePath::new(s).unwrap();
     let mk_bearer = |t: &crate::tenant::TenantCtx, user: &str, label: &str, ro: bool, scope: Option<&str>| {
-        let access = crate::auth::TokenAccess {
-            read_only: ro,
-            scope: scope.map(sp),
-        };
+        let access = crate::auth::TokenAccess::new(ro, scope.into_iter().map(sp).collect());
         format!(
             "Bearer {}",
             crate::auth::new_app_password_with_access(&e.state.db, t, user, label, &access).unwrap()
@@ -2275,7 +2272,74 @@ async fn restricted_tokens_mcp_profiles_and_isolation() {
         404
     );
 
-    // 6. Full key alongside restricted keys still writes outside `mcp/`, and beta key stays isolated.
+    // 6. Multi-folder scope key (`llm` + `reboot/grub`): accesses both, searches both, refuses parent `reboot` and outside.
+    succeeded(&mkdir(&e, &full, "llm").await);
+    succeeded(&mkdir(&e, &full, "reboot").await);
+    succeeded(&mkdir(&e, &full, "reboot/grub").await);
+    create(&e, &full, "llm/model.txt", "m").await;
+    create(&e, &full, "reboot/secret.txt", "s").await;
+    create(&e, &full, "reboot/grub/cfg.txt", "g").await;
+    let multi = format!(
+        "Bearer {}",
+        crate::auth::new_app_password_with_access(
+            &e.state.db,
+            &t_alpha,
+            "alice",
+            "multi",
+            &crate::auth::TokenAccess::new(false, vec![sp("reboot/grub"), sp("llm")]),
+        )
+        .unwrap()
+    );
+    let (_, init_m) = rpc(
+        &e,
+        A.1,
+        &multi,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+        }),
+    )
+    .await;
+    assert!(
+        ins(&init_m).contains("This key is restricted to folders: 'llm', 'reboot/grub'."),
+        "{init_m}"
+    );
+    assert_eq!(
+        succeeded(&tool(&e, A.1, &multi, "files_get", json!({"path": "llm/model.txt"})).await)["content"],
+        "m"
+    );
+    assert_eq!(
+        succeeded(&tool(&e, A.1, &multi, "files_get", json!({"path": "reboot/grub/cfg.txt"})).await)["content"],
+        "g"
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &multi, "files_list", json!({"path": "reboot"})).await),
+        403
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &multi, "files_get", json!({"path": "reboot/secret.txt"})).await),
+        403
+    );
+    let ms = succeeded(&tool(&e, A.1, &multi, "files_search", json!({"query": "txt"})).await);
+    assert_eq!(ms["scope"], "llm, reboot/grub");
+    let mhits: Vec<&str> = ms["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        mhits.contains(&"llm/model.txt") && mhits.contains(&"reboot/grub/cfg.txt"),
+        "{mhits:?}"
+    );
+    assert!(
+        !mhits.contains(&"reboot/secret.txt") && !mhits.contains(&"out.txt"),
+        "{mhits:?}"
+    );
+
+    // 7. Full key alongside restricted keys still writes outside `mcp/`, and beta key stays isolated.
     create(&e, &full, "still-full.txt", "ok").await;
     assert_eq!(
         rpc(

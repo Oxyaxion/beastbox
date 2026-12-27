@@ -750,4 +750,34 @@ const dnd = (() => {
     e.preventDefault(); e.stopPropagation();
     moveTo(folderOf(a));
   }, true);
+
+  // Account page: repeatable folder scope fields (+ adds a row with a − button, up to 16).
+  const MAX_SCOPES = 16;
+  $$("[data-scopes]").forEach((box) => {
+    const add = $("[data-add-scope]", box);
+    if (!add) return;
+    const sync = () => { add.disabled = $$('input[name="scope"]', box).length >= MAX_SCOPES; };
+    add.addEventListener("click", () => {
+      if ($$('input[name="scope"]', box).length >= MAX_SCOPES) return;
+      const row = document.createElement("div");
+      row.className = "ligne";
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "scope-btn";
+      del.setAttribute("aria-label", tr("Remove this folder", "Retirer ce dossier"));
+      del.textContent = "−";
+      const input = document.createElement("input");
+      input.name = "scope";
+      input.type = "text";
+      input.maxLength = 255;
+      input.placeholder = "Notes/Projects";
+      input.setAttribute("aria-label", tr("Another folder", "Autre dossier"));
+      del.addEventListener("click", () => { row.remove(); sync(); add.focus(); });
+      row.append(del, input);
+      box.appendChild(row);
+      sync();
+      input.focus();
+    });
+    sync();
+  });
 })();

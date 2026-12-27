@@ -273,12 +273,16 @@ impl Failures {
     }
 }
 
+/// Maximum number of folder scopes attached to one app password.
+pub const MAX_TOKEN_SCOPES: usize = 16;
+
 /// Per-token access restrictions carried on `UserCtx` (unrestricted for web sessions, share owners, CLI,
-/// and unrestricted app keys).
+/// and unrestricted app keys). `scopes` is canonicalized: sorted, deduplicated, and stripped of nested
+/// redundant prefixes so subtrees are pairwise disjoint.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TokenAccess {
     pub read_only: bool,
-    pub scope: Option<SafePath>,
+    pub scopes: Vec<SafePath>,
 }
 
 /// Strict path-segment containment (`mcp/a` is under `mcp`, `mcp2/a` is not).
@@ -288,65 +292,116 @@ fn is_strictly_under(path: &SafePath, scope: &SafePath) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Sorts scopes lexicographically and drops exact duplicates and redundant nested sub-scopes
+/// (e.g. `["Work/MCP", "llm", "Work"]` -> `["Work", "llm"]`).
+fn canonicalize_scopes(mut scopes: Vec<SafePath>) -> Vec<SafePath> {
+    scopes.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut out: Vec<SafePath> = Vec::with_capacity(scopes.len());
+    for p in scopes {
+        if out.iter().any(|kept| kept == &p || is_strictly_under(&p, kept)) {
+            continue;
+        }
+        out.push(p);
+    }
+    out
+}
+
 impl TokenAccess {
+    pub fn new(read_only: bool, scopes: Vec<SafePath>) -> Self {
+        Self {
+            read_only,
+            scopes: canonicalize_scopes(scopes),
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only
     }
 
-    pub fn scope(&self) -> Option<&SafePath> {
-        self.scope.as_ref()
+    pub fn scopes(&self) -> &[SafePath] {
+        &self.scopes
     }
 
-    pub fn is_restricted(&self) -> bool {
-        self.read_only || self.scope.is_some()
+    pub fn is_scoped(&self) -> bool {
+        !self.scopes.is_empty()
     }
 
-    pub fn allows_read(&self, path: Option<&SafePath>) -> bool {
-        match &self.scope {
-            None => true,
-            Some(s) => path.is_some_and(|p| p == s || is_strictly_under(p, s)),
+    /// Canonical `\n`-separated representation for SQLite `app_token.scope` and upload xattr `beastbox.scope`
+    /// (`\n` is forbidden by `SafePath`, so it never collides with a folder name).
+    pub fn scope_key(&self) -> Option<String> {
+        if self.scopes.is_empty() {
+            None
+        } else {
+            Some(self.scopes.iter().map(SafePath::as_str).collect::<Vec<_>>().join("\n"))
         }
     }
 
+    pub fn is_restricted(&self) -> bool {
+        self.read_only || !self.scopes.is_empty()
+    }
+
+    pub fn is_scope_root(&self, path: Option<&SafePath>) -> bool {
+        path.is_some_and(|p| self.scopes.iter().any(|s| s == p))
+    }
+
+    pub fn allows_read(&self, path: Option<&SafePath>) -> bool {
+        if self.scopes.is_empty() {
+            return true;
+        }
+        path.is_some_and(|p| self.scopes.iter().any(|s| p == s || is_strictly_under(p, s)))
+    }
+
     /// Writing/deleting/moving/modifying an item: refused when `read_only`, and for a scoped key strictly
-    /// inside `scope` (never on the boundary folder `scope` itself).
+    /// inside one of `scopes` (never on a boundary folder itself).
     pub fn allows_write(&self, path: Option<&SafePath>) -> bool {
         if self.read_only {
             return false;
         }
-        match &self.scope {
-            None => true,
-            Some(s) => path.is_some_and(|p| is_strictly_under(p, s)),
+        if self.scopes.is_empty() {
+            return true;
         }
+        path.is_some_and(|p| self.scopes.iter().any(|s| is_strictly_under(p, s)))
     }
 
-    /// Creating a folder (`MKCOL` / `files_mkdir`): allows creating `scope` itself if missing, or any folder
-    /// inside `scope` (`MKCOL` never overwrites an existing file or folder).
+    /// Creating a folder (`MKCOL` / `files_mkdir`): allows creating a boundary folder itself if missing, or any
+    /// folder inside one of `scopes` (`MKCOL` never overwrites an existing file or folder).
     pub fn allows_mkdir(&self, path: &SafePath) -> bool {
         if self.read_only {
             return false;
         }
-        match &self.scope {
-            None => true,
-            Some(s) => path == s || is_strictly_under(path, s),
+        if self.scopes.is_empty() {
+            return true;
         }
+        self.scopes.iter().any(|s| path == s || is_strictly_under(path, s))
     }
 
     pub fn covers_folder(&self, folder: &SafePath) -> bool {
         self.allows_read(Some(folder))
     }
 
-    /// Validates a `TokenAuth` loaded from SQLite (fail closed on malformed stored scope).
+    /// Validates a `TokenAuth` loaded from SQLite (fail closed on malformed or oversized stored scope).
     fn from_db(read_only: bool, scope: Option<String>) -> Result<Self> {
-        let scope = match scope {
-            None => None,
-            Some(raw) => Some(SafePath::new(&raw).map_err(|_| Error::Invalid("invalid token scope".into()))?),
+        let Some(raw) = scope else {
+            return Ok(Self {
+                read_only,
+                scopes: Vec::new(),
+            });
         };
-        Ok(Self { read_only, scope })
+        if raw.is_empty() {
+            return Err(Error::Invalid("invalid token scope".into()));
+        }
+        let mut scopes = Vec::new();
+        for line in raw.split('\n') {
+            if scopes.len() >= MAX_TOKEN_SCOPES {
+                return Err(Error::Invalid("invalid token scope".into()));
+            }
+            scopes.push(SafePath::new(line).map_err(|_| Error::Invalid("invalid token scope".into()))?);
+        }
+        Ok(Self::new(read_only, scopes))
     }
 }
 
-/// Parses an optional folder scope entered by a user (`/mcp/` -> `Some("mcp")`, empty -> `None`).
+/// Parses one optional folder scope entered by a user (`/mcp/` -> `Some("mcp")`, empty -> `None`).
 pub fn parse_token_scope(raw: &str) -> std::result::Result<Option<SafePath>, &'static str> {
     let trimmed = raw.trim().trim_matches('/');
     if trimmed.is_empty() {
@@ -355,6 +410,21 @@ pub fn parse_token_scope(raw: &str) -> std::result::Result<Option<SafePath>, &'s
     SafePath::new(trimmed)
         .map(Some)
         .map_err(|_| "Invalid folder path: nothing was created.")
+}
+
+/// Parses multiple optional folder scope inputs from the Account form (empty entries skipped, capped at
+/// `MAX_TOKEN_SCOPES`, canonicalized).
+pub fn parse_token_scopes(raws: &[String]) -> std::result::Result<Vec<SafePath>, &'static str> {
+    let mut scopes = Vec::new();
+    for raw in raws {
+        if let Some(p) = parse_token_scope(raw)? {
+            if scopes.len() >= MAX_TOKEN_SCOPES {
+                return Err("Too many folders (16 maximum): nothing was created.");
+            }
+            scopes.push(p);
+        }
+    }
+    Ok(canonicalize_scopes(scopes))
 }
 
 /// User authenticated in a tenant. The only path to the user's data root.
@@ -378,11 +448,20 @@ impl UserCtx {
     pub fn is_read_only(&self) -> bool {
         self.access.is_read_only()
     }
-    pub fn scope(&self) -> Option<&SafePath> {
-        self.access.scope()
+    pub fn scopes(&self) -> &[SafePath] {
+        self.access.scopes()
+    }
+    pub fn is_scoped(&self) -> bool {
+        self.access.is_scoped()
+    }
+    pub fn scope_key(&self) -> Option<String> {
+        self.access.scope_key()
     }
     pub fn is_restricted(&self) -> bool {
         self.access.is_restricted()
+    }
+    pub fn is_scope_root(&self, path: Option<&SafePath>) -> bool {
+        self.access.is_scope_root(path)
     }
     pub fn allows_read(&self, path: Option<&SafePath>) -> bool {
         self.access.allows_read(path)
@@ -446,14 +525,16 @@ pub fn new_app_password_with_access(
     access: &TokenAccess,
 ) -> Result<String> {
     let secret = random_hex::<32>()?;
+    let canonical = TokenAccess::new(access.read_only, access.scopes.clone());
+    let key = canonical.scope_key();
     db.token_add(
         t,
         &random_hex::<16>()?,
         user,
         &t.mac(secret.as_bytes()),
         label,
-        access.read_only,
-        access.scope.as_ref().map(SafePath::as_str),
+        canonical.read_only,
+        key.as_deref(),
     )?;
     Ok(secret)
 }
@@ -1617,37 +1698,39 @@ pub(crate) mod tests {
     fn token_access_boundaries() {
         let sp = |s: &str| SafePath::new(s).unwrap();
         let rw = TokenAccess::default();
-        assert!(!rw.is_read_only() && rw.scope().is_none() && !rw.is_restricted());
+        assert!(!rw.is_read_only() && !rw.is_scoped() && !rw.is_restricted());
         assert!(rw.allows_read(None) && rw.allows_write(None));
         assert!(rw.allows_read(Some(&sp("a/b"))) && rw.allows_write(Some(&sp("a/b"))));
         assert!(rw.allows_mkdir(&sp("a")));
 
-        let ro = TokenAccess {
-            read_only: true,
-            scope: None,
-        };
+        let ro = TokenAccess::new(true, vec![]);
         assert!(ro.is_read_only() && ro.is_restricted());
         assert!(ro.allows_read(None) && ro.allows_read(Some(&sp("a"))));
         assert!(!ro.allows_write(None) && !ro.allows_write(Some(&sp("a"))) && !ro.allows_mkdir(&sp("a")));
 
-        let scoped = TokenAccess {
-            read_only: false,
-            scope: Some(sp("Work/MCP")),
-        };
-        assert!(!scoped.is_read_only() && scoped.is_restricted());
+        let scoped = TokenAccess::new(false, vec![sp("Work/MCP"), sp("llm"), sp("Work/MCP/sub"), sp("llm")]);
+        assert_eq!(scoped.scopes(), &[sp("Work/MCP"), sp("llm")]);
+        assert_eq!(scoped.scope_key().as_deref(), Some("Work/MCP\nllm"));
+        assert!(!scoped.is_read_only() && scoped.is_restricted() && scoped.is_scoped());
+        assert!(scoped.is_scope_root(Some(&sp("Work/MCP"))) && scoped.is_scope_root(Some(&sp("llm"))));
+        assert!(!scoped.is_scope_root(Some(&sp("Work/MCP/a.txt"))));
         assert!(scoped.allows_read(Some(&sp("Work/MCP"))));
         assert!(scoped.allows_read(Some(&sp("Work/MCP/a.txt"))));
-        assert!(scoped.allows_read(Some(&sp("Work/MCP/sub/b.txt"))));
+        assert!(scoped.allows_read(Some(&sp("llm"))));
+        assert!(scoped.allows_read(Some(&sp("llm/note.md"))));
         assert!(!scoped.allows_read(None));
         assert!(!scoped.allows_read(Some(&sp("Work"))));
         assert!(!scoped.allows_read(Some(&sp("Work/MCP2"))));
-        assert!(!scoped.allows_read(Some(&sp("Work/MCP2/a.txt"))));
+        assert!(!scoped.allows_read(Some(&sp("llm2/a.txt"))));
         assert!(!scoped.allows_read(Some(&sp("Other"))));
         assert!(scoped.allows_write(Some(&sp("Work/MCP/a.txt"))));
+        assert!(scoped.allows_write(Some(&sp("llm/note.md"))));
         assert!(!scoped.allows_write(Some(&sp("Work/MCP"))));
+        assert!(!scoped.allows_write(Some(&sp("llm"))));
         assert!(!scoped.allows_write(None));
         assert!(!scoped.allows_write(Some(&sp("Work/MCP2/a.txt"))));
         assert!(scoped.allows_mkdir(&sp("Work/MCP")));
+        assert!(scoped.allows_mkdir(&sp("llm")));
         assert!(scoped.allows_mkdir(&sp("Work/MCP/sub")));
         assert!(!scoped.allows_mkdir(&sp("Work")));
         assert!(!scoped.allows_mkdir(&sp("Work/MCP2")));
@@ -1656,10 +1739,7 @@ pub(crate) mod tests {
         assert!(!scoped.covers_folder(&sp("Work")));
         assert!(!scoped.covers_folder(&sp("Work/MCP2")));
 
-        let scoped_ro = TokenAccess {
-            read_only: true,
-            scope: Some(sp("mcp")),
-        };
+        let scoped_ro = TokenAccess::new(true, vec![sp("mcp")]);
         assert!(scoped_ro.allows_read(Some(&sp("mcp"))) && scoped_ro.allows_read(Some(&sp("mcp/a"))));
         assert!(!scoped_ro.allows_read(Some(&sp("mcp2"))));
         assert!(!scoped_ro.allows_write(Some(&sp("mcp/a"))) && !scoped_ro.allows_mkdir(&sp("mcp")));
@@ -1671,6 +1751,12 @@ pub(crate) mod tests {
             parse_token_scope("e\u{301}te\u{301}").unwrap(),
             Some(sp("\u{e9}t\u{e9}"))
         );
+        assert_eq!(
+            parse_token_scopes(&[" /reboot/grub/ ".into(), "".into(), "llm".into(), "llm/sub".into()]).unwrap(),
+            vec![sp("llm"), sp("reboot/grub")]
+        );
+        let too_many: Vec<String> = (0..=MAX_TOKEN_SCOPES).map(|i| format!("d{i}")).collect();
+        assert!(parse_token_scopes(&too_many).is_err());
         let over = (0..65).map(|_| "a").collect::<Vec<_>>().join("/");
         for bad in ["../x", ".trash", ".trash/a", ".beastbox-tmp", "a//b", "a\\b", &over] {
             assert!(parse_token_scope(bad).is_err(), "{bad}");
@@ -1686,62 +1772,26 @@ pub(crate) mod tests {
         let sp = |s: &str| SafePath::new(s).unwrap();
 
         let full_pw = new_app_password(&db, &a, "alice", "full").unwrap();
-        let ro_pw = new_app_password_with_access(
+        let ro_pw = new_app_password_with_access(&db, &a, "alice", "ro", &TokenAccess::new(true, vec![])).unwrap();
+        let scoped_pw =
+            new_app_password_with_access(&db, &a, "alice", "mcp-rw", &TokenAccess::new(false, vec![sp("mcp")]))
+                .unwrap();
+        let multi_pw = new_app_password_with_access(
             &db,
             &a,
             "alice",
-            "ro",
-            &TokenAccess {
-                read_only: true,
-                scope: None,
-            },
-        )
-        .unwrap();
-        let scoped_pw = new_app_password_with_access(
-            &db,
-            &a,
-            "alice",
-            "mcp-rw",
-            &TokenAccess {
-                read_only: false,
-                scope: Some(sp("mcp")),
-            },
-        )
-        .unwrap();
-        let scoped_ro_pw = new_app_password_with_access(
-            &db,
-            &a,
-            "alice",
-            "mcp-ro",
-            &TokenAccess {
-                read_only: true,
-                scope: Some(sp("Work/MCP")),
-            },
+            "multi-ro",
+            &TokenAccess::new(true, vec![sp("reboot/grub"), sp("llm")]),
         )
         .unwrap();
 
         for (pw, expected) in [
             (full_pw.as_str(), TokenAccess::default()),
+            (ro_pw.as_str(), TokenAccess::new(true, vec![])),
+            (scoped_pw.as_str(), TokenAccess::new(false, vec![sp("mcp")])),
             (
-                ro_pw.as_str(),
-                TokenAccess {
-                    read_only: true,
-                    scope: None,
-                },
-            ),
-            (
-                scoped_pw.as_str(),
-                TokenAccess {
-                    read_only: false,
-                    scope: Some(sp("mcp")),
-                },
-            ),
-            (
-                scoped_ro_pw.as_str(),
-                TokenAccess {
-                    read_only: true,
-                    scope: Some(sp("Work/MCP")),
-                },
+                multi_pw.as_str(),
+                TokenAccess::new(true, vec![sp("llm"), sp("reboot/grub")]),
             ),
         ] {
             let u_basic = verify_basic(&db, &a, &basic("alice", pw)).unwrap().unwrap();
@@ -1750,8 +1800,12 @@ pub(crate) mod tests {
             assert_eq!(u_bearer.access(), &expected);
         }
 
-        // Corrupted stored scope must fail closed (never degrade to unrestricted).
-        for bad in ["../escape", ".trash", ""] {
+        // Corrupted or oversized stored scope must fail closed (never degrade to unrestricted).
+        let over_cap = (0..=MAX_TOKEN_SCOPES)
+            .map(|i| format!("d{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for bad in ["../escape", ".trash", "", "llm\n../bad", "llm\n", &over_cap] {
             db.exec_for_test(&format!("UPDATE app_token SET scope = '{bad}' WHERE label = 'mcp-rw'"));
             assert!(verify_basic(&db, &a, &basic("alice", &scoped_pw)).is_err(), "{bad}");
             assert!(verify_bearer(&db, &a, &format!("Bearer {scoped_pw}")).is_err(), "{bad}");
@@ -1771,10 +1825,7 @@ pub(crate) mod tests {
             let target = SafePath::new(&target_segs.join("/")).unwrap();
             let sibling = SafePath::new(&format!("{}x", scope.as_str())).unwrap();
             let child = SafePath::new(&format!("{}/file.txt", scope.as_str())).unwrap();
-            let access = TokenAccess {
-                read_only,
-                scope: Some(scope.clone()),
-            };
+            let access = TokenAccess::new(read_only, vec![scope.clone()]);
             proptest::prop_assert!(!access.allows_read(None));
             proptest::prop_assert!(!access.allows_write(None));
             proptest::prop_assert!(!access.allows_write(Some(&scope)));

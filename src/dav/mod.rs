@@ -608,7 +608,7 @@ async fn propfind(
             Want::Props(p) if p.iter().any(|(n, l)| n == NS_OC && l == "share-types") => links(),
             _ => Shared::new(),
         };
-        let is_scope_root = access.scope().is_some() && path.as_ref() == access.scope();
+        let is_scope_root = access.is_scope_root(path.as_ref());
         let mut out = String::from(MULTISTATUS);
         render(
             &mut out,

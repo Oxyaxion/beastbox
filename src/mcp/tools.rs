@@ -273,21 +273,33 @@ async fn search(ctx: &Context, input: SearchInput) -> Result<Value, CallError> {
         return invalid("query must contain between 1 and 200 characters");
     }
     let limit = bounded(input.limit, 50, crate::index::LIMIT, "limit")?;
-    let scope = match input.path.as_deref() {
+    let mut query = crate::index::Query::parse(&input.query);
+    if query.is_empty() {
+        return invalid("query has no searchable term or filter");
+    }
+    let scope_label = match input.path.as_deref() {
         Some(p) => {
             let parsed = path(p, true)?;
             if !ctx.user.allows_read(parsed.as_ref()) {
                 return Err(status_error(StatusCode::FORBIDDEN));
             }
-            parsed
+            let label = parsed.as_ref().map_or("", SafePath::as_str).to_owned();
+            query.under = parsed;
+            label
         }
-        None => ctx.user.scope().cloned(),
+        None => match ctx.user.scopes() {
+            [] => String::new(),
+            [one] => {
+                query.under = Some(one.clone());
+                one.as_str().to_owned()
+            }
+            many => {
+                query.under_any = many.to_vec();
+                many.iter().map(SafePath::as_str).collect::<Vec<_>>().join(", ")
+            }
+        },
     };
-    let mut query = crate::index::Query::parse(&input.query);
-    if query.is_empty() {
-        return invalid("query has no searchable term or filter");
-    }
-    query.under = scope;
+    let explicit_path = input.path.is_some();
     let user = ctx.user.clone();
     let user_warm = user.clone();
     user.tenant()
@@ -297,7 +309,8 @@ async fn search(ctx: &Context, input: SearchInput) -> Result<Value, CallError> {
         .map_err(|e| io_error(&e))?;
     run_blocking(move || {
         let root = user.root()?;
-        if let Some(scope) = query.under.as_ref()
+        if explicit_path
+            && let Some(scope) = query.under.as_ref()
             && !root.meta(Some(scope))?.is_dir
         {
             return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -318,7 +331,7 @@ async fn search(ctx: &Context, input: SearchInput) -> Result<Value, CallError> {
             "hits": hits,
             "more": more,
             "incomplete": found.incomplete,
-            "scope": query.under.as_ref().map(SafePath::as_str).unwrap_or(""),
+            "scope": scope_label,
         }))
     })
     .await

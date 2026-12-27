@@ -82,7 +82,7 @@ pub async fn trashbin(
     if params.get("user").map(String::as_str) != Some(u.user()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if u.scope().is_some() {
+    if u.is_scoped() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let Some(at) = parse(params.get("path").map_or("", String::as_str)) else {

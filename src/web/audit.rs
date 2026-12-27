@@ -457,12 +457,12 @@ async fn every_page_passes_the_audit() {
         "POST",
         "/web/account/tokens",
         &[A, ("cookie", mc.as_str())],
-        &format!("csrf={mcsrf}&for=mcp&label=Claude&access=ro&scope=mcp&password=pw-alice"),
+        &format!("csrf={mcsrf}&for=mcp&label=Claude&access=ro&scope=mcp&scope=reboot%2Fgrub&password=pw-alice"),
     )
     .await
     .2;
     assert!(
-        mcp_created.contains("mcpServers") && mcp_created.contains("Read only · Folder: mcp"),
+        mcp_created.contains("mcpServers") && mcp_created.contains("Read only · Folders: mcp, reboot/grub"),
         "the one-time MCP config snippet and restricted access display are audited"
     );
     pages.push(("/web/account/tokens (mcp)".into(), mcp_created));
