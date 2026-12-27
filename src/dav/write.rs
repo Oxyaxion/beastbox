@@ -394,10 +394,10 @@ fn not_allowed() -> Response {
 
 /// `PUT`: streamed upload, atomic write (§0.2), `If-Match`, `OC-Checksum`, `X-OC-Mtime`, quota.
 pub(super) async fn put(d: &Dav, path: Option<SafePath>, h: &HeaderMap, body: Body) -> Response {
-    let Some(path) = path else { return not_allowed() };
-    if !d.u.allows_write(Some(&path)) {
+    if !d.u.allows_write(path.as_ref()) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Some(path) = path else { return not_allowed() };
     if let Err(r) = writable(d).await {
         return r;
     }
@@ -433,6 +433,9 @@ pub(super) async fn put(d: &Dav, path: Option<SafePath>, h: &HeaderMap, body: Bo
 
 /// `MKCOL`: creates a folder (body forbidden). Already exists → 405; parent missing → 409.
 pub(super) async fn mkcol(d: &Dav, path: Option<SafePath>, h: &HeaderMap) -> Response {
+    if d.u.is_read_only() || (d.u.scope().is_some() && path.is_none()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(path) = path else { return not_allowed() };
     if !d.u.allows_mkdir(&path) {
         return StatusCode::FORBIDDEN.into_response();

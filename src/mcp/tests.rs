@@ -2207,7 +2207,75 @@ async fn restricted_tokens_mcp_profiles_and_isolation() {
         403
     );
 
-    // 5. Full key alongside restricted keys still writes outside `mcp/`, and beta key stays isolated.
+    // 5. Cross-scope upload poisoning refused via MCP in both directions, and same-tenant user `bob` isolated.
+    let full_up = succeeded(&tool(&e, A.1, &full, "files_upload_start", json!({})).await)["uploadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_upload_chunk",
+                json!({"uploadId": full_up, "part": 1, "content": "x"})
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_upload_finish",
+                json!({"uploadId": full_up, "path": "mcp/x.bin"})
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "files_upload_abort", json!({"uploadId": full_up})).await),
+        403
+    );
+    let sc_up = succeeded(&tool(&e, A.1, &scoped, "files_upload_start", json!({})).await)["uploadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &full,
+                "files_upload_chunk",
+                json!({"uploadId": sc_up, "part": 1, "content": "x"})
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &full, "files_upload_abort", json!({"uploadId": sc_up})).await),
+        403
+    );
+    e.state.db.user_add(&t_alpha, "bob", "h", false).unwrap();
+    std::fs::create_dir(e.a_root.path().join("bob")).unwrap();
+    crate::fs::Root::open_dir(&e.a_root.path().join("bob"))
+        .unwrap()
+        .ensure_layout()
+        .unwrap();
+    let bob_scoped = mk_bearer(&t_alpha, "bob", "bob-mcp", false, Some("mcp"));
+    assert_eq!(
+        error_status(&tool(&e, A.1, &bob_scoped, "files_get", json!({"path": "mcp/a.txt"})).await),
+        404
+    );
+
+    // 6. Full key alongside restricted keys still writes outside `mcp/`, and beta key stays isolated.
     create(&e, &full, "still-full.txt", "ok").await;
     assert_eq!(
         rpc(

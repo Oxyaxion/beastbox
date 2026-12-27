@@ -4027,7 +4027,83 @@ pub(crate) mod tests {
 
         // GET / HEAD / PROPFIND boundaries & permissions.
         let pf_props = r#"<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:ocs="http://open-collaboration-services.org/ns"><d:prop><oc:permissions/><ocs:share-permissions/><oc:share-types/></d:prop></d:propfind>"#;
-        let pf_h = |auth: &'static str| [A, ("authorization", auth), ("depth", "1")];
+        // Authorization runs before path-shape (405) or body-parse (400) checks on PUT /, MKCOL /, and PROPPATCH.
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/", &roh, "x").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/", &sh, "x").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/", &roh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PROPPATCH", "/remote.php/dav/files/alice/mcp/a.txt", &sroh, "<bad")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PROPPATCH", "/remote.php/dav/files/alice/out.txt", &sh, "<bad")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        // COPY overwrite onto the scope directory itself -> 403.
+        let cp_onto_scope = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/mcp"),
+            ("overwrite", "T"),
+        ];
+        assert_eq!(
+            status(app, "COPY", "/remote.php/dav/files/alice/mcp/a.txt", &cp_onto_scope).await,
+            StatusCode::FORBIDDEN
+        );
+        // Regular file at scope path reports read-only `G` permissions (cannot be overwritten/deleted).
+        let file_scope = mk_tok(&t_alpha, "alice", "file-scope", false, Some("out.txt"));
+        let (s, _, body) = call(
+            app,
+            "PROPFIND",
+            "/remote.php/dav/files/alice/out.txt",
+            &[A, ("authorization", file_scope.as_str()), ("depth", "0")],
+            pf_props,
+        )
+        .await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        assert!(
+            body.contains("<oc:permissions>G</oc:permissions>") && !body.contains("GDNVW"),
+            "{body}"
+        );
+        // Same-tenant other user (`bob`) is isolated from `alice`'s restricted tokens.
+        e.state.db.user_add(&t_alpha, "bob", "h", false).unwrap();
+        std::fs::create_dir(e.a_root.path().join("bob")).unwrap();
+        crate::fs::Root::open_dir(&e.a_root.path().join("bob"))
+            .unwrap()
+            .ensure_layout()
+            .unwrap();
+        let bob_scoped = mk_tok(&t_alpha, "bob", "bob-mcp", false, Some("mcp"));
+        assert_eq!(
+            status(
+                app,
+                "GET",
+                "/remote.php/dav/files/alice/mcp/a.txt",
+                &[A, ("authorization", bob_scoped.as_str())]
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(app, "GET", "/remote.php/dav/files/bob/mcp/a.txt", &sh).await,
+            StatusCode::NOT_FOUND
+        );
         assert_eq!(
             status(app, "HEAD", "/remote.php/dav/files/alice/", &sh).await,
             StatusCode::FORBIDDEN
@@ -4113,7 +4189,6 @@ pub(crate) mod tests {
             body.contains("<oc:permissions>G</oc:permissions>") && !body.contains("GDNVW"),
             "{body}"
         );
-        let _ = pf_h;
 
         // Chunked uploads: read-only refused; scoped allowed into `mcp/` only; staging isolated across scopes!
         assert_eq!(
@@ -4590,5 +4665,19 @@ pub(crate) mod tests {
             .await,
             StatusCode::OK
         );
+
+        // Narrower (`Notes/Sub`) or sibling (`Notes2`) scope does not cover `Notes`.
+        for bad_scope in ["Notes/Sub", "Notes2"] {
+            let tok = mk_tok(bad_scope, false, Some(bad_scope));
+            let bh = [A, ("authorization", tok.as_str())];
+            assert_eq!(
+                status(app, "GET", "/index.php/apps/notes/api/v1/notes", &bh).await,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                status(app, "GET", "/index.php/apps/notes/api/v1/settings", &bh).await,
+                StatusCode::FORBIDDEN
+            );
+        }
     }
 }

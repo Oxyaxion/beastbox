@@ -2295,6 +2295,44 @@ mod tests {
         assert!(db.user_oidc_link(&a, "bob", "https://auth.example", "s").is_err());
     }
 
+    #[test]
+    fn upgrade_adds_token_access_columns() {
+        let (reg, _a, _b) = two_tenants();
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("app.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            let before = MIGRATIONS
+                .iter()
+                .position(|m| m.contains("app_token ADD COLUMN read_only"))
+                .unwrap();
+            for sql in &MIGRATIONS[..before] {
+                c.execute_batch(sql).unwrap();
+            }
+            c.pragma_update(None, "user_version", i64::try_from(before).unwrap())
+                .unwrap();
+            c.execute_batch(
+                "INSERT INTO tenant (tenant_id, created_at) VALUES ('alpha', 0);
+                 INSERT INTO user (tenant_id, user_id, password_hash, role, created_at)
+                     VALUES ('alpha', 'alice', 'h', 'user', 0);
+                 INSERT INTO app_token (tenant_id, token_id, user_id, mac, label, created_at)
+                     VALUES ('alpha', 'legacy', 'alice', X'0909090909090909090909090909090909090909090909090909090909090909', 'old', 0);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.sync_tenants(reg.all()).unwrap();
+        let a = reg.by_name("alpha").unwrap();
+        let auth = db.token_user(&a, &[9; 32]).unwrap().unwrap();
+        assert_eq!(
+            (auth.user_id.as_str(), auth.read_only, auth.scope),
+            ("alice", false, None)
+        );
+        let rows = db.token_list(&a, "alice").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].read_only && rows[0].scope.is_none());
+    }
+
     /// Model test of the account state machine (proptest): random adds, links, password recoveries, disabling and
     /// enabling, on two tenants, each refused step ignored. After every class of step: no account has a password and
     /// an identity together, and a `(tenant, issuer, subject)` maps to at most one account.

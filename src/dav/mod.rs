@@ -222,10 +222,15 @@ async fn dispatch(d: Dav, raw: &str, req: Request) -> Response {
                 None => (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, ALLOW)]).into_response(),
             }
         }
-        "PROPPATCH" => match small_body(body).await {
-            Ok(b) => write::proppatch(&d, path, &b).await,
-            Err(r) => r,
-        },
+        "PROPPATCH" => {
+            if !d.u.allows_write(path.as_ref()) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            match small_body(body).await {
+                Ok(b) => write::proppatch(&d, path, &b).await,
+                Err(r) => r,
+            }
+        }
         "PUT" => write::put(&d, path, h, body).await,
         "MKCOL" => write::mkcol(&d, path, h).await,
         "DELETE" => write::delete(&d, path, h).await,
@@ -420,9 +425,9 @@ fn render(
         // The href ends with the (encoded) name: the extension is readable as is.
         (NS_NC, "has-preview") => Some(has_preview(href, m)),
         (NS_OC, "permissions") if access.is_restricted() => Some(
-            if access.is_read_only() {
+            if access.is_read_only() || (is_scope_root && !m.is_dir) {
                 "<oc:permissions>G</oc:permissions>"
-            } else if is_scope_root && m.is_dir {
+            } else if is_scope_root {
                 "<oc:permissions>GCK</oc:permissions>"
             } else if m.is_dir {
                 "<oc:permissions>GDNVCK</oc:permissions>"
@@ -860,6 +865,7 @@ pub mod fuzz {
             &want,
             None,
             &Shared::new(),
+            (&TokenAccess::default(), false),
         );
         out.push_str("</d:multistatus>");
         let mut r = quick_xml::reader::NsReader::from_reader(out.as_bytes());
