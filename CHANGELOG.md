@@ -20,6 +20,9 @@ in `git log vX.Y.Z-1..vX.Y.Z`.
 - **Account page layout** (`/web/account`): detached the three device/software connection disclosures (QR code, rclone/WebDAV, MCP) from the **Connected devices** card into a dedicated **Connect a device or software** section below it, matching the visual hierarchy of the other account settings.
 - **Dependencies & bench builds**: updated crate dependencies and added `BEASTBOX_VERSION` support for test-bench release binaries (`scripts/vm.sh release-binary`).
 
+### Fixed
+- **Mixed file/folder NFC collision in `copy_tree` / `restore_from`** (`fs`): when a source directory contains both a file and a folder that normalize to the same NFC name (e.g. `é.txt` and `e\u{301}.txt`, caught by `fuzz_restore`), the colliding second entry is now skipped and counted instead of aborting the copy with `IsADirectory`.
+
 ### Security
 - Fail-closed parsing of persisted token scopes and `read_only` flags, prefix-safe scope boundary matching (`mcp` never matches `mcp2`), scope-root protection against rename/delete/overwrite, cross-scope upload chunk isolation via `user.beastbox.scope` xattr, input length caps before tag/glob normalization, and linear-time ASCII case-insensitive matching in `files_grep`.
 

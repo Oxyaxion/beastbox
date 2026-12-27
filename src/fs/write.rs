@@ -463,10 +463,14 @@ impl Root {
         to: &SafePath,
         rep: &mut CopyReport,
     ) -> io::Result<()> {
-        // Inside the copy, a name already taken (two source names with the same NFC form, or a client writing there
-        // meanwhile) is passed over and counted; at the top of the copy, it fails the copy.
+        // Inside the copy, a name already taken (two source names with the same NFC form — file/file,
+        // dir/dir, or file/dir — or a client writing there meanwhile) is passed over and counted;
+        // at the top of the copy, it fails the copy.
         let taken = |e: &io::Error, t: &SafePath| {
-            t != to && (e.kind() == io::ErrorKind::AlreadyExists || is(e, Refused::Precondition))
+            t != to
+                && (e.kind() == io::ErrorKind::AlreadyExists
+                    || e.kind() == io::ErrorKind::IsADirectory
+                    || is(e, Refused::Precondition))
         };
         let mut stack = vec![(from.clone(), to.clone(), is_dir)];
         while let Some((f, t, is_dir)) = stack.pop() {
@@ -1335,13 +1339,22 @@ mod tests {
             std::fs::create_dir_all(p.join(d)).unwrap();
             std::fs::write(p.join(d).join("x.txt"), d).unwrap();
         }
+        // Mixed file/folder NFC collision (found by fuzz_restore): whichever order readdir yields,
+        // the second entry is passed over rather than failing the restore with IsADirectory.
+        std::fs::create_dir_all(p.join("T/dupmix1/e\u{301}.txt")).unwrap();
+        std::fs::write(p.join("T/dupmix1/\u{e9}.txt"), b"nfc-file").unwrap();
+        std::fs::create_dir_all(p.join("T/dupmix2/\u{e9}.txt")).unwrap();
+        std::fs::write(p.join("T/dupmix2/e\u{301}.txt"), b"nfd-file").unwrap();
         std::fs::write(p.join("top.txt"), b"top").unwrap();
 
         let rep = live.restore_from(&snap, &sp("T"), &sp("R")).unwrap();
         let read = |q: &str| std::fs::read(d.path().join(q)).unwrap();
-        // zero, big, leaf, été, 3 names, one of dup, dupd's x.txt; R, vide, dup, dupd and one of it, 40 levels; the
-        // other of dup, the other of dupd.
-        assert_eq!((rep.files, rep.dirs, rep.skipped), (9, 45, 2), "{rep:?}");
+        // zero, big, leaf, été, 3 names, one of dup, dupd's x.txt; R, vide, dup, dupd and one of it, 40 levels,
+        // dupmix1, dupmix2 (plus whichever of file/dir won in each mixed pair); 4 NFC collisions skipped.
+        assert_eq!(rep.files + rep.dirs, 9 + 45 + 4, "{rep:?}");
+        assert_eq!(rep.skipped, 4, "{rep:?}");
+        assert_eq!(std::fs::read_dir(d.path().join("R/dupmix1")).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(d.path().join("R/dupmix2")).unwrap().count(), 1);
         assert_eq!(std::fs::read_dir(d.path().join("R/dupd")).unwrap().count(), 1);
         assert_eq!(
             read("R/\u{e9}t\u{e9}.txt"),
