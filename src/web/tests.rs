@@ -5828,3 +5828,163 @@ async fn account_notes_settings_ui_and_api_sync() {
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+#[tokio::test]
+async fn account_restricted_app_keys_form_and_display() {
+    let e = crate::http::tests::env_with(crate::http::Settings {
+        mcp: vec![("alpha".into(), true)],
+        ..crate::http::Settings::default()
+    });
+    let app = &e.app;
+    std::fs::write(disk(&e).join("plain.txt"), b"x").unwrap();
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    let h = [A, ("cookie", cookie.as_str())];
+    let h_fr = [A, ("cookie", cookie.as_str()), ("accept-language", "fr")];
+
+    let extract_secret = |page: &str| -> String {
+        let box_html = page.split("class=\"info secret\"").nth(1).unwrap();
+        let box_end = box_html.split("</div>").next().unwrap();
+        box_end
+            .rsplit("<code>")
+            .next()
+            .unwrap()
+            .split("</code>")
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+
+    // 1. Full access (WebDAV form).
+    let (s, _, page) = call(
+        app,
+        "POST",
+        "/web/account/tokens",
+        &h,
+        &format!("csrf={csrf}&label=rclone&access=rw&scope=&password=pw-alice"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(page.contains("Full access"), "{page}");
+    let full_key = extract_secret(&page);
+    let full_basic = basic("alice", &full_key);
+    let fh = [A, ("authorization", full_basic.as_str())];
+    assert_eq!(
+        call(app, "PUT", "/remote.php/dav/files/alice/ok.txt", &fh, "hi")
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+
+    // 2. Read-only unrestricted (MCP form).
+    let (s, _, page) = call(
+        app,
+        "POST",
+        "/web/account/tokens",
+        &h,
+        &format!("csrf={csrf}&for=mcp&label=Claude+RO&access=ro&scope=&password=pw-alice"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(page.contains("Read only") && page.contains("mcpServers"), "{page}");
+    let ro_key = extract_secret(&page);
+    assert_eq!(
+        call(
+            app,
+            "PUT",
+            "/remote.php/dav/files/alice/ro-blocked.txt",
+            &[A, ("authorization", &basic("alice", &ro_key))],
+            "x"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Scoped writable (folder does not exist yet, leading/trailing slashes normalized).
+    let (s, _, page) = call(
+        app,
+        "POST",
+        "/web/account/tokens",
+        &h,
+        &format!("csrf={csrf}&for=mcp&label=Claude+MCP&access=rw&scope=%2Fmcp%2F&password=pw-alice"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(page.contains("Folder: mcp"), "{page}");
+    let sc_key = extract_secret(&page);
+    let sc_basic = basic("alice", &sc_key);
+    assert_eq!(
+        status(
+            app,
+            "MKCOL",
+            "/remote.php/dav/files/alice/mcp",
+            &[A, ("authorization", sc_basic.as_str())]
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            app,
+            "PUT",
+            "/remote.php/dav/files/alice/outside.txt",
+            &[A, ("authorization", sc_basic.as_str())],
+            "no"
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. Scoped read-only with NFD accent -> normalized to NFC and rendered in French too.
+    let (s, _, page) = call(
+        app,
+        "POST",
+        "/web/account/tokens",
+        &h,
+        &format!("csrf={csrf}&label=Archive&access=ro&scope=e%CC%81te%CC%81&password=pw-alice"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(page.contains("Read only · Folder: été"), "{page}");
+    let (_, _, page_fr) = call(app, "GET", "/web/account", &h_fr, "").await;
+    assert!(
+        page_fr.contains("Accès complet")
+            && page_fr.contains("Lecture seule")
+            && page_fr.contains("Dossier : mcp")
+            && page_fr.contains("Lecture seule · Dossier : été"),
+        "{page_fr}"
+    );
+
+    // 5. Invalid inputs: 400 and no new token created.
+    let t = e.state.registry.by_name("alpha").unwrap();
+    let count_before = e.state.db.token_list(&t, "alice").unwrap().len();
+    assert_eq!(count_before, 4);
+    for (body, needle) in [
+        (
+            format!("csrf={csrf}&label=bad&access=admin&password=pw-alice"),
+            "Invalid access level",
+        ),
+        (
+            format!("csrf={csrf}&label=bad&access=rw&scope=..%2Fsecret&password=pw-alice"),
+            "Invalid folder path",
+        ),
+        (
+            format!("csrf={csrf}&label=bad&access=rw&scope=.trash&password=pw-alice"),
+            "Invalid folder path",
+        ),
+        (
+            format!("csrf={csrf}&label=bad&access=rw&scope=plain.txt&password=pw-alice"),
+            "A file already exists at this path",
+        ),
+        (
+            format!("csrf={csrf}&label=bad&access=rw&scope=plain.txt%2Fsub&password=pw-alice"),
+            "A file already exists at this path",
+        ),
+    ] {
+        let (s, _, page) = call(app, "POST", "/web/account/tokens", &h, &body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        assert!(page.contains(needle), "{needle} not in {page}");
+    }
+    assert_eq!(e.state.db.token_list(&t, "alice").unwrap().len(), count_before);
+}

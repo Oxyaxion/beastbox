@@ -3795,6 +3795,7 @@ struct TokenLine {
     /// Icon: `phone`, `desktop` or `key` (other software), from the name given by the Login Flow.
     kind: &'static str,
     label: String,
+    access: String,
     created: String,
     used: String,
 }
@@ -4004,6 +4005,12 @@ async fn account_tf(
                     _ => "key",
                 },
                 label: t.label,
+                access: match (t.read_only, t.scope.as_deref()) {
+                    (false, None) => lang.t("Full access").into(),
+                    (true, None) => lang.t("Read only").into(),
+                    (false, Some(s)) => format!("{} {s}", lang.t("Folder:")),
+                    (true, Some(s)) => format!("{} · {} {s}", lang.t("Read only"), lang.t("Folder:")),
+                },
                 created: render::date(t.created_at),
                 used: match (t.last_used_at, t.expires_at) {
                     (None, Some(e)) => match lang {
@@ -4712,9 +4719,59 @@ async fn token_create(
         .take(64)
         .collect();
     let for_mcp = form_field(&body, "for").as_deref() == Some("mcp");
+    let read_only = match form_field(&body, "access").as_deref() {
+        None | Some("" | "rw") => false,
+        Some("ro") => true,
+        Some(_) => {
+            let n = Notice::Tokens(StatusCode::BAD_REQUEST, "Invalid access level: nothing was created.");
+            return account(&app, &w, &origin, lang, n, Default::default()).await;
+        }
+    };
+    let scope = match auth::parse_token_scope(&form_field(&body, "scope").unwrap_or_default()) {
+        Ok(s) => s,
+        Err(msg) => {
+            let n = Notice::Tokens(StatusCode::BAD_REQUEST, msg);
+            return account(&app, &w, &origin, lang, n, Default::default()).await;
+        }
+    };
+    if let Some(ref p) = scope {
+        let (u, p2) = (w.u.clone(), p.clone());
+        match blocking(move || u.root().and_then(|r| r.meta(Some(&p2)))).await {
+            Ok(Ok(m)) if !m.is_dir => {
+                let n = Notice::Tokens(
+                    StatusCode::BAD_REQUEST,
+                    "A file already exists at this path: choose a folder.",
+                );
+                return account(&app, &w, &origin, lang, n, Default::default()).await;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+                let n = Notice::Tokens(
+                    StatusCode::BAD_REQUEST,
+                    "A file already exists at this path: choose a folder.",
+                );
+                return account(&app, &w, &origin, lang, n, Default::default()).await;
+            }
+            Ok(Err(e)) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EMLINK)) => {
+                let n = Notice::Tokens(StatusCode::BAD_REQUEST, "Invalid folder path: nothing was created.");
+                return account(&app, &w, &origin, lang, n, Default::default()).await;
+            }
+            Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(Err(_)) | Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    let access = auth::TokenAccess { read_only, scope };
+    let scoped = access.scope.is_some();
     let (app2, u) = (app.clone(), w.u.clone());
-    match blocking(move || auth::new_app_password(&app2.db, u.tenant(), u.user(), &label)).await {
+    match blocking(move || auth::new_app_password_with_access(&app2.db, u.tenant(), u.user(), &label, &access)).await {
         Ok(Ok(secret)) => {
+            tracing::info!(
+                tenant = t.name(),
+                user = w.u.user(),
+                read_only,
+                scoped,
+                "app key created"
+            );
             account(
                 &app,
                 &w,

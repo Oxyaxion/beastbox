@@ -881,8 +881,8 @@ const FR: &[(&str, &str)] = &[
     ("Connect an AI agent (MCP)", "Connecter un agent IA (MCP)"),
     ("MCP endpoint:", "Adresse MCP :"),
     (
-        "Create a dedicated key for each agent. It has the same read and write access to your files as WebDAV and can be revoked at any time above.",
-        "Créez une clé dédiée pour chaque agent. Elle donne le même accès en lecture et écriture à vos fichiers que WebDAV et peut être révoquée à tout moment ci-dessus.",
+        "Create a dedicated key for each agent. You can limit it to read-only access or a single folder, and revoke it at any time above.",
+        "Créez une clé dédiée pour chaque agent. Vous pouvez la limiter à la lecture seule ou à un seul dossier, et la révoquer à tout moment ci-dessus.",
     ),
     (
         "Copy this configuration into your MCP client now. The key will not be shown again.",
@@ -890,6 +890,25 @@ const FR: &[(&str, &str)] = &[
     ),
     ("App key alone:", "Clé d'application seule :"),
     ("Agent name", "Nom de l'agent"),
+    ("Access", "Accès"),
+    ("Full access", "Accès complet"),
+    ("Read and write", "Lecture et écriture"),
+    ("Read only", "Lecture seule"),
+    ("Folder (optional)", "Dossier (facultatif)"),
+    ("Leave empty for all files.", "Laisser vide pour tous les fichiers."),
+    ("Folder:", "Dossier :"),
+    (
+        "Invalid access level: nothing was created.",
+        "Niveau d'accès invalide : rien n'a été créé.",
+    ),
+    (
+        "Invalid folder path: nothing was created.",
+        "Chemin de dossier invalide : rien n'a été créé.",
+    ),
+    (
+        "A file already exists at this path: choose a folder.",
+        "Un fichier existe déjà à ce chemin : choisissez un dossier.",
+    ),
 ];
 
 #[cfg(test)]
