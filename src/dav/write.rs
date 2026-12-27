@@ -211,6 +211,9 @@ pub(super) async fn proppatch(d: &Dav, path: Option<SafePath>, body: &[u8]) -> R
     let Some(path) = path else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    if !d.u.allows_write(Some(&path)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Err(r) = writable(d).await {
         return r;
     }
@@ -392,6 +395,9 @@ fn not_allowed() -> Response {
 /// `PUT`: streamed upload, atomic write (§0.2), `If-Match`, `OC-Checksum`, `X-OC-Mtime`, quota.
 pub(super) async fn put(d: &Dav, path: Option<SafePath>, h: &HeaderMap, body: Body) -> Response {
     let Some(path) = path else { return not_allowed() };
+    if !d.u.allows_write(Some(&path)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Err(r) = writable(d).await {
         return r;
     }
@@ -428,6 +434,9 @@ pub(super) async fn put(d: &Dav, path: Option<SafePath>, h: &HeaderMap, body: Bo
 /// `MKCOL`: creates a folder (body forbidden). Already exists → 405; parent missing → 409.
 pub(super) async fn mkcol(d: &Dav, path: Option<SafePath>, h: &HeaderMap) -> Response {
     let Some(path) = path else { return not_allowed() };
+    if !d.u.allows_mkdir(&path) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if header_u64(h, "content-length").is_some_and(|n| n > 0) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
@@ -453,6 +462,9 @@ pub(super) async fn delete(d: &Dav, path: Option<SafePath>, h: &HeaderMap) -> Re
     let Some(path) = path else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    if !d.u.allows_write(Some(&path)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Err(r) = writable(d).await {
         return r;
     }
@@ -517,14 +529,28 @@ pub(super) fn dest_path(ours: &str, base: &str, v: &str) -> Result<Option<SafePa
 /// `MOVE` (identity kept) and `COPY` (new identities). `Overwrite: F` → 412 if the destination exists;
 /// otherwise the replaced destination goes to the trash (§0.2).
 pub(super) async fn move_copy(d: &Dav, from: Option<SafePath>, h: &HeaderMap, is_move: bool) -> Response {
+    if d.u.is_read_only() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(from) = from else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    let from_ok = if is_move {
+        d.u.allows_write(Some(&from))
+    } else {
+        d.u.allows_read(Some(&from))
+    };
+    if !from_ok {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let to = match destination(d, &d.base, h) {
         Ok(Some(t)) => t,
         Ok(None) => return StatusCode::FORBIDDEN.into_response(),
         Err(s) => return s.into_response(),
     };
+    if !d.u.allows_write(Some(&to)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     // RFC 4918 §9.8.5 / 9.9.4: source and destination identical → 403, as sabre/dav (before: 204 "replaced").
     if from == to {
         return StatusCode::FORBIDDEN.into_response();

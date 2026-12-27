@@ -49,9 +49,12 @@ pub async fn dav_root(
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let Some(s) = parse(&body, u.user()) else {
+            let Some(mut s) = parse(&body, u.user()) else {
                 return StatusCode::BAD_REQUEST.into_response();
             };
+            if let (Some(q), Some(scope)) = (s.query.as_mut(), u.scope()) {
+                q.under = Some(scope.clone());
+            }
             if s.query.is_some() {
                 let u_warm = u.clone();
                 if let Err(e) = u.tenant().index().warm(u.user(), move || u_warm.root()).await {

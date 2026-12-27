@@ -23,6 +23,7 @@ use std::io;
 use std::sync::Arc;
 
 const ALLOW: &str = "OPTIONS, PROPFIND, MOVE, DELETE";
+const ALLOW_RO: &str = "OPTIONS, PROPFIND";
 
 const TRASH_ALL: [(&str, &str); 9] = [
     ALLPROP[0],
@@ -81,6 +82,9 @@ pub async fn trashbin(
     if params.get("user").map(String::as_str) != Some(u.user()) {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if u.scope().is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(at) = parse(params.get("path").map_or("", String::as_str)) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -92,7 +96,10 @@ pub async fn trashbin(
         "OPTIONS" => {
             return (
                 StatusCode::OK,
-                [(header::ALLOW, ALLOW), (header::HeaderName::from_static("dav"), "1, 3")],
+                [
+                    (header::ALLOW, if d.u.is_read_only() { ALLOW_RO } else { ALLOW }),
+                    (header::HeaderName::from_static("dav"), "1, 3"),
+                ],
             )
                 .into_response();
         }
@@ -102,8 +109,18 @@ pub async fn trashbin(
                 Err(r) => r,
             };
         }
-        "MOVE" => restore(&d, at, h).await,
-        "DELETE" => delete(&d, at).await,
+        "MOVE" => {
+            if d.u.is_read_only() {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            restore(&d, at, h).await
+        }
+        "DELETE" => {
+            if d.u.is_read_only() {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            delete(&d, at).await
+        }
         _ => return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, ALLOW)]).into_response(),
     };
     if r.status().is_success() {

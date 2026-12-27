@@ -3794,4 +3794,482 @@ pub(crate) mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
+
+    #[tokio::test]
+    async fn restricted_tokens_webdav_and_uploads() {
+        let e = env();
+        let app = &e.app;
+        let t_alpha = e.state.registry.by_name("alpha").unwrap();
+        let t_beta = e.state.registry.by_name("beta").unwrap();
+        let sp = |s: &str| crate::fs::SafePath::new(s).unwrap();
+        let b_host = ("host", "files.beta.example");
+
+        let mk_tok = |t: &crate::tenant::TenantCtx, user: &str, label: &str, ro: bool, scope: Option<&str>| {
+            let access = crate::auth::TokenAccess {
+                read_only: ro,
+                scope: scope.map(sp),
+            };
+            basic(
+                user,
+                &crate::auth::new_app_password_with_access(&e.state.db, t, user, label, &access).unwrap(),
+            )
+        };
+        let full = mk_tok(&t_alpha, "alice", "full", false, None);
+        let ro = mk_tok(&t_alpha, "alice", "ro", true, None);
+        let scoped = mk_tok(&t_alpha, "alice", "mcp", false, Some("mcp"));
+        let scoped_ro = mk_tok(&t_alpha, "alice", "mcp-ro", true, Some("mcp"));
+        let nested = mk_tok(&t_alpha, "alice", "nested", false, Some("Work/MCP"));
+        let beta_scoped = mk_tok(&t_beta, "alice", "beta-mcp", false, Some("mcp"));
+
+        let fh = [A, ("authorization", full.as_str())];
+        let roh = [A, ("authorization", ro.as_str())];
+        let sh = [A, ("authorization", scoped.as_str())];
+        let sroh = [A, ("authorization", scoped_ro.as_str())];
+        let bh = [b_host, ("authorization", beta_scoped.as_str())];
+
+        // Seed files outside scope, in sibling prefix `mcp2`, and in `Work`.
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/out.txt", &fh, "secret")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/mcp2", &fh).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/mcp2/sib.txt", &fh, "sib")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/Work", &fh).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/Work/other.txt", &fh, "w")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/del.txt", &fh, "d")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/files/alice/del.txt", &fh).await,
+            StatusCode::NO_CONTENT
+        );
+
+        // OPTIONS Allow narrows on read-only tokens.
+        let (s, h, _) = call(app, "OPTIONS", "/remote.php/dav/files/alice/", &roh, "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h.get("allow").unwrap(), "OPTIONS, GET, HEAD, PROPFIND");
+
+        // Writable scoped token can MKCOL its own missing scope folder, but not outside or sibling.
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/mcp", &sh).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/other", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/mcp2/x", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/mcp/sub", &sh).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/mcp/sub2", &sroh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/ro-dir", &roh).await,
+            StatusCode::FORBIDDEN
+        );
+
+        // Writes inside scope succeed; writes outside scope, on boundary `mcp`, or with read-only fail with 403.
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/mcp/a.txt", &sh, "hello")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/out2.txt", &sh, "no")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/mcp", &sh, "no").await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/mcp/a.txt", &sroh, "no")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/files/alice/mcp/a.txt", &roh, "no")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/files/alice/mcp", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/files/alice/out.txt", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/files/alice/mcp/a.txt", &sroh).await,
+            StatusCode::FORBIDDEN
+        );
+
+        // PROPPATCH: allowed strictly inside scope for writable; 403 on scope root, outside, or read-only.
+        let fav = r#"<d:propertyupdate xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:set><d:prop><oc:favorite>1</oc:favorite></d:prop></d:set></d:propertyupdate>"#;
+        assert_eq!(
+            call(app, "PROPPATCH", "/remote.php/dav/files/alice/mcp/a.txt", &sh, fav)
+                .await
+                .0,
+            StatusCode::MULTI_STATUS
+        );
+        assert_eq!(
+            call(app, "PROPPATCH", "/remote.php/dav/files/alice/mcp", &sh, fav)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PROPPATCH", "/remote.php/dav/files/alice/mcp/a.txt", &sroh, fav)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PROPPATCH", "/remote.php/dav/files/alice/out.txt", &roh, fav)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // COPY & MOVE boundaries.
+        let mv_out = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/escaped.txt"),
+        ];
+        assert_eq!(
+            status(app, "MOVE", "/remote.php/dav/files/alice/mcp/a.txt", &mv_out).await,
+            StatusCode::FORBIDDEN
+        );
+        let mv_scope = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/mcp/renamed"),
+        ];
+        assert_eq!(
+            status(app, "MOVE", "/remote.php/dav/files/alice/mcp", &mv_scope).await,
+            StatusCode::FORBIDDEN
+        );
+        let cp_in = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/mcp/stolen.txt"),
+        ];
+        assert_eq!(
+            status(app, "COPY", "/remote.php/dav/files/alice/out.txt", &cp_in).await,
+            StatusCode::FORBIDDEN
+        );
+        let cp_ok = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/mcp/b.txt"),
+        ];
+        assert_eq!(
+            status(app, "COPY", "/remote.php/dav/files/alice/mcp/a.txt", &cp_ok).await,
+            StatusCode::CREATED
+        );
+        let mv_ok = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/mcp/c.txt"),
+        ];
+        assert_eq!(
+            status(app, "MOVE", "/remote.php/dav/files/alice/mcp/b.txt", &mv_ok).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/files/alice/mcp/c.txt", &sh).await,
+            StatusCode::NO_CONTENT
+        );
+        let cp_ro = [
+            A,
+            ("authorization", ro.as_str()),
+            ("destination", "/remote.php/dav/files/alice/out-cp.txt"),
+        ];
+        assert_eq!(
+            status(app, "COPY", "/remote.php/dav/files/alice/out.txt", &cp_ro).await,
+            StatusCode::FORBIDDEN
+        );
+
+        // GET / HEAD / PROPFIND boundaries & permissions.
+        let pf_props = r#"<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:ocs="http://open-collaboration-services.org/ns"><d:prop><oc:permissions/><ocs:share-permissions/><oc:share-types/></d:prop></d:propfind>"#;
+        let pf_h = |auth: &'static str| [A, ("authorization", auth), ("depth", "1")];
+        assert_eq!(
+            status(app, "HEAD", "/remote.php/dav/files/alice/", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "GET", "/remote.php/dav/files/alice/out.txt", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "GET", "/remote.php/dav/files/alice/mcp2/sib.txt", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "GET", "/remote.php/dav/files/alice/mcp/a.txt", &sh).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(app, "GET", "/remote.php/dav/files/alice/mcp/a.txt", &sroh).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(app, "GET", "/remote.php/dav/files/alice/out.txt", &roh).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                app,
+                "PROPFIND",
+                "/remote.php/dav/files/alice/",
+                &[A, ("authorization", scoped.as_str()), ("depth", "1")],
+                pf_props
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                app,
+                "PROPFIND",
+                "/remote.php/dav/files/alice/mcp2",
+                &[A, ("authorization", scoped.as_str()), ("depth", "1")],
+                pf_props
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                app,
+                "PROPFIND",
+                "/remote.php/dav/files/alice/Work",
+                &[A, ("authorization", nested.as_str()), ("depth", "1")],
+                pf_props
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (s, _, body) = call(
+            app,
+            "PROPFIND",
+            "/remote.php/dav/files/alice/mcp",
+            &[A, ("authorization", scoped.as_str()), ("depth", "1")],
+            pf_props,
+        )
+        .await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        assert!(body.contains("<oc:permissions>GCK</oc:permissions>"), "{body}");
+        assert!(body.contains("<oc:permissions>GDNVW</oc:permissions>"), "{body}");
+        assert!(body.contains("share-permissions") && body.contains(">0<"), "{body}");
+        let (s, _, body) = call(
+            app,
+            "PROPFIND",
+            "/remote.php/dav/files/alice/mcp",
+            &[A, ("authorization", scoped_ro.as_str()), ("depth", "1")],
+            pf_props,
+        )
+        .await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        assert!(
+            body.contains("<oc:permissions>G</oc:permissions>") && !body.contains("GDNVW"),
+            "{body}"
+        );
+        let _ = pf_h;
+
+        // Chunked uploads: read-only refused; scoped allowed into `mcp/` only; staging isolated across scopes!
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/uploads/alice/ro-up", &roh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/uploads/alice/sro-up", &sroh).await,
+            StatusCode::FORBIDDEN
+        );
+        let bad_dest = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/out.bin"),
+        ];
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/uploads/alice/sc-bad", &bad_dest).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/uploads/alice/sc-ok", &sh).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/uploads/alice/sc-ok/00001", &sh, "chunk")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        // Assemble outside scope -> 403; assemble inside scope -> 201.
+        assert_eq!(
+            status(app, "MOVE", "/remote.php/dav/uploads/alice/sc-ok/.file", &bad_dest).await,
+            StatusCode::FORBIDDEN
+        );
+        let ok_dest = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/mcp/up.bin"),
+        ];
+        assert_eq!(
+            status(app, "MOVE", "/remote.php/dav/uploads/alice/sc-ok/.file", &ok_dest).await,
+            StatusCode::CREATED
+        );
+
+        // Cross-scope upload poisoning refused in both directions!
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/uploads/alice/full-up", &fh).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/uploads/alice/full-up/00001", &sh, "evil")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                app,
+                "PROPFIND",
+                "/remote.php/dav/uploads/alice/full-up",
+                &[A, ("authorization", scoped.as_str()), ("depth", "1")],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/uploads/alice/full-up", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "MOVE", "/remote.php/dav/uploads/alice/full-up/.file", &ok_dest).await,
+            StatusCode::FORBIDDEN
+        );
+        // Scoped pre-created upload ID cannot be touched by unrestricted client either.
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/uploads/alice/pre-sc", &sh).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/uploads/alice/pre-sc", &fh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(app, "PUT", "/remote.php/dav/uploads/alice/pre-sc/00001", &fh, "x")
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/uploads/alice/pre-sc", &fh).await,
+            StatusCode::FORBIDDEN
+        );
+
+        // WebDAV SEARCH: scoped token only sees entries inside `mcp/`.
+        let search_body = r#"<d:searchrequest xmlns:d="DAV:"><d:basicsearch><d:select><d:prop><d:displayname/></d:prop></d:select><d:from><d:scope><d:href>/files/alice</d:href></d:scope></d:from><d:where><d:like><d:prop><d:displayname/></d:prop><d:literal>%.txt%</d:literal></d:like></d:where></d:basicsearch></d:searchrequest>"#;
+        let (s, _, body) = call(app, "SEARCH", "/remote.php/dav", &sh, search_body).await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        assert!(body.contains("/mcp/a.txt"), "{body}");
+        assert!(
+            !body.contains("out.txt") && !body.contains("sib.txt") && !body.contains("other.txt"),
+            "{body}"
+        );
+
+        // WebDAV Trashbin: scoped refused on all methods; read-only unscoped PROPFIND ok, MOVE/DELETE 403.
+        assert_eq!(
+            call(
+                app,
+                "PROPFIND",
+                "/remote.php/dav/trashbin/alice/trash",
+                &[A, ("authorization", scoped.as_str()), ("depth", "1")],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/trashbin/alice/trash", &sh).await,
+            StatusCode::FORBIDDEN
+        );
+        let (s, h, _) = call(app, "OPTIONS", "/remote.php/dav/trashbin/alice/trash", &roh, "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(h.get("allow").unwrap(), "OPTIONS, PROPFIND");
+        assert_eq!(
+            call(
+                app,
+                "PROPFIND",
+                "/remote.php/dav/trashbin/alice/trash",
+                &[A, ("authorization", ro.as_str()), ("depth", "1")],
+                ""
+            )
+            .await
+            .0,
+            StatusCode::MULTI_STATUS
+        );
+        assert_eq!(
+            status(app, "DELETE", "/remote.php/dav/trashbin/alice/trash", &roh).await,
+            StatusCode::FORBIDDEN
+        );
+
+        // Cross-tenant isolation: beta scoped token cannot access alpha's `mcp/a.txt`.
+        assert_eq!(
+            status(app, "GET", "/remote.php/dav/files/alice/mcp/a.txt", &bh).await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(
+                app,
+                "GET",
+                "/remote.php/dav/files/alice/mcp/a.txt",
+                &[A, ("authorization", beta_scoped.as_str())]
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
 }

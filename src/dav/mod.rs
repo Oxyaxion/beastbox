@@ -12,7 +12,7 @@ pub use trashbin::trashbin;
 pub use upload::uploads;
 pub(crate) use upload::web_upload;
 
-use crate::auth::UserCtx;
+use crate::auth::{TokenAccess, UserCtx};
 use crate::etag;
 use crate::fs::{Meta, Root, SafePath, Space};
 use crate::http::{App, Base, ClientIp, blocking, require_user};
@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 const ALLOW: &str = "OPTIONS, GET, HEAD, PROPFIND, PROPPATCH, PUT, MKCOL, MOVE, COPY, DELETE";
+const ALLOW_RO: &str = "OPTIONS, GET, HEAD, PROPFIND";
 /// Size of a chunk sent by PROPFIND.
 const CHUNK: usize = 64 * 1024;
 /// Size of a chunk sent by GET (matches `WRITE_BATCH` and `zip::STEP`).
@@ -184,28 +185,43 @@ async fn dispatch(d: Dav, raw: &str, req: Request) -> Response {
     match parts.method.as_str() {
         "OPTIONS" => (
             StatusCode::OK,
-            [(header::ALLOW, ALLOW), (header::HeaderName::from_static("dav"), "1, 3")],
+            [
+                (header::ALLOW, if d.u.is_read_only() { ALLOW_RO } else { ALLOW }),
+                (header::HeaderName::from_static("dav"), "1, 3"),
+            ],
         )
             .into_response(),
         "PROPFIND" => {
+            if !d.u.allows_read(path.as_ref()) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
             let body = match small_body(body).await {
                 Ok(b) => b,
                 Err(r) => return r,
             };
             let (u, app, u2) = (d.u.clone(), d.app.clone(), d.u.clone());
+            let access = d.u.access().clone();
             // Persistent identities with a live link (the clients' "shared" icon).
             let links = move || {
+                if u2.is_restricted() {
+                    return Shared::new();
+                }
                 let v = app.db.share_list(u2.tenant(), u2.user()).unwrap_or_default();
                 v.into_iter().map(|s| s.fileid).collect()
             };
-            propfind(move || u.root(), links, d.base, path, h, &body).await
+            propfind(move || u.root(), links, access, d.base, path, h, &body).await
         }
-        "GET" | "HEAD" => match path {
-            Some(p) => get(d.u, p, parts.method == Method::HEAD, h).await,
-            // Like sabre/dav: HEAD on a folder → 200 without body (the desktop client uses it to test the connection).
-            None if parts.method == Method::HEAD => StatusCode::OK.into_response(),
-            None => (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, ALLOW)]).into_response(),
-        },
+        "GET" | "HEAD" => {
+            if !d.u.allows_read(path.as_ref()) {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            match path {
+                Some(p) => get(d.u, p, parts.method == Method::HEAD, h).await,
+                // Like sabre/dav: HEAD on a folder → 200 without body (the desktop client uses it to test the connection).
+                None if parts.method == Method::HEAD => StatusCode::OK.into_response(),
+                None => (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, ALLOW)]).into_response(),
+            }
+        }
         "PROPPATCH" => match small_body(body).await {
             Ok(b) => write::proppatch(&d, path, &b).await,
             Err(r) => r,
@@ -391,10 +407,33 @@ const ALLPROP: [(&str, &str); 5] = [
 /// Identities of the items with a live public link (`oc:share-types`).
 type Shared = HashSet<Vec<u8>>;
 
-fn render(out: &mut String, href: &str, m: &Meta, want: &Want, space: Option<&Space>, shared: &Shared) {
+fn render(
+    out: &mut String,
+    href: &str,
+    m: &Meta,
+    want: &Want,
+    space: Option<&Space>,
+    shared: &Shared,
+    (access, is_scope_root): (&TokenAccess, bool),
+) {
     render_with(out, href, want, &ALLPROP, |n, l| match (n, l) {
         // The href ends with the (encoded) name: the extension is readable as is.
         (NS_NC, "has-preview") => Some(has_preview(href, m)),
+        (NS_OC, "permissions") if access.is_restricted() => Some(
+            if access.is_read_only() {
+                "<oc:permissions>G</oc:permissions>"
+            } else if is_scope_root && m.is_dir {
+                "<oc:permissions>GCK</oc:permissions>"
+            } else if m.is_dir {
+                "<oc:permissions>GDNVCK</oc:permissions>"
+            } else {
+                "<oc:permissions>GDNVW</oc:permissions>"
+            }
+            .into(),
+        ),
+        (NS_OCS, "share-permissions") if access.is_restricted() => Some(format!(
+            "<x1:share-permissions xmlns:x1=\"{NS_OCS}\">0</x1:share-permissions>"
+        )),
         // shortcut: by identity only; a link whose target moved keeps the icon until it is used (then it ends).
         (NS_OC, "share-types") => Some(
             if m.id.as_ref().is_some_and(|id| shared.contains(id.0.as_slice())) {
@@ -497,6 +536,7 @@ struct Listing {
     want: Want,
     space: Option<Space>,
     shared: Shared,
+    access: TokenAccess,
     done: bool,
 }
 
@@ -520,6 +560,7 @@ fn listing_step(l: &mut Listing) -> io::Result<Option<Bytes>> {
                 &l.want,
                 l.space.as_ref(),
                 &l.shared,
+                (&l.access, false),
             );
             if out.len() >= CHUNK {
                 return Ok(Some(Bytes::from(out)));
@@ -534,6 +575,7 @@ fn listing_step(l: &mut Listing) -> io::Result<Option<Bytes>> {
 async fn propfind(
     open: impl FnOnce() -> io::Result<Root> + Send + 'static,
     links: impl FnOnce() -> Shared + Send + 'static,
+    access: TokenAccess,
     base: String,
     path: Option<SafePath>,
     h: &HeaderMap,
@@ -561,6 +603,7 @@ async fn propfind(
             Want::Props(p) if p.iter().any(|(n, l)| n == NS_OC && l == "share-types") => links(),
             _ => Shared::new(),
         };
+        let is_scope_root = access.scope().is_some() && path.as_ref() == access.scope();
         let mut out = String::from(MULTISTATUS);
         render(
             &mut out,
@@ -569,6 +612,7 @@ async fn propfind(
             &want,
             space.as_ref(),
             &shared,
+            (&access, is_scope_root),
         );
         let reader = if depth1 && m.is_dir {
             Some(root.read_dir(path.as_ref())?)
@@ -584,6 +628,7 @@ async fn propfind(
                 want,
                 space,
                 shared,
+                access,
                 done: false,
             },
         ))

@@ -20,6 +20,7 @@ pub(super) const XATTR_CKSUM_SHA1: &CStr = c"beastbox.cksum.sha1";
 pub(super) const XATTR_TRASH_PATH: &CStr = c"beastbox.trash.path";
 pub(super) const XATTR_TRASH_TIME: &CStr = c"beastbox.trash.time";
 pub(super) const XATTR_TRASH_BY: &CStr = c"beastbox.trash.by";
+const XATTR_UPLOAD_SCOPE: &CStr = c"beastbox.scope";
 
 /// Business errors carried in an `io::Error` (kind `Other`): the HTTP layer recognizes them with [`is`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -657,6 +658,46 @@ impl Root {
     /// Folder of this user's uploads in progress (`.beastbox-uploads/`, reserved name).
     pub fn uploads(&self) -> io::Result<Root> {
         self.open_dir_raw(&cstr(super::UPLOADS_DIR)?)
+    }
+
+    /// Creates an upload folder in `.beastbox-uploads/`, tagging it with `scope` when created by a scoped key
+    /// so chunks stay isolated across scopes. If the folder already exists, verifies its scope first (`EACCES` on
+    /// mismatch, preserving `EEXIST` on same scope for Android resume).
+    pub fn create_upload(&self, id: &SafePath, scope: Option<&SafePath>) -> io::Result<()> {
+        match self.mkdir(id) {
+            Ok(_) => {
+                if let Some(s) = scope {
+                    let tagged = self
+                        .open_subdir(id)
+                        .and_then(|dir| xattr_set(dir.fd.as_fd(), XATTR_UPLOAD_SCOPE, s.as_str().as_bytes()));
+                    if let Err(e) = tagged {
+                        let _ = self.remove_upload(id);
+                        return Err(e);
+                    }
+                }
+                Ok(())
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                self.check_upload_scope(id, scope)?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Verifies that `.beastbox-uploads/<id>/` belongs to `scope` (exact equality; `None` == unscoped).
+    /// Returns `ENOENT` if missing and `EACCES` on mismatch or malformed xattr (fail closed).
+    pub fn check_upload_scope(&self, id: &SafePath, scope: Option<&SafePath>) -> io::Result<()> {
+        let dir = self.open_subdir(id)?;
+        let stored = match xattr_get(dir.fd.as_fd(), XATTR_UPLOAD_SCOPE)? {
+            None => None,
+            Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EACCES))?),
+        };
+        if stored.as_deref() == scope.map(SafePath::as_str) {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EACCES))
+        }
     }
 
     /// Creates (or truncates) chunk `n` of upload `id` (in the uploads root).
@@ -1601,6 +1642,60 @@ mod tests {
         let exact = sp(&format!("{}/moved", parent.unwrap().as_str()));
         r.rename(&sp("src"), &exact, false, "alice").unwrap();
         assert!(!d.path().join("src").exists());
+    }
+
+    #[test]
+    fn upload_scope_isolation() {
+        let (_d, r) = setup();
+        let up = r.uploads().unwrap();
+        let u1 = sp("u1");
+        let u2 = sp("u2");
+        let mcp = sp("mcp");
+        let mcp2 = sp("mcp2");
+        let other = sp("other");
+
+        up.create_upload(&u1, Some(&mcp)).unwrap();
+        up.create_upload(&u2, None).unwrap();
+
+        assert!(up.check_upload_scope(&u1, Some(&mcp)).is_ok());
+        assert_eq!(
+            up.check_upload_scope(&u1, None).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(
+            up.check_upload_scope(&u1, Some(&mcp2)).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(
+            up.check_upload_scope(&u1, Some(&other)).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+
+        assert!(up.check_upload_scope(&u2, None).is_ok());
+        assert_eq!(
+            up.check_upload_scope(&u2, Some(&mcp)).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+
+        // Existing upload: same scope -> EEXIST (405 for Android resume), different scope -> EACCES (403).
+        assert_eq!(
+            up.create_upload(&u1, Some(&mcp)).unwrap_err().raw_os_error(),
+            Some(libc::EEXIST)
+        );
+        assert_eq!(
+            up.create_upload(&u1, None).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(
+            up.create_upload(&u2, Some(&mcp)).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+        assert_eq!(
+            up.check_upload_scope(&sp("missing"), Some(&mcp))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT)
+        );
     }
 }
 

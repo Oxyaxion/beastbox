@@ -82,6 +82,9 @@ pub(crate) async fn web_upload(app: Arc<App>, u: UserCtx, origin: Base, raw: &st
 }
 
 async fn dispatch_upload(d: Dav, raw: &str, req: Request) -> Response {
+    if d.u.is_read_only() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let rest = raw.trim_matches('/');
     let (id, sub) = match rest.split_once('/') {
         Some((i, s)) => (i, Some(s)),
@@ -104,7 +107,13 @@ async fn dispatch_upload(d: Dav, raw: &str, req: Request) -> Response {
                 return r;
             }
             let u = d.u.clone();
-            match blocking(move || u.root()?.uploads()?.remove_upload(&id)).await {
+            match blocking(move || {
+                let up = u.root()?.uploads()?;
+                up.check_upload_scope(&id, u.scope())?;
+                up.remove_upload(&id)
+            })
+            .await
+            {
                 Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
                 Ok(Err(e)) => io_status(&e).into_response(),
                 Err(r) => r,
@@ -116,16 +125,45 @@ async fn dispatch_upload(d: Dav, raw: &str, req: Request) -> Response {
                 Err(r) => return r,
             };
             let u = d.u.clone();
+            let id_check = id.clone();
             let base = format!("/remote.php/dav/uploads/{}/", d.u.user());
-            propfind(move || u.root()?.uploads(), Default::default, base, Some(id), h, &body).await
+            propfind(
+                move || {
+                    let up = u.root()?.uploads()?;
+                    up.check_upload_scope(&id_check, u.scope())?;
+                    Ok(up)
+                },
+                Default::default,
+                Default::default(),
+                base,
+                Some(id),
+                h,
+                &body,
+            )
+            .await
         }
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+/// Checks an optional `Destination` header on `MKCOL`/`PUT` against the token's scope.
+fn check_optional_dest(d: &Dav, h: &HeaderMap) -> Result<(), Response> {
+    if d.u.scope().is_none() || !h.contains_key("destination") {
+        return Ok(());
+    }
+    match destination(d, &d.base, h) {
+        Ok(Some(to)) if d.u.allows_write(Some(&to)) => Ok(()),
+        Ok(_) => Err(StatusCode::FORBIDDEN.into_response()),
+        Err(s) => Err(s.into_response()),
     }
 }
 
 /// MKCOL: creates the upload folder (507 right away if `OC-Total-Length` exceeds the quota),
 /// and purges this user's abandoned uploads.
 async fn create(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
+    if let Err(r) = check_optional_dest(d, h) {
+        return r;
+    }
     if let Err(r) = writable(d).await {
         return r;
     }
@@ -145,7 +183,7 @@ async fn create(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
             ),
             Err(e) => tracing::warn!("upload purge: {e}"),
         }
-        up.mkdir(&id).map(drop)
+        up.create_upload(&id, u.scope())
     })
     .await;
     match r {
@@ -157,6 +195,9 @@ async fn create(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
 
 /// PUT of a chunk: streamed, in batches (like a file PUT). Quota checked against `Content-Length`.
 async fn chunk(d: &Dav, id: SafePath, n: u32, h: &HeaderMap, body: axum::body::Body) -> Response {
+    if let Err(r) = check_optional_dest(d, h) {
+        return r;
+    }
     if let Err(r) = writable(d).await {
         return r;
     }
@@ -175,7 +216,13 @@ async fn chunk(d: &Dav, id: SafePath, n: u32, h: &HeaderMap, body: axum::body::B
     }
     let u = d.u.clone();
     // Upload folder missing (no MKCOL, or purged): 404.
-    let file = match blocking(move || u.root()?.uploads()?.create_chunk(&id, n)).await {
+    let file = match blocking(move || {
+        let up = u.root()?.uploads()?;
+        up.check_upload_scope(&id, u.scope())?;
+        up.create_chunk(&id, n)
+    })
+    .await
+    {
         Ok(Ok(f)) => f,
         Ok(Err(e)) => return io_status(&e).into_response(),
         Err(r) => return r,
@@ -197,6 +244,9 @@ async fn assemble(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
         Ok(None) => return StatusCode::FORBIDDEN.into_response(),
         Err(s) => return s.into_response(),
     };
+    if !d.u.allows_write(Some(&to)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Err(r) = writable(d).await {
         return r;
     }
@@ -213,6 +263,11 @@ async fn assemble(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
     let r = blocking(move || -> io::Result<Result<crate::fs::Written, StatusCode>> {
         let root = u.root()?;
         let up = root.uploads()?;
+        match up.check_upload_scope(&id, u.scope()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Err(StatusCode::NOT_FOUND)),
+            Err(e) => return Err(e),
+        }
         let chunks = match up.chunks(&id) {
             Ok(c) => c,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Err(StatusCode::NOT_FOUND)),
