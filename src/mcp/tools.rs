@@ -274,8 +274,14 @@ async fn search(ctx: &Context, input: SearchInput) -> Result<Value, CallError> {
     }
     let limit = bounded(input.limit, 50, crate::index::LIMIT, "limit")?;
     let scope = match input.path.as_deref() {
-        Some(p) => path(p, true)?,
-        None => None,
+        Some(p) => {
+            let parsed = path(p, true)?;
+            if !ctx.user.allows_read(parsed.as_ref()) {
+                return Err(status_error(StatusCode::FORBIDDEN));
+            }
+            parsed
+        }
+        None => ctx.user.scope().cloned(),
     };
     let mut query = crate::index::Query::parse(&input.query);
     if query.is_empty() {
@@ -328,6 +334,9 @@ async fn list(ctx: &Context, input: ListInput) -> Result<Value, CallError> {
         Some(p) => path(p, true)?,
         None => None,
     };
+    if !ctx.user.allows_read(dir.as_ref()) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
     let hidden = input.include_hidden.unwrap_or(false);
     let user = ctx.user.clone();
     run_blocking(move || {
@@ -365,6 +374,9 @@ async fn stat(ctx: &Context, input: StatInput) -> Result<Value, CallError> {
         Some(p) => path(p, true)?,
         None => None,
     };
+    if !ctx.user.allows_read(dir.as_ref()) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
     let user = ctx.user.clone();
     run_blocking(move || {
         let root = user.root()?;
@@ -382,6 +394,9 @@ async fn stat(ctx: &Context, input: StatInput) -> Result<Value, CallError> {
 
 async fn get(ctx: &Context, input: GetInput) -> Result<Value, CallError> {
     let path = required_path(&input.path)?;
+    if !ctx.user.allows_read(Some(&path)) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
     let length = bounded(input.length, DEFAULT_GET, MAX_GET_CONTENT, "length")?;
     let offset = input.offset.unwrap_or(0);
     let encoding = input.encoding.unwrap_or(ContentEncoding::Text);
@@ -486,6 +501,9 @@ fn written_result(path: &SafePath, response: &Response) -> Result<Value, CallErr
 
 async fn put(ctx: &Context, input: PutInput) -> Result<Value, CallError> {
     let path = required_path(&input.path)?;
+    if !ctx.user.allows_write(Some(&path)) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
     let bytes = decode_content(input.content, input.encoding)?;
     let pre = precondition(input.expected_etag.as_deref())?;
     let size = bytes.len();
@@ -554,6 +572,9 @@ async fn upload_chunk(ctx: &Context, input: UploadChunkInput) -> Result<Value, C
 async fn upload_finish(ctx: &Context, input: UploadFinishInput) -> Result<Value, CallError> {
     let id = upload_id(&input.upload_id)?;
     let path = required_path(&input.path)?;
+    if !ctx.user.allows_write(Some(&path)) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
     let pre = precondition(input.expected_etag.as_deref())?;
     let mut headers = vec![
         ("destination", crate::dav::href("/web/dav/", Some(path.as_str()), false)),
@@ -592,6 +613,9 @@ async fn upload_abort(ctx: &Context, input: UploadAbortInput) -> Result<Value, C
 
 async fn mkdir(ctx: &Context, input: PathInput) -> Result<Value, CallError> {
     let path = required_path(&input.path)?;
+    if !ctx.user.allows_mkdir(&path) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
     let method = Method::from_bytes(b"MKCOL").map_err(|_| CallError::Invalid("invalid internal method".into()))?;
     let response = dav_call(ctx, method, path.as_str(), Vec::new(), Vec::new()).await?;
     if response.status() != StatusCode::CREATED {
@@ -605,6 +629,14 @@ async fn move_copy(ctx: &Context, input: MoveInput, copy: bool) -> Result<Value,
     let to = required_path(&input.to)?;
     if from == to {
         return invalid("source and destination are identical");
+    }
+    let from_ok = if copy {
+        ctx.user.allows_read(Some(&from))
+    } else {
+        ctx.user.allows_write(Some(&from))
+    };
+    if !from_ok || !ctx.user.allows_write(Some(&to)) {
+        return Err(status_error(StatusCode::FORBIDDEN));
     }
     let destination = crate::dav::href("/web/dav/", Some(to.as_str()), false);
     let overwrite = if input.overwrite.unwrap_or(false) { "T" } else { "F" };
@@ -640,6 +672,9 @@ async fn move_copy(ctx: &Context, input: MoveInput, copy: bool) -> Result<Value,
 
 async fn delete(ctx: &Context, input: DeleteInput) -> Result<Value, CallError> {
     let path = required_path(&input.path)?;
+    if !ctx.user.allows_write(Some(&path)) {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
     let expected = etag(&input.expected_etag)?;
     let response = dav_call(
         ctx,
@@ -656,6 +691,21 @@ async fn delete(ctx: &Context, input: DeleteInput) -> Result<Value, CallError> {
 }
 
 pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, CallError> {
+    let is_write = matches!(
+        name,
+        "files_put"
+            | "files_upload_start"
+            | "files_upload_chunk"
+            | "files_upload_finish"
+            | "files_upload_abort"
+            | "files_mkdir"
+            | "files_move"
+            | "files_copy"
+            | "files_delete"
+    );
+    if is_write && ctx.user.is_read_only() {
+        return Err(status_error(StatusCode::FORBIDDEN));
+    }
     match name {
         "files_search" => search(ctx, parse(arguments)?).await,
         "files_list" => list(ctx, parse(arguments)?).await,
@@ -702,10 +752,10 @@ fn tool(name: &str, description: &str, input: Value, read_only: bool, destructiv
 }
 
 /// Tool discovery is built per call: no mutable or global protocol state.
-pub(crate) fn tool_list() -> Vec<Value> {
+pub(crate) fn tool_list(read_only: bool) -> Vec<Value> {
     let path = json!({"type": "string", "description": "Relative path; leading and trailing slashes are ignored"});
     let optional_path = json!({"type": "string", "description": "Relative directory; omit for the user root"});
-    vec![
+    let mut tools = vec![
         tool(
             "files_search",
             "Search entry names, parent folder names and metadata (not file contents). Optional path restricts results to that directory and its subdirectories. Results are ranked by relevance (name matches first, then path matches; up to 200; refine query or path when more is true).",
@@ -751,6 +801,11 @@ pub(crate) fn tool_list() -> Vec<Value> {
             true,
             false,
         ),
+    ];
+    if read_only {
+        return tools;
+    }
+    tools.extend([
         tool(
             "files_put",
             "Create a text or base64 file up to 4 MiB. Use files_upload_start/chunk/finish for larger files. Without expectedEtag, creation fails if the path exists. With expectedEtag, atomically replace only that version. Confirm with the user first.",
@@ -849,7 +904,8 @@ pub(crate) fn tool_list() -> Vec<Value> {
             false,
             true,
         ),
-    ]
+    ]);
+    tools
 }
 
 #[cfg(any(test, feature = "fuzzing"))]

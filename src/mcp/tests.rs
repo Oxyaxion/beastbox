@@ -1884,6 +1884,348 @@ async fn chunked_upload_end_to_end_edges_and_isolation() {
     }
 }
 
+#[tokio::test]
+async fn restricted_tokens_mcp_profiles_and_isolation() {
+    let e = mcp_env();
+    let t_alpha = e.state.registry.by_name("alpha").unwrap();
+    let t_beta = e.state.registry.by_name("beta").unwrap();
+    let sp = |s: &str| crate::fs::SafePath::new(s).unwrap();
+    let mk_bearer = |t: &crate::tenant::TenantCtx, user: &str, label: &str, ro: bool, scope: Option<&str>| {
+        let access = crate::auth::TokenAccess {
+            read_only: ro,
+            scope: scope.map(sp),
+        };
+        format!(
+            "Bearer {}",
+            crate::auth::new_app_password_with_access(&e.state.db, t, user, label, &access).unwrap()
+        )
+    };
+    let full = mk_bearer(&t_alpha, "alice", "mcp-full", false, None);
+    let ro = mk_bearer(&t_alpha, "alice", "mcp-ro", true, None);
+    let scoped = mk_bearer(&t_alpha, "alice", "mcp-dir", false, Some("mcp"));
+    let scoped_ro = mk_bearer(&t_alpha, "alice", "mcp-dir-ro", true, Some("mcp"));
+    let beta_scoped = mk_bearer(&t_beta, "alice", "beta-mcp", false, Some("mcp"));
+
+    // Seed files outside `mcp` and in sibling prefix `mcp2`.
+    create(&e, &full, "out.txt", "secret").await;
+    succeeded(&mkdir(&e, &full, "mcp2").await);
+    create(&e, &full, "mcp2/sib.txt", "sib").await;
+
+    // 1. initialize instructions advertise restrictions accurately.
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+    });
+    let (_, init_full) = rpc(&e, A.1, &full, init_req.clone()).await;
+    let (_, init_ro) = rpc(&e, A.1, &ro, init_req.clone()).await;
+    let (_, init_sc) = rpc(&e, A.1, &scoped, init_req.clone()).await;
+    let (_, init_sro) = rpc(&e, A.1, &scoped_ro, init_req).await;
+    let ins = |v: &Value| v["result"]["instructions"].as_str().unwrap().to_owned();
+    assert!(!ins(&init_full).contains("read-only") && !ins(&init_full).contains("restricted to folder"));
+    assert!(ins(&init_ro).contains("This key is read-only.") && !ins(&init_ro).contains("restricted to folder"));
+    assert!(!ins(&init_sc).contains("read-only") && ins(&init_sc).contains("This key is restricted to folder 'mcp'."));
+    assert!(
+        ins(&init_sro).contains("This key is read-only.")
+            && ins(&init_sro).contains("This key is restricted to folder 'mcp'.")
+    );
+
+    // 2. tools/list omits write tools on read-only keys and keeps all 13 on writable keys.
+    let list_req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+    let names = |v: Value| -> Vec<String> {
+        v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(names(rpc(&e, A.1, &full, list_req.clone()).await.1).len(), 13);
+    assert_eq!(names(rpc(&e, A.1, &scoped, list_req.clone()).await.1).len(), 13);
+    let expected_ro = vec!["files_search", "files_list", "files_stat", "files_get"];
+    assert_eq!(names(rpc(&e, A.1, &ro, list_req.clone()).await.1), expected_ro);
+    assert_eq!(names(rpc(&e, A.1, &scoped_ro, list_req).await.1), expected_ro);
+
+    // 3. Writable scoped key can create `mcp` and operate strictly inside it.
+    succeeded(&mkdir(&e, &scoped, "mcp").await);
+    succeeded(&mkdir(&e, &scoped, "mcp/sub").await);
+    assert_eq!(error_status(&mkdir(&e, &scoped, "other").await), 403);
+    assert_eq!(error_status(&mkdir(&e, &scoped, "mcp2/child").await), 403);
+
+    let created = create(&e, &scoped, "mcp/a.txt", "hello").await;
+    let a_etag = created["etag"].as_str().unwrap().to_owned();
+    create(&e, &scoped, "mcp/sub/deep.txt", "deep").await;
+    assert_eq!(error_status(&put(&e, &scoped, "out2.txt", "x").await), 403);
+    assert_eq!(error_status(&put(&e, &scoped, "mcp", "x").await), 403);
+    assert_eq!(error_status(&put(&e, &scoped, "mcp2/x.txt", "x").await), 403);
+
+    // Scoped search defaults omitted path to `mcp`, refuses outside `mcp`, and allows narrowing inside `mcp/sub`.
+    let s_def = succeeded(&tool(&e, A.1, &scoped, "files_search", json!({"query": "txt"})).await);
+    assert_eq!(s_def["scope"], "mcp");
+    let hit_paths: Vec<&str> = s_def["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["path"].as_str().unwrap())
+        .collect();
+    assert!(hit_paths.contains(&"mcp/a.txt") && hit_paths.contains(&"mcp/sub/deep.txt"));
+    assert!(!hit_paths.contains(&"out.txt") && !hit_paths.contains(&"mcp2/sib.txt"));
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_search",
+                json!({"query": "txt", "path": "mcp2"})
+            )
+            .await
+        ),
+        403
+    );
+    let s_sub = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &scoped,
+            "files_search",
+            json!({"query": "txt", "path": "mcp/sub"}),
+        )
+        .await,
+    );
+    assert_eq!(s_sub["scope"], "mcp/sub");
+    assert_eq!(s_sub["hits"].as_array().unwrap().len(), 1);
+
+    // list / stat / get boundaries on scoped key.
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "files_list", json!({})).await),
+        403
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "files_list", json!({"path": "mcp2"})).await),
+        403
+    );
+    succeeded(&tool(&e, A.1, &scoped, "files_list", json!({"path": "mcp"})).await);
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "files_stat", json!({})).await),
+        403
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "files_stat", json!({"path": "out.txt"})).await),
+        403
+    );
+    succeeded(&tool(&e, A.1, &scoped, "files_stat", json!({"path": "mcp"})).await);
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "files_get", json!({"path": "out.txt"})).await),
+        403
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped, "files_get", json!({"path": "mcp2/sib.txt"})).await),
+        403
+    );
+    assert_eq!(
+        succeeded(&tool(&e, A.1, &scoped, "files_get", json!({"path": "mcp/a.txt"})).await)["content"],
+        "hello"
+    );
+
+    // copy / move / delete boundaries on scoped key.
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &scoped,
+            "files_copy",
+            json!({"from": "mcp/a.txt", "to": "mcp/b.txt"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_copy",
+                json!({"from": "out.txt", "to": "mcp/stolen.txt"}),
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_copy",
+                json!({"from": "mcp/a.txt", "to": "out-copy.txt"}),
+            )
+            .await
+        ),
+        403
+    );
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &scoped,
+            "files_move",
+            json!({"from": "mcp/b.txt", "to": "mcp/c.txt"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_move",
+                json!({"from": "mcp/c.txt", "to": "escaped.txt"}),
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_move",
+                json!({"from": "mcp", "to": "mcp/renamed"}),
+            )
+            .await
+        ),
+        403
+    );
+    let c_etag = succeeded(&tool(&e, A.1, &scoped, "files_stat", json!({"path": "mcp/c.txt"})).await)["etag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mcp_etag = succeeded(&tool(&e, A.1, &scoped, "files_stat", json!({"path": "mcp"})).await)["etag"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_delete",
+                json!({"path": "mcp", "expectedEtag": mcp_etag}),
+            )
+            .await
+        ),
+        403
+    );
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &scoped,
+            "files_delete",
+            json!({"path": "mcp/c.txt", "expectedEtag": c_etag}),
+        )
+        .await,
+    );
+
+    // Chunked uploads on scoped key: finish into `mcp/` succeeds, outside `mcp/` returns 403.
+    let up_id = succeeded(&tool(&e, A.1, &scoped, "files_upload_start", json!({})).await)["uploadId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &scoped,
+            "files_upload_chunk",
+            json!({"uploadId": up_id, "part": 1, "content": "big"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &scoped,
+                "files_upload_finish",
+                json!({"uploadId": up_id, "path": "escaped.bin"}),
+            )
+            .await
+        ),
+        403
+    );
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &scoped,
+            "files_upload_finish",
+            json!({"uploadId": up_id, "path": "mcp/big.bin"}),
+        )
+        .await,
+    );
+
+    // 4. Read-only keys (unscoped & scoped) refuse all 9 write tools with 403.
+    let fake_id = format!("mcp-{}", "0".repeat(32));
+    for key in [&ro, &scoped_ro] {
+        for (name, args) in [
+            ("files_put", json!({"path": "mcp/x.txt", "content": "x"})),
+            ("files_upload_start", json!({})),
+            (
+                "files_upload_chunk",
+                json!({"uploadId": fake_id, "part": 1, "content": "x"}),
+            ),
+            ("files_upload_finish", json!({"uploadId": fake_id, "path": "mcp/x.bin"})),
+            ("files_upload_abort", json!({"uploadId": fake_id})),
+            ("files_mkdir", json!({"path": "mcp/ro-dir"})),
+            ("files_move", json!({"from": "mcp/a.txt", "to": "mcp/x.txt"})),
+            ("files_copy", json!({"from": "mcp/a.txt", "to": "mcp/x.txt"})),
+            ("files_delete", json!({"path": "mcp/a.txt", "expectedEtag": a_etag})),
+        ] {
+            assert_eq!(error_status(&tool(&e, A.1, key, name, args).await), 403, "{name}");
+        }
+    }
+    // Read-only unscoped reads everywhere; read-only scoped reads only inside `mcp/`.
+    assert_eq!(
+        succeeded(&tool(&e, A.1, &ro, "files_get", json!({"path": "out.txt"})).await)["content"],
+        "secret"
+    );
+    assert_eq!(
+        succeeded(&tool(&e, A.1, &scoped_ro, "files_get", json!({"path": "mcp/a.txt"})).await)["content"],
+        "hello"
+    );
+    assert_eq!(
+        error_status(&tool(&e, A.1, &scoped_ro, "files_get", json!({"path": "out.txt"})).await),
+        403
+    );
+
+    // 5. Full key alongside restricted keys still writes outside `mcp/`, and beta key stays isolated.
+    create(&e, &full, "still-full.txt", "ok").await;
+    assert_eq!(
+        rpc(
+            &e,
+            A.1,
+            &beta_scoped,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        error_status(&tool(&e, B.1, &beta_scoped, "files_get", json!({"path": "mcp/a.txt"})).await),
+        404
+    );
+}
+
 #[test]
 fn arbitrary_parser_input_never_panics() {
     use proptest::prelude::*;
