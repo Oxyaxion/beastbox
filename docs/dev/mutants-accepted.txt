@@ -56,3 +56,4 @@ src/lib.rs: replace match guard !v.is_empty() with false  # BEASTBOX_VERSION is 
 src/lib.rs: delete !  # same: option_env!("BEASTBOX_VERSION") is None during cargo test
 src/fs/write.rs: replace > with == in normalize_tag  # pre-allocation bound (MAX_TAG_LEN * 8 = 256 bytes): every valid <= 32-char tag stays well below 256 bytes, and longer inputs are already refused by the 32-char check below
 src/fs/write.rs: replace > with >= in normalize_tag  # same pre-allocation bound: differs only at 256 bytes, unreachable for valid <= 32-char tags
+src/nc/mod.rs: delete field under_any from struct crate::index::Query expression in preview  # defense-in-depth optimization: preview also checks u.allows_read(Some(&p)) on the matched hit four lines below, returning the exact same 404 for out-of-scope fileIds

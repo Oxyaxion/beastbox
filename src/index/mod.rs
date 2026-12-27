@@ -1906,6 +1906,16 @@ mod tests {
         assert!(miss.hits.is_empty());
         assert!(miss.incomplete);
 
+        // Multi-word search with `under_any` inherits ancestor folder words from each scope root.
+        root.mkdir(&sp("reboot")).unwrap();
+        root.mkdir(&sp("reboot/grub")).unwrap();
+        root.atomic_write(&sp("reboot/grub/menu.cfg"), &mut &b"x"[..]).unwrap();
+        let mut anc_q = Query::parse("reboot menu");
+        anc_q.under_any = vec![sp("reboot/grub")];
+        let anc_found = Indexes::default().search("alice", &root, &anc_q).unwrap();
+        assert_eq!(anc_found.hits.len(), 1);
+        assert_eq!(anc_found.hits[0].path, "reboot/grub/menu.cfg");
+
         // Smaller max_hits caps cleanly and sets `more`.
         let capped = ix
             .search(

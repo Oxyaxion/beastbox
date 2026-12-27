@@ -460,9 +460,6 @@ impl UserCtx {
     pub fn is_restricted(&self) -> bool {
         self.access.is_restricted()
     }
-    pub fn is_scope_root(&self, path: Option<&SafePath>) -> bool {
-        self.access.is_scope_root(path)
-    }
     pub fn allows_read(&self, path: Option<&SafePath>) -> bool {
         self.access.allows_read(path)
     }
