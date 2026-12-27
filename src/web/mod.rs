@@ -395,7 +395,7 @@ fn enc(p: Option<&SafePath>) -> String {
 // ---------------------------------------------------------------- sessions (in guard.rs)
 
 /// Version shown in the footer.
-pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = crate::VERSION;
 
 #[derive(Clone)]
 pub(crate) struct Nav {

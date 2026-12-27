@@ -155,12 +155,20 @@ impl Net {
     }
 }
 
+/// Explicit `ring` provider (ADR-5: avoids aws-lc-rs C/CMake build; deprecated in rustls 0.23.48 for lack of PQ).
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// A TLS client with no root at all, for the tests that never reach the network (the login page of a tenant with a
 /// provider).
 #[cfg(test)]
 pub(crate) fn test_tls() -> std::sync::Arc<rustls::ClientConfig> {
     std::sync::Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(rustls::RootCertStore::empty())
             .with_no_client_auth(),
     )
@@ -189,7 +197,9 @@ pub fn tls_config(ca_file: &Path) -> io::Result<rustls::ClientConfig> {
             format!("{}: no usable root CA", ca_file.display()),
         ));
     }
-    let mut c = rustls::ClientConfig::builder()
+    let mut c = rustls::ClientConfig::builder_with_provider(ring_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(e.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     c.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -250,7 +260,7 @@ async fn https(
             .uri(target)
             .header("host", &host_header)
             .header("accept", "application/json")
-            .header("user-agent", concat!("beastbox/", env!("CARGO_PKG_VERSION")));
+            .header("user-agent", format!("beastbox/{}", crate::VERSION));
         let body = match form {
             Some(f) => {
                 b = b

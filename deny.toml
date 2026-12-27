@@ -22,7 +22,7 @@ multiple-versions = "deny"
 wildcards = "deny"
 skip = [
     { crate = "getrandom@0.2.17", reason = "ring 0.17 (OIDC TLS client) still uses getrandom 0.2" },
-    { crate = "syn@2.0.119", reason = "tracing-attributes 0.1 still uses syn 2" },
+    { crate = "miniz_oxide@0.8.9", reason = "png 0.18 still uses miniz_oxide 0.8 while flate2 1.1.11 moved to 0.9" },
 ]
 
 [sources]

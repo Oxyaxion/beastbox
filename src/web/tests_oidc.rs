@@ -331,7 +331,9 @@ async fn spawn_mock(dir: &std::path::Path, amr: Vec<String>) -> (u16, std::path:
             .unwrap(),
     );
     let key = rustls_pki_types::PrivateKeyDer::from_pem_file(&key).unwrap();
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(crate::auth::oidc_net::ring_provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .unwrap();

@@ -15,11 +15,11 @@ askama = { version = "0.16.1", default-features = false, features = ["derive", "
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 base64ct = { version = "1.8", features = ["alloc"] }
 bytes = "1"
-crc32fast = "1.5.5"
+crc32fast = "1.5.6"
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 hmac = "0.13.0"
-httpdate = "1.0.3"
+httpdate = "1.0.4"
 gif = { version = "0.14.2", default-features = false, features = ["std", "raii_no_panic"] }
 hyper = { version = "1", default-features = false, features = ["http1", "server", "client"] }
 http-body-util = "0.1"
@@ -27,27 +27,27 @@ image-webp = "0.2.5"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server", "server-graceful", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server", "server-graceful", "http1"] }
 jpeg-decoder = { version = "0.3.2", default-features = false, features = ["platform_independent"] }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
-libc = "0.2.191"
+libc = "0.2.192"
 percent-encoding = "2.3.2"
 png = { version = "0.18.1", default-features = false }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
-quick-xml = "0.42.0"
-rusqlite = { version = "0.42.0", features = ["bundled"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
+quick-xml = "0.43.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11.0"
-sha2 = "0.11.1"
+sha2 = "0.11.3"
 subtle = "2"
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "signal", "macros", "time", "sync"] }
-toml = { version = "1.2.1", default-features = false, features = ["parse", "serde"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "net", "signal", "macros", "time", "sync"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
 tower-service = "0.3"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "ansi"] }
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]

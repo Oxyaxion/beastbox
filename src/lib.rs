@@ -32,6 +32,12 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Reported version: compile-time `BEASTBOX_VERSION` when non-empty (e.g. bench builds), otherwise the crate version.
+pub const VERSION: &str = match option_env!("BEASTBOX_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 /// Lowercase hexadecimal encoding in a single allocation (no per-byte `format!`).
 pub fn hex(bytes: &[u8]) -> String {
     const TABLE: &[u8; 16] = b"0123456789abcdef";
@@ -50,6 +56,12 @@ mod global_state_audit {
     fn hex_encodes_bytes() {
         assert_eq!(crate::hex(&[]), "");
         assert_eq!(crate::hex(&[0x00, 0x0a, 0x5f, 0xff]), "000a5fff");
+        assert_eq!(
+            crate::VERSION,
+            option_env!("BEASTBOX_VERSION")
+                .filter(|v| !v.is_empty())
+                .unwrap_or(env!("CARGO_PKG_VERSION")),
+        );
     }
     #[test]
     fn no_global_state() {

@@ -660,7 +660,7 @@ async fn account_tokens_and_password() {
     let (s, _, page) = call(app, "GET", "/web/account", &c, "").await;
     assert!(s == StatusCode::OK && page.contains("used out of"));
     assert!(page.contains("Create an app key"), "{page}");
-    assert!(page.contains(&format!("Powered by Beastbox {}", env!("CARGO_PKG_VERSION"))));
+    assert!(page.contains(&format!("Powered by Beastbox {}", crate::VERSION)));
     let c_fr = [A, ("cookie", cookie.as_str()), ("accept-language", "fr")];
     let (_, _, page_fr) = call(app, "GET", "/web/account", &c_fr, "").await;
     assert!(page_fr.contains("Créer une clé d&#39;application"), "{page_fr}");
@@ -4865,7 +4865,7 @@ async fn disabled_account_is_shut_out_until_enabled() {
 async fn public_pages_hide_the_version() {
     let e = env();
     let app = &e.app;
-    let v = format!("Beastbox {}", env!("CARGO_PKG_VERSION"));
+    let v = format!("Beastbox {}", crate::VERSION);
     let (cookie, csrf) = login(&e, A, "pw-alice").await;
     let root = e
         .state

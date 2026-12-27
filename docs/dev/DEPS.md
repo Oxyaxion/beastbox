@@ -6,25 +6,25 @@ MSRV: Rust 1.95 (edition 2024, `let` chains). `Cargo.lock` committed.
 ## Direct
 | Crate | Version | Released | Role | Maintainers | Rejected alternative |
 |---|---|---|---|---|---|
-| tokio | 1.54.1 | 2026-10 | async runtime (minimal features, fixed threads) | tokio-rs | — |
+| tokio | 1.55.0 | 2026-12 | async runtime (minimal features, fixed threads) | tokio-rs | — |
 | axum | 0.8.9 | 2026-04 | HTTP routing on hyper (features `http1`, `tokio` only) | tokio-rs | bare hyper: more in-house code |
-| rusqlite | 0.42.0 | 2026-11 | embedded SQLite (`bundled`) | rusqlite org | sqlx: async not needed, heavier |
-| serde | 1.0.229 | 2026-07 | config deserialization | serde-rs | — |
-| toml | 1.2.1 | 2026-11 | config (`parse`, `serde`) | toml-rs | — |
-| tracing / tracing-subscriber | 0.1.44 / 0.3.23 | 2025-12 / 2026-03 | structured logs (`fmt` only, no `env-filter` or regex) | tokio-rs | log + env_logger |
-| thiserror | 2.0.21 | 2026-09 | typed errors | dtolnay | — |
+| rusqlite | 0.44.0 | 2026-12 | embedded SQLite (`bundled`) | rusqlite org | sqlx: async not needed, heavier |
+| serde | 1.0.230 | 2026-12 | config deserialization | serde-rs | — |
+| toml | 1.2.3 | 2026-12 | config (`parse`, `serde`) | toml-rs | — |
+| tracing / tracing-subscriber | 0.1.45 / 0.3.24 | 2026-12 / 2026-12 | structured logs (`fmt` only, no `env-filter` or regex) | tokio-rs | log + env_logger |
+| thiserror | 2.0.24 | 2026-12 | typed errors | dtolnay | — |
 | argon2 | 0.6.0 | 2026-08 | hashing of human passwords (argon2id m=19 MiB t=2 p=1) | RustCrypto | rust-argon2 |
-| getrandom | 0.4.3 | 2026-06 | kernel randomness (identities, passwords) | rust-random | rand: not needed |
-| libc | 0.2.191 | 2026-10 | FreeBSD FFI in `fs/` | rust-lang | `xattr` (no descriptor-based API on FreeBSD), `extattr`, `rustix` (no extattr) |
+| getrandom | 0.4.4 | 2026-12 | kernel randomness (identities, passwords) | rust-random | rand: not needed |
+| libc | 0.2.192 | 2026-12 | FreeBSD FFI in `fs/` | rust-lang | `xattr` (no descriptor-based API on FreeBSD), `extattr`, `rustix` (no extattr) |
 | unicode-normalization | 0.1.26 | — | NFC of paths (`SafePath`) | unicode-rs | — |
-| quick-xml | 0.42.0 | 2026-08 | parsing PROPFIND bodies (**risk area**, to fuzz) | tafia/Mingun | dav-server (see ADR-4), xml-rs |
-| hmac / sha2 | 0.13.0 / 0.11.1 | 2026-03 / 2026-10 | app password digests; file ETag | RustCrypto (share `digest` with argon2) | ring |
+| quick-xml | 0.43.0 | 2026-12 | parsing PROPFIND bodies (**risk area**, to fuzz) | tafia/Mingun | dav-server (see ADR-4), xml-rs |
+| hmac / sha2 | 0.13.0 / 0.11.3 | 2026-03 / 2026-12 | app password digests; file ETag | RustCrypto (share `digest` with argon2) | ring |
 | base64ct | 1.8.3 | 2026-01 | decoding the Basic header (constant time) | RustCrypto (already pulled by argon2) | base64 |
-| httpdate | 1.0.3 | 2023-08 | HTTP dates (`getlastmodified`, `Last-Modified`); old but complete, already pulled by hyper | pyfisch | — |
+| httpdate | 1.0.4 | 2026-12 | HTTP dates (`getlastmodified`, `Last-Modified`); old but complete, already pulled by hyper | pyfisch | — |
 | futures-util | 0.3.34 | 2026-11 | response streams (`unfold`, `chain`); already pulled by axum | rust-lang | tokio-stream |
 | percent-encoding | 2.3.2 | — | form decoding, `href` encoding; already pulled by axum | servo | — |
 | sha1 | 0.11.0 | 2026-07 | `OC-Checksum` sums (checked on upload, `oc:checksums`) | RustCrypto (same `digest`) | — |
-| hyper / hyper-util | 1.12 / 0.1.21 | 2026-10 | accept loop: header timeout, connection limit, bounded shutdown (already pulled by axum); `client` added for the OIDC back channel | hyperium | `axum::serve` (exposes none of these settings) |
+| hyper / hyper-util | 1.13.1 / 0.1.22 | 2026-12 | accept loop: header timeout, connection limit, bounded shutdown (already pulled by axum); `client` added for the OIDC back channel | hyperium | `axum::serve` (exposes none of these settings) |
 | tower-service | 0.3 | — | calling the axum router from the accept loop (already pulled by axum) | tower-rs | — |
 | askama | 0.16.1 | 2026-09 | HTML templates of the web interface (J3), automatic escaping at compile time | askama-rs | maud (last release 2025-02, 9 M downloads: less solid) |
 | jpeg-decoder | 0.3.2 | 2025-06 | client thumbnails: JPEG decoded at 1/2, 1/4 or 1/8 of the size (scaled IDCT); `platform_independent` = `forbid(unsafe_code)`, no dependency; maintenance mode but 99 M downloads | image-rs | `image` (pulls zune-jpeg with SIMD `unsafe`, no scaled decoding: 36 MB for a 12 Mpx photo); zune-jpeg alone (same) |
@@ -33,22 +33,22 @@ MSRV: Rust 1.95 (edition 2024, `let` chains). `Cargo.lock` committed.
 | gif | 0.14.2 | 2026 | client thumbnails: first-frame GIF decoding (`forbid(unsafe_code)`), without `color_quant` (`weezl` only) | image-rs | `image` |
 | jpeg-encoder | 0.7.1 | 2026-07 | client thumbnails: writing the JPEG; without `simd` = `forbid(unsafe_code)`, no dependency; the JPEG encoder of `image` | vstroebel | — |
 | pulldown-cmark | 0.13.6 | 2026-10 | Markdown preview (§8.7), no options; raw HTML and non-http(s)/mailto links dropped by Beastbox | raphlinus | + ammonia (~20 crates of html5ever): rejected, CSP and filtering are enough |
-| qrcode | 0.14.1 | 2024 | QR code to connect the mobile app (account page), drawn as inline SVG; without default features (`svg` only): no dependency, no `unsafe` (checked) | kennytm | fast_qr (younger, less used) |
-| crc32fast | 1.5.5 | 2026-11 | CRC-32 of ZIP archives (streamed folder download, §8.3) | srijs | `zip` crate (heavier, poorly suited to streaming) |
-| rustls | 0.23.46 | — | TLS client of the OIDC back channel (token endpoint), `ring` provider, `std`, `tls12` | rustls-org | OpenSSL bindings (not in the base system, C build), `ureq` (own stack) |
+| qrcode | 0.15.0 | 2026-12 | QR code to connect the mobile app (account page), drawn as inline SVG; without default features (`svg` only): no dependency, no `unsafe` (checked) | kennytm | fast_qr (younger, less used) |
+| crc32fast | 1.5.6 | 2026-12 | CRC-32 of ZIP archives (streamed folder download, §8.3) | srijs | `zip` crate (heavier, poorly suited to streaming) |
+| rustls | 0.23.49 | 2026-12 | TLS client of the OIDC back channel (token endpoint), `ring` provider, `std`, `tls12` | rustls-org | OpenSSL bindings (not in the base system, C build), `ureq` (own stack) |
 | tokio-rustls | 0.26.6 | — | that TLS stack on tokio | rustls-org | handling `TlsStream` by hand |
 | rustls-pki-types | 1.16 | — | certificate and key types of rustls; `std` reads the CA file | rustls-org | webpki-roots (the configured CA file replaces it) |
 | serde_json | 1.0.157 | — | **risk area**: provider discovery document and `id_token` payload (size-bounded before parsing, fuzzed) | dtolnay | simd-json (`unsafe`), `json` (unmaintained) |
 | subtle | 2.6.1 | — | constant-time comparison of `state` and `nonce` | dalek-cryptography | a hand-written compare (optimized away) |
 | http-body-util | 0.1.5 | — | collecting the bounded response body of the back channel (already in the tree through axum) | hyperium | matching `Frame` by hand |
-| bytes | 1.12.1 | — | buffers of that exchange (already in the tree through axum/hyper) | tokio-rs | `Vec<u8>` copies |
+| bytes | 1.12.2 | 2026-12 | buffers of that exchange (already in the tree through axum/hyper) | tokio-rs | `Vec<u8>` copies |
 | tempfile (dev) | 3.27 | — | test folders | Stebalien | — |
 | tower (dev) | 0.5 | 2026-01 | `oneshot` in HTTP tests | tower-rs | — |
 | proptest (dev) | 1.12 | 2026 | model-based WebDAV test (`dav::model`): random operation sequences, shrunk to the shortest failing one; without default features | proptest-rs | quickcheck (no shrinking of structured sequences as good) |
 
 ## Supply chain gates (every commit, `scripts/check.sh`)
 - `cargo deny`: RustSec advisories (yanked refused), licence allowlist, crates.io only, no wildcard, **no second version
-  of a crate** except the two listed in `deny.toml` (`getrandom` 0.2 from `ring`, `syn` 2 from `tracing-attributes`).
+  of a crate** except the two listed in `deny.toml` (`getrandom` 0.2 from `ring`, `miniz_oxide` 0.8 from `png`).
 - `cargo machete`: no declared dependency left unused (main crate and `fuzz/`).
 - `cargo vet --locked` (`supply-chain/`): every crate is audited by an imported party (Bytecode Alliance, Google, ISRG,
   Mozilla, Zcash) or exempted. Baseline 2026-11-20: 29 audited, 118 exempted. A new crate or version fails until it is

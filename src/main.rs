@@ -295,7 +295,7 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Ok(Parsed::Version) => {
-            println!("beastbox {}", env!("CARGO_PKG_VERSION"));
+            println!("beastbox {}", beastbox::VERSION);
             return ExitCode::SUCCESS;
         }
         Err(e) => {

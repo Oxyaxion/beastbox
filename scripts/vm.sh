@@ -243,13 +243,15 @@ ci() {
     return "$status"
 }
 
-# The release binary, built in the VM (never on the front), with the version the tree carries: a short run.
+# The release binary, built in the VM (never on the front), with the version the tree carries (or BEASTBOX_VERSION): a short run.
 binary() {
     top=$(git rev-parse --show-toplevel)
+    ver=${BEASTBOX_VERSION:-}
+    case "$ver" in *[!A-Za-z0-9._+-]*) die "invalid BEASTBOX_VERSION: $ver" ;; esac
     dev
     sync
     step "release binary (built in the VM)"
-    vssh "$ENV && cargo build --release --locked" >/dev/null
+    vssh "$ENV && ${ver:+BEASTBOX_VERSION='$ver' }cargo build --release --locked" >/dev/null
     mkdir -p "$top/target/ci"
     vscp dev@127.0.0.1:/ram/target/release/beastbox "$top/target/ci/beastbox"
     echo "release binary: target/ci/beastbox"

@@ -264,7 +264,7 @@ fn usage_and_version() {
     let (code, out, _) = b.run("--version", "");
     assert_eq!(
         (code, out.trim()),
-        (0, format!("beastbox {}", env!("CARGO_PKG_VERSION")).as_str())
+        (0, format!("beastbox {}", beastbox::VERSION).as_str())
     );
     let (code, out, _) = b.run("--help", "");
     assert!(code == 0 && out.contains("user passwd --tenant T NAME"), "{out}");
