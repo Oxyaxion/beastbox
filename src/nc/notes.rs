@@ -866,6 +866,9 @@ pub async fn list(
         Ok(p) => p,
         Err(r) => return r,
     };
+    if !u.covers_folder(&np) {
+        return status_err(StatusCode::FORBIDDEN);
+    }
     let q = ListQuery::parse(uri.query().unwrap_or(""));
     let cat_filter = match &q.category {
         Some(raw) => match validate_category(raw) {
@@ -919,7 +922,13 @@ pub async fn list(
         }
         None => (entries, None),
     };
-    let body = stream_notes_body(root, slice, q.prune_before, q.exclude, app.settings.read_only);
+    let body = stream_notes_body(
+        root,
+        slice,
+        q.prune_before,
+        q.exclude,
+        app.settings.read_only || u.is_read_only(),
+    );
     notes_headers(StatusCode::OK, Some(&col_etag), next_cursor, body)
 }
 
@@ -943,12 +952,15 @@ pub async fn get(
         Ok(p) => p,
         Err(r) => return r,
     };
+    if !u.covers_folder(&np) {
+        return status_err(StatusCode::FORBIDDEN);
+    }
     let q = ListQuery::parse(uri.query().unwrap_or(""));
     let inm = h
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let read_only = app.settings.read_only;
+    let read_only = app.settings.read_only || u.is_read_only();
 
     let res = blocking(
         move || -> std::result::Result<(NoteEntry, Option<std::result::Result<String, ()>>), StatusCode> {
@@ -1011,6 +1023,16 @@ pub async fn create(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if u.is_read_only() {
+        return status_err(StatusCode::FORBIDDEN);
+    }
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !u.covers_folder(&np) {
+        return status_err(StatusCode::FORBIDDEN);
+    }
     if writable_tenant(&app, u.tenant()).await.is_err() {
         return status_err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -1029,10 +1051,6 @@ pub async fn create(
             Err(m) => return json_err(StatusCode::BAD_REQUEST, m),
         },
         None => None,
-    };
-    let np = match user_notes_safe_path(&app, &u).await {
-        Ok(p) => p,
-        Err(r) => return r,
     };
     let title = req.title;
     let favorite = req.favorite.unwrap_or(false);
@@ -1081,6 +1099,16 @@ pub async fn update(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if u.is_read_only() {
+        return status_err(StatusCode::FORBIDDEN);
+    }
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !u.covers_folder(&np) {
+        return status_err(StatusCode::FORBIDDEN);
+    }
     if writable_tenant(&app, u.tenant()).await.is_err() {
         return status_err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -1101,10 +1129,6 @@ pub async fn update(
             Err(m) => return json_err(StatusCode::BAD_REQUEST, m),
         },
         None => None,
-    };
-    let np = match user_notes_safe_path(&app, &u).await {
-        Ok(p) => p,
-        Err(r) => return r,
     };
     let if_match = match h.get(header::IF_MATCH) {
         None => None,
@@ -1143,15 +1167,21 @@ pub async fn delete(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if u.is_read_only() {
+        return status_err(StatusCode::FORBIDDEN);
+    }
+    let np = match user_notes_safe_path(&app, &u).await {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !u.covers_folder(&np) {
+        return status_err(StatusCode::FORBIDDEN);
+    }
     if writable_tenant(&app, u.tenant()).await.is_err() {
         return status_err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let Some(id) = parse_id(&raw_id) else {
         return json_err(StatusCode::BAD_REQUEST, "Invalid note id");
-    };
-    let np = match user_notes_safe_path(&app, &u).await {
-        Ok(p) => p,
-        Err(r) => return r,
     };
     match blocking(move || delete_note_fs(&u, &np, id)).await {
         Ok(Ok(())) => notes_headers(StatusCode::OK, None, None, Body::from("\"\"")),
@@ -1175,6 +1205,9 @@ pub async fn get_settings(
         Ok(p) => p,
         Err(r) => return r,
     };
+    if !u.covers_folder(&np) {
+        return status_err(StatusCode::FORBIDDEN);
+    }
     notes_headers(StatusCode::OK, None, None, Body::from(settings_json(np.as_str())))
 }
 
@@ -1198,6 +1231,9 @@ pub async fn put_settings(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if u.is_restricted() {
+        return status_err(StatusCode::FORBIDDEN);
+    }
     if app.settings.read_only {
         return status_err(StatusCode::SERVICE_UNAVAILABLE);
     }

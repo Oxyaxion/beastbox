@@ -80,12 +80,14 @@ pub async fn preview(
         let q = crate::index::Query {
             fileid: Some(id),
             files_named: Some(|n| thumb::Format::from_name(n).is_some()),
+            under: u.scope().cloned(),
             ..Default::default()
         };
         let hits = u.tenant().index().search(u.user(), &root, &q)?.hits;
         let Some((p, fmt)) = hits.first().and_then(|h| {
             let fmt = thumb::Format::from_name(&h.name)?;
-            Some((crate::fs::SafePath::new(&h.path).ok()?, fmt))
+            let p = crate::fs::SafePath::new(&h.path).ok()?;
+            u.allows_read(Some(&p)).then_some((p, fmt))
         }) else {
             return Ok(Lookup::NotFound);
         };
@@ -180,11 +182,16 @@ pub async fn capabilities(
     let notes_path = if h.contains_key(header::AUTHORIZATION) {
         if let Ok(u) = require_user(&app, &t, ip, &h).await {
             let app2 = app.clone();
-            blocking(move || app2.db.user_notes_path(u.tenant(), u.user()))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten()
+            blocking(move || {
+                let path = app2.db.user_notes_path(u.tenant(), u.user())?;
+                Ok::<_, crate::Error>(
+                    path.filter(|p| notes::validate_notes_path(p).is_ok_and(|sp| u.covers_folder(&sp))),
+                )
+            })
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .flatten()
         } else {
             None
         }

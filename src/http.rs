@@ -4272,4 +4272,323 @@ pub(crate) mod tests {
             StatusCode::UNAUTHORIZED
         );
     }
+
+    #[tokio::test]
+    async fn restricted_tokens_nc_preview_shares_and_notes() {
+        use crate::nc::thumb::tests::png_rgba;
+        let e = env();
+        let app = &e.app;
+        let t_alpha = e.state.registry.by_name("alpha").unwrap();
+        let sp = |s: &str| crate::fs::SafePath::new(s).unwrap();
+        let mk_tok = |label: &str, ro: bool, scope: Option<&str>| {
+            let access = crate::auth::TokenAccess {
+                read_only: ro,
+                scope: scope.map(sp),
+            };
+            basic(
+                "alice",
+                &crate::auth::new_app_password_with_access(&e.state.db, &t_alpha, "alice", label, &access).unwrap(),
+            )
+        };
+        let full = mk_tok("full", false, None);
+        let ro = mk_tok("ro", true, None);
+        let mcp = mk_tok("mcp", false, Some("mcp"));
+        let notes_rw = mk_tok("notes-rw", false, Some("Notes"));
+        let notes_ro = mk_tok("notes-ro", true, Some("Notes"));
+
+        let fh = [A, ("authorization", full.as_str())];
+        let roh = [A, ("authorization", ro.as_str())];
+        let mh = [A, ("authorization", mcp.as_str())];
+        let nrh = [A, ("authorization", notes_rw.as_str())];
+        let nroh = [A, ("authorization", notes_ro.as_str())];
+
+        // 1. Thumbnails (/index.php/core/preview): scoped key cannot probe fileIds outside its scope.
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/mcp", &fh).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            status(app, "MKCOL", "/remote.php/dav/files/alice/mcp2", &fh).await,
+            StatusCode::CREATED
+        );
+        let (_, h_in) = send(
+            app,
+            "PUT",
+            "/remote.php/dav/files/alice/mcp/in.png",
+            &fh,
+            &png_rgba(40, 40),
+        )
+        .await;
+        let (_, h_out) = send(
+            app,
+            "PUT",
+            "/remote.php/dav/files/alice/out.png",
+            &fh,
+            &png_rgba(40, 40),
+        )
+        .await;
+        let (_, h_sib) = send(
+            app,
+            "PUT",
+            "/remote.php/dav/files/alice/mcp2/sib.png",
+            &fh,
+            &png_rgba(40, 40),
+        )
+        .await;
+        let id_in = h_in.get("oc-fileid").unwrap().to_str().unwrap();
+        let id_out = h_out.get("oc-fileid").unwrap().to_str().unwrap();
+        let id_sib = h_sib.get("oc-fileid").unwrap().to_str().unwrap();
+
+        assert_eq!(
+            status(
+                app,
+                "GET",
+                &format!("/index.php/core/preview?fileId={id_in}&x=32&y=32"),
+                &mh
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(
+                app,
+                "GET",
+                &format!("/index.php/core/preview?fileId={id_out}&x=32&y=32"),
+                &mh
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(
+                app,
+                "GET",
+                &format!("/index.php/core/preview?fileId={id_sib}&x=32&y=32"),
+                &mh
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(
+                app,
+                "GET",
+                &format!("/index.php/core/preview?fileId={id_out}&x=32&y=32"),
+                &roh
+            )
+            .await,
+            StatusCode::OK
+        );
+
+        // 2. OCS Shares (v1 and v2): restricted keys get bare HTTP 403 (never OCS v1 HTTP 200!).
+        let (s, _, b) = call(
+            app,
+            "POST",
+            "/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json",
+            &fh,
+            "path=/mcp/in.png&shareType=3&permissions=1",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let share_id = serde_json::from_str::<serde_json::Value>(&b).unwrap()["ocs"]["data"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        for ver in ["v1", "v2"] {
+            let base = format!("/ocs/{ver}.php/apps/files_sharing/api/v1/shares");
+            let one = format!("{base}/{share_id}");
+            assert_eq!(status(app, "GET", &base, &roh).await, StatusCode::OK);
+            assert_eq!(status(app, "GET", &one, &roh).await, StatusCode::OK);
+            assert_eq!(
+                call(app, "POST", &base, &roh, "path=/out.png&shareType=3&permissions=1")
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(call(app, "PUT", &one, &roh, "label=x").await.0, StatusCode::FORBIDDEN);
+            assert_eq!(status(app, "DELETE", &one, &roh).await, StatusCode::FORBIDDEN);
+            assert_eq!(status(app, "GET", &base, &mh).await, StatusCode::FORBIDDEN);
+            assert_eq!(status(app, "GET", &one, &mh).await, StatusCode::FORBIDDEN);
+            assert_eq!(
+                call(app, "POST", &base, &mh, "path=/mcp/in.png&shareType=3&permissions=1")
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(call(app, "PUT", &one, &mh, "label=x").await.0, StatusCode::FORBIDDEN);
+            assert_eq!(status(app, "DELETE", &one, &mh).await, StatusCode::FORBIDDEN);
+        }
+
+        // 3. OCS capabilities: notes_path hidden when outside scope, shown when covered.
+        let (s, _, b) = call(app, "GET", "/ocs/v2.php/cloud/capabilities?format=json", &mh, "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["ocs"]["data"]["capabilities"]["notes"]["notes_path"].is_null());
+        let (s, _, b) = call(app, "GET", "/ocs/v2.php/cloud/capabilities?format=json", &nrh, "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&b).unwrap()["ocs"]["data"]["capabilities"]["notes"]["notes_path"],
+            "Notes"
+        );
+
+        // 4. Notes API: uncovered scope -> 403; covered writable -> CRUD ok, PUT /settings 403; read-only -> GET readonly:true, writes 403.
+        assert_eq!(
+            status(app, "GET", "/index.php/apps/notes/api/v1/notes", &mh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "GET", "/index.php/apps/notes/api/v1/settings", &mh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                app,
+                "POST",
+                "/index.php/apps/notes/api/v1/notes",
+                &mh,
+                r#"{"content":"x"}"#
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                "/index.php/apps/notes/api/v1/settings",
+                &mh,
+                r#"{"notesPath":"mcp"}"#
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let (s, _, b) = call(
+            app,
+            "POST",
+            "/index.php/apps/notes/api/v1/notes",
+            &nrh,
+            r#"{"title":"Hi","content":"Body"}"#,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let nid = serde_json::from_str::<serde_json::Value>(&b).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            status(app, "GET", &format!("/index.php/apps/notes/api/v1/notes/{nid}"), &mh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                &format!("/index.php/apps/notes/api/v1/notes/{nid}"),
+                &mh,
+                r#"{"content":"x"}"#
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "DELETE", &format!("/index.php/apps/notes/api/v1/notes/{nid}"), &mh).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(app, "GET", "/index.php/apps/notes/api/v1/settings", &nrh).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                "/index.php/apps/notes/api/v1/settings",
+                &nrh,
+                r#"{"notesPath":"Other"}"#
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+
+        for h in [&roh, &nroh] {
+            let (s, _, b) = call(app, "GET", "/index.php/apps/notes/api/v1/notes", h, "").await;
+            assert_eq!(s, StatusCode::OK);
+            let arr: Vec<serde_json::Value> = serde_json::from_str(&b).unwrap();
+            assert_eq!(arr[0]["readonly"], true);
+            let (s, _, b) = call(app, "GET", &format!("/index.php/apps/notes/api/v1/notes/{nid}"), h, "").await;
+            assert_eq!(s, StatusCode::OK);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["readonly"], true);
+            assert_eq!(
+                status(app, "GET", "/index.php/apps/notes/api/v1/settings", h).await,
+                StatusCode::OK
+            );
+            assert_eq!(
+                call(
+                    app,
+                    "POST",
+                    "/index.php/apps/notes/api/v1/notes",
+                    h,
+                    r#"{"content":"x"}"#
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                call(
+                    app,
+                    "PUT",
+                    &format!("/index.php/apps/notes/api/v1/notes/{nid}"),
+                    h,
+                    r#"{"content":"x"}"#
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                status(app, "DELETE", &format!("/index.php/apps/notes/api/v1/notes/{nid}"), h).await,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                call(
+                    app,
+                    "PUT",
+                    "/index.php/apps/notes/api/v1/settings",
+                    h,
+                    r#"{"notesPath":"Other"}"#
+                )
+                .await
+                .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+
+        assert_eq!(
+            call(
+                app,
+                "PUT",
+                &format!("/index.php/apps/notes/api/v1/notes/{nid}"),
+                &nrh,
+                r#"{"content":"Updated"}"#
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(
+                app,
+                "DELETE",
+                &format!("/index.php/apps/notes/api/v1/notes/{nid}"),
+                &nrh
+            )
+            .await,
+            StatusCode::OK
+        );
+    }
 }

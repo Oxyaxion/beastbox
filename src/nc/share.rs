@@ -326,6 +326,9 @@ pub async fn shares(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if u.scope().is_some() || (u.is_read_only() && method != Method::GET) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let lang = Lang::from(&h, None);
     let out = Out::of(&uri, &h);
     match method {
@@ -437,6 +440,9 @@ pub async fn share(
         Ok(u) => u,
         Err(r) => return r,
     };
+    if u.scope().is_some() || (u.is_read_only() && method != Method::GET) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let lang = Lang::from(&h, None);
     let out = Out::of(&uri, &h);
     let (app2, u2) = (app.clone(), u.clone());
