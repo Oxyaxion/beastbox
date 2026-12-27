@@ -4177,6 +4177,17 @@ pub(crate) mod tests {
         assert!(body.contains("<oc:permissions>GCK</oc:permissions>"), "{body}");
         assert!(body.contains("<oc:permissions>GDNVW</oc:permissions>"), "{body}");
         assert!(body.contains("share-permissions") && body.contains(">0<"), "{body}");
+        // Direct Depth:0 PROPFIND on a child inside the scope is NOT a scope root (keeps full GDNVW).
+        let (s, _, body) = call(
+            app,
+            "PROPFIND",
+            "/remote.php/dav/files/alice/mcp/a.txt",
+            &[A, ("authorization", scoped.as_str()), ("depth", "0")],
+            pf_props,
+        )
+        .await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        assert!(body.contains("<oc:permissions>GDNVW</oc:permissions>"), "{body}");
         let (s, _, body) = call(
             app,
             "PROPFIND",

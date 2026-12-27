@@ -1569,6 +1569,8 @@ mod tests {
         put(&r, "f.txt", b"x");
         assert_eq!(normalize_tag("  Facture  2026 ").as_deref(), Some("facture 2026"));
         assert_eq!(normalize_tag("E\u{301}TÉ").as_deref(), Some("\u{e9}t\u{e9}")); // NFC then lowercase
+        let max_multi = "é".repeat(MAX_TAG_LEN);
+        assert_eq!(normalize_tag(&max_multi).as_deref(), Some(max_multi.as_str()));
         for bad in ["", "<script>", "a/b", "x".repeat(33).as_str()] {
             assert_eq!(normalize_tag(bad), None, "{bad:?}");
         }

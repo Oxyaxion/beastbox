@@ -304,16 +304,27 @@ fn glob(p: &str, n: &str) -> bool {
 /// Parses an explicit filename glob (folded, `**` merged, at most `GLOB_MAX` chars, no path separators).
 pub fn parse_glob(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > GLOB_MAX * 8 || trimmed.contains(['/', '\\', '\0']) {
+    if trimmed.is_empty() || trimmed.contains(['/', '\\', '\0']) {
         return None;
     }
     let mut g = String::new();
-    for c in fold(trimmed).chars() {
-        if !(c == '*' && g.ends_with('*')) {
-            g.push(c);
+    let mut folded = String::new();
+    let mut count = 0usize;
+    for c in trimmed.chars() {
+        folded.clear();
+        fold_into(c, &mut folded);
+        for fc in folded.chars() {
+            if fc == '*' && g.ends_with('*') {
+                continue;
+            }
+            count += 1;
+            if count > GLOB_MAX {
+                return None;
+            }
+            g.push(fc);
         }
     }
-    (!g.is_empty() && g.chars().count() <= GLOB_MAX).then_some(g)
+    (!g.is_empty()).then_some(g)
 }
 
 /// Tests whether a filename matches a glob previously returned by `parse_glob`.
@@ -1844,19 +1855,25 @@ mod tests {
         assert!(parse_glob("").is_none());
         assert!(parse_glob("   ").is_none());
         assert!(parse_glob("a/b.md").is_none());
+        assert_eq!(
+            parse_glob(&"a".repeat(GLOB_MAX)).as_deref(),
+            Some("a".repeat(GLOB_MAX).as_str())
+        );
         assert!(parse_glob(&"a".repeat(GLOB_MAX + 1)).is_none());
+        assert!(parse_glob(&"a".repeat(10_000)).is_none());
 
         let pat = parse_glob("*.md").unwrap();
         assert!(matches_glob(&pat, "Été.MD"));
         assert!(!matches_glob(&pat, "notes.txt"));
 
         // `max_hits` allows returning > LIMIT entries (up to 1000) and `max_size` excludes oversized files
-        // before the cap so smaller files are never evicted.
+        // before the cap so smaller files are never evicted (files at exact `max_size` are included).
         let (_t, root) = tree();
-        for i in 0..210 {
+        for i in 0..209 {
             root.atomic_write(&sp(&format!("s{i:03}.txt")), &mut &b"hi"[..])
                 .unwrap();
         }
+        root.atomic_write(&sp("exact.txt"), &mut &b"0123456789"[..]).unwrap();
         let big = vec![b'x'; 200];
         root.atomic_write(&sp("big.txt"), &mut big.as_slice()).unwrap();
         let ix = Indexes::default();
@@ -1875,7 +1892,19 @@ mod tests {
         assert_eq!(found.hits.len(), 210);
         assert!(!found.more);
         assert_eq!(found.skipped_size, 1);
+        assert!(found.hits.iter().any(|h| h.name == "exact.txt"));
         assert!(found.hits.iter().all(|h| h.name != "big.txt"));
+
+        // Truncated index still reports `incomplete` when `under_any` resolves to no existing directory.
+        let mut trunc = UserIndex::build(&root, 1).unwrap();
+        trunc.truncated = true;
+        let miss = trunc.search(&Query {
+            files_named: Some(any_file),
+            under_any: vec![sp("does-not-exist")],
+            ..Default::default()
+        });
+        assert!(miss.hits.is_empty());
+        assert!(miss.incomplete);
 
         // Smaller max_hits caps cleanly and sets `more`.
         let capped = ix

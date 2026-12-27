@@ -52,3 +52,7 @@ src/web/guard.rs: delete match arm Ok(Err(e)) in session_any  # the arm only wri
 src/web/zip.rs: replace - with + in Zip::step  # only the size of each read changes: the archive's bytes are the same (zip_roundtrip_with_unzip)
 src/web/zip.rs: replace - with / in Zip::step  # same: chunk sizes only
 src/index/mod.rs: replace || with && in UserIndex::build  # fast-path guard only: entering the worker pool with an empty queue or truncated index returns the exact same UserIndex
+src/lib.rs: replace match guard !v.is_empty() with false  # BEASTBOX_VERSION is unset during cargo test (compile-time option_env! only used for bench builds), so both arms yield CARGO_PKG_VERSION
+src/lib.rs: delete !  # same: option_env!("BEASTBOX_VERSION") is None during cargo test
+src/fs/write.rs: replace > with == in normalize_tag  # pre-allocation bound (MAX_TAG_LEN * 8 = 256 bytes): every valid <= 32-char tag stays well below 256 bytes, and longer inputs are already refused by the 32-char check below
+src/fs/write.rs: replace > with >= in normalize_tag  # same pre-allocation bound: differs only at 256 bytes, unreachable for valid <= 32-char tags
