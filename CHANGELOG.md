@@ -4,6 +4,28 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## 0.20.0 — 2026-12-27
+
+### Before upgrading
+- **Database migration** (adds `app_token.read_only` and `app_token.scope`, defaulting to full read-write access for all existing keys), applied at first start. A copy is written first next to the database (`*.vN-<time>.bak`). An older binary refuses the migrated database: to go back, restore that copy.
+
+### Added
+- **Restricted app passwords** (`db`, `auth`, `dav`, `nc`, `mcp`, `web`): app keys created from **Account** (both rclone/WebDAV and MCP forms) can now be limited to **read-only** access and/or confined to **one or more folders** (up to 16 canonical folders, with dynamic `+`/`−` inputs in the web UI and a single-field fallback without JavaScript). Restrictions are enforced uniformly across WebDAV (files, `PROPFIND` permissions, `SEARCH`, chunked uploads isolated by scope xattr in `.beastbox-uploads/`, trashbin), `/index.php/core/preview`, OCS shares and capabilities, Notes API (`readonly: true` and `PUT /settings` `403`), and MCP (`initialize` instructions, `tools/list` filtering, `tools/call` `403`).
+- **MCP metadata, trash, and bounded content search tools** (`mcp`, `index`, `http`):
+  - `files_set_tags` and `files_set_favorite` (write tools, `write_lock`, `writable_tenant` `503`, immediate index refresh, normalized/deduplicated tags up to 20 per item).
+  - `trash_list` (paginated ≤ 200) and `trash_restore` (reuses `dav::write::restore`, ETag journal, `(restored)` conflict suffixes; no permanent deletion via MCP; hidden and refused `403` for folder-scoped keys).
+  - `files_grep`: bounded literal text search (no regex, zero new crates) across plain-text, Markdown, and extensionless UTF-8 files up to 1 MiB (binary and oversized files skipped and reported, ≤ 500 files, ≤ 16 MiB total read, 5 s deadline, UTF-8-safe excerpts ≤ 200 chars, max 2 concurrent scans via `mcp_grep`, optional `path` and `glob`, full multi-scope enforcement).
+
+### Changed
+- **Account page layout** (`/web/account`): detached the three device/software connection disclosures (QR code, rclone/WebDAV, MCP) from the **Connected devices** card into a dedicated **Connect a device or software** section below it, matching the visual hierarchy of the other account settings.
+- **Dependencies & bench builds**: updated crate dependencies and added `BEASTBOX_VERSION` support for test-bench release binaries (`scripts/vm.sh release-binary`).
+
+### Security
+- Fail-closed parsing of persisted token scopes and `read_only` flags, prefix-safe scope boundary matching (`mcp` never matches `mcp2`), scope-root protection against rename/delete/overwrite, cross-scope upload chunk isolation via `user.beastbox.scope` xattr, input length caps before tag/glob normalization, and linear-time ASCII case-insensitive matching in `files_grep`.
+
+### Tests
+- Added unit, property (`auth::tests::token_access_rules_hold`), JS (`tests/js/scopes.test.mjs`), DB upgrade, WebDAV/upload/OCS/Notes/preview/MCP restriction and isolation tests, MCP metadata/trash/grep boundary tests, and a dedicated coverage floor (`mcp/grep.rs >= 95%`) in `scripts/check.sh`.
+
 ## 0.19.2 — 2026-12-24
 
 ### Added
