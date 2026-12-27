@@ -185,6 +185,17 @@ struct TrashRestoreInput {
     slot: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct GrepInput {
+    query: String,
+    path: Option<String>,
+    glob: Option<String>,
+    case_sensitive: Option<bool>,
+    max_matches: Option<usize>,
+    max_matches_per_file: Option<usize>,
+}
+
 fn path(raw: &str, root: bool) -> Result<Option<SafePath>, CallError> {
     let trimmed = raw.trim_matches('/');
     if trimmed.is_empty() {
@@ -875,6 +886,138 @@ async fn trash_restore(ctx: &Context, input: TrashRestoreInput) -> Result<Value,
     }))
 }
 
+async fn grep(ctx: &Context, input: GrepInput) -> Result<Value, CallError> {
+    if input.query.is_empty() || input.query.chars().count() > 200 {
+        return invalid("query must contain between 1 and 200 characters");
+    }
+    let max_matches = bounded(
+        input.max_matches,
+        super::grep::DEFAULT_MATCHES,
+        super::grep::MAX_MATCHES,
+        "maxMatches",
+    )?;
+    let max_per_file = bounded(
+        input.max_matches_per_file,
+        super::grep::DEFAULT_MATCHES_PER_FILE,
+        super::grep::MAX_MATCHES_PER_FILE,
+        "maxMatchesPerFile",
+    )?;
+    let glob = match input.glob.as_deref() {
+        Some(raw) => Some(
+            crate::index::parse_glob(raw)
+                .ok_or_else(|| CallError::Invalid("glob must be a filename pattern without / (max 64 chars)".into()))?,
+        ),
+        None => None,
+    };
+    let (target, scope_label) = match input.path.as_deref() {
+        Some(p) => {
+            let parsed = path(p, true)?;
+            if !ctx.user.allows_read(parsed.as_ref()) {
+                return Err(status_error(StatusCode::FORBIDDEN));
+            }
+            let label = parsed.as_ref().map_or("", SafePath::as_str).to_owned();
+            (Some(parsed), label)
+        }
+        None => {
+            let label = match ctx.user.scopes() {
+                [] => String::new(),
+                [one] => one.as_str().to_owned(),
+                many => many.iter().map(SafePath::as_str).collect::<Vec<_>>().join(", "),
+            };
+            (None, label)
+        }
+    };
+    let _permit = match tokio::time::timeout(super::grep::GREP_WAIT, ctx.app.mcp_grep.clone().acquire_owned()).await {
+        Ok(Ok(p)) => p,
+        _ => return Err(status_error(StatusCode::SERVICE_UNAVAILABLE)),
+    };
+    let user = ctx.user.clone();
+    // If an explicit non-root path points directly to a file, scan it without warming the index.
+    let single_file = match &target {
+        Some(Some(p)) => {
+            let u = user.clone();
+            let p_check = p.clone();
+            run_blocking(move || Ok(u.root()?.meta(Some(&p_check))?.is_file)).await?
+        }
+        _ => false,
+    };
+    if !single_file {
+        let u_warm = user.clone();
+        user.tenant()
+            .index()
+            .warm(user.user(), move || u_warm.root())
+            .await
+            .map_err(|e| io_error(&e))?;
+    }
+    let case_sensitive = input.case_sensitive.unwrap_or(false);
+    let query_str = input.query;
+    run_blocking(move || {
+        let root = user.root()?;
+        let opts = super::grep::Options::new(query_str, case_sensitive, max_matches, max_per_file);
+        if single_file && let Some(Some(p)) = target {
+            let name = p.split_parent().1;
+            if glob.as_deref().is_some_and(|g| !crate::index::matches_glob(g, name)) {
+                return Ok(json!({
+                    "matches": [],
+                    "scannedFiles": 0,
+                    "skippedLarge": 0,
+                    "skippedBinary": 0,
+                    "truncated": false,
+                    "scope": scope_label,
+                }));
+            }
+            if !super::grep::is_candidate(name) {
+                return Ok(json!({
+                    "matches": [],
+                    "scannedFiles": 0,
+                    "skippedLarge": 0,
+                    "skippedBinary": 1,
+                    "truncated": false,
+                    "scope": scope_label,
+                }));
+            }
+            let out = super::grep::scan_paths(&root, &[p], &opts, false);
+            return Ok(json!({
+                "matches": out.matches,
+                "scannedFiles": out.scanned_files,
+                "skippedLarge": out.skipped_large,
+                "skippedBinary": out.skipped_binary,
+                "truncated": out.truncated,
+                "scope": scope_label,
+            }));
+        }
+        let mut q = crate::index::Query {
+            files_named: Some(super::grep::is_candidate),
+            max_hits: Some(super::grep::MAX_FILES),
+            max_size: Some(super::grep::MAX_FILE_BYTES),
+            ..Default::default()
+        };
+        if let Some(g) = glob {
+            q.globs.push(g);
+        }
+        match target {
+            Some(under) => q.under = under,
+            None => match user.scopes() {
+                [] => {}
+                [one] => q.under = Some(one.clone()),
+                many => q.under_any = many.to_vec(),
+            },
+        }
+        let found = user.tenant().index().search(user.user(), &root, &q)?;
+        let candidates: Vec<SafePath> = found.hits.iter().filter_map(|h| SafePath::new(&h.path).ok()).collect();
+        let out = super::grep::scan_paths(&root, &candidates, &opts, found.more || found.incomplete);
+        Ok(json!({
+            "matches": out.matches,
+            "scannedFiles": out.scanned_files,
+            "skippedLarge": out.skipped_large,
+            "skippedBinary": out.skipped_binary,
+            "truncated": out.truncated,
+            "scope": scope_label,
+        }))
+    })
+    .await
+}
+
 pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<Value, CallError> {
     let is_write = matches!(
         name,
@@ -899,6 +1042,7 @@ pub(crate) async fn call(ctx: &Context, name: &str, arguments: Value) -> Result<
         "files_list" => list(ctx, parse(arguments)?).await,
         "files_stat" => stat(ctx, parse(arguments)?).await,
         "files_get" => get(ctx, parse(arguments)?).await,
+        "files_grep" => grep(ctx, parse(arguments)?).await,
         "trash_list" => trash_list(ctx, parse(arguments)?).await,
         "files_put" => put(ctx, parse(arguments)?).await,
         "files_upload_start" => upload_start(ctx, parse(arguments)?).await,
@@ -989,6 +1133,23 @@ pub(crate) fn tool_list(read_only: bool, scoped: bool) -> Vec<Value> {
             schema(
                 json!({"path": path.clone(), "offset": {"type": "integer", "minimum": 0, "default": 0}, "length": {"type": "integer", "minimum": 1, "maximum": MAX_GET_CONTENT, "default": DEFAULT_GET}, "encoding": {"type": "string", "enum": ["text", "base64"], "default": "text"}}),
                 &["path"],
+            ),
+            true,
+            false,
+        ),
+        tool(
+            "files_grep",
+            "Bounded literal text search (no regex) inside plain-text and Markdown files up to 1 MiB. Binary and larger files are skipped. Optional path restricts to a directory or single file; optional glob filters filenames (e.g. '*.md').",
+            schema(
+                json!({
+                    "query": {"type": "string", "minLength": 1, "maxLength": 200, "description": "Literal text to search for"},
+                    "path": optional_path,
+                    "glob": {"type": "string", "maxLength": 64, "description": "Optional filename glob without '/' (e.g. '*.md', '*.cfg')"},
+                    "caseSensitive": {"type": "boolean", "default": false},
+                    "maxMatches": {"type": "integer", "minimum": 1, "maximum": super::grep::MAX_MATCHES, "default": super::grep::DEFAULT_MATCHES},
+                    "maxMatchesPerFile": {"type": "integer", "minimum": 1, "maximum": super::grep::MAX_MATCHES_PER_FILE, "default": super::grep::DEFAULT_MATCHES_PER_FILE}
+                }),
+                &["query"],
             ),
             true,
             false,
@@ -1172,5 +1333,6 @@ pub(crate) fn fuzz_inputs(data: &[u8]) {
     let _ = parse::<SetTagsInput>(value.clone());
     let _ = parse::<SetFavoriteInput>(value.clone());
     let _ = parse::<TrashListInput>(value.clone());
-    let _ = parse::<TrashRestoreInput>(value);
+    let _ = parse::<TrashRestoreInput>(value.clone());
+    let _ = parse::<GrepInput>(value);
 }

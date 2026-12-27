@@ -321,7 +321,7 @@ async fn protocol_discovery_and_transport_refusals() {
     )
     .await;
     let tools = discovered["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 17);
+    assert_eq!(tools.len(), 18);
     assert!(tools.iter().all(|t| t["inputSchema"]["additionalProperties"] == false));
     let search = tools.iter().find(|t| t["name"] == "files_search").unwrap();
     let query_desc = search["inputSchema"]["properties"]["query"]["description"]
@@ -917,7 +917,7 @@ async fn protocol_edge_cases() {
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
     )
     .await;
-    assert_eq!(without_params["result"]["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(without_params["result"]["tools"].as_array().unwrap().len(), 18);
     let (status, _) = rpc(
         &e,
         A.1,
@@ -1938,10 +1938,17 @@ async fn restricted_tokens_mcp_profiles_and_isolation() {
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect()
     };
-    assert_eq!(names(rpc(&e, A.1, &full, list_req.clone()).await.1).len(), 17);
-    assert_eq!(names(rpc(&e, A.1, &scoped, list_req.clone()).await.1).len(), 15);
-    let expected_ro = vec!["files_search", "files_list", "files_stat", "files_get", "trash_list"];
-    let expected_sro = vec!["files_search", "files_list", "files_stat", "files_get"];
+    assert_eq!(names(rpc(&e, A.1, &full, list_req.clone()).await.1).len(), 18);
+    assert_eq!(names(rpc(&e, A.1, &scoped, list_req.clone()).await.1).len(), 16);
+    let expected_ro = vec![
+        "files_search",
+        "files_list",
+        "files_stat",
+        "files_get",
+        "files_grep",
+        "trash_list",
+    ];
+    let expected_sro = vec!["files_search", "files_list", "files_stat", "files_get", "files_grep"];
     assert_eq!(names(rpc(&e, A.1, &ro, list_req.clone()).await.1), expected_ro);
     assert_eq!(names(rpc(&e, A.1, &scoped_ro, list_req).await.1), expected_sro);
 
@@ -2818,6 +2825,277 @@ async fn trash_list_and_restore_tools() {
         503
     );
     assert_eq!(root.trash_list().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn files_grep_content_bounds_and_scopes() {
+    let e = mcp_env();
+    let full = auth(&e, "alpha");
+    succeeded(&mkdir(&e, &full, "llm").await);
+    succeeded(&mkdir(&e, &full, "reboot").await);
+    succeeded(&mkdir(&e, &full, "reboot/grub").await);
+
+    create(
+        &e,
+        &full,
+        "llm/guide.md",
+        "First line\nNeedle in Markdown\nÉté 2026\nİstanbul test\n",
+    )
+    .await;
+    create(&e, &full, "reboot/grub/grub.cfg", "set timeout=5\n# NEEDLE in grub\n").await;
+    create(&e, &full, "reboot/secret.txt", "NEEDLE in parent secret\n").await;
+    create(&e, &full, "outside.md", "NEEDLE outside scopes\n").await;
+    create(&e, &full, "Makefile", "all:\n\techo needle in extensionless\n").await;
+
+    // Long single line (no newline) to verify bounded excerpts.
+    let long_line = format!("{}needle-here{}", "a".repeat(2000), "b".repeat(2000));
+    create(&e, &full, "llm/minified.txt", &long_line).await;
+
+    // Binary .png, binary extensionless, and NUL-byte masquerading as .txt: all skipped cleanly.
+    let bin_b64 = base64ct::Base64::encode_string(b"\x89PNG\r\n\x1a\nneedle\x00binary");
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_put",
+            json!({"path": "llm/pic.png", "content": bin_b64, "encoding": "base64"}),
+        )
+        .await,
+    );
+    let nul_txt = base64ct::Base64::encode_string(b"fake text\x00with needle inside");
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_put",
+            json!({"path": "llm/fake.txt", "content": nul_txt, "encoding": "base64"}),
+        )
+        .await,
+    );
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_put",
+            json!({"path": "llm/blob", "content": nul_txt, "encoding": "base64"}),
+        )
+        .await,
+    );
+
+    // Oversized text file (> 1 MiB).
+    let huge = "needle\n".repeat(160_000); // > 1 MiB
+    create(&e, &full, "llm/huge.log", &huge).await;
+
+    // 1. Default case-insensitive literal search across account finds text/md/cfg/Makefile, skips binaries & huge.
+    let all = succeeded(&tool(&e, A.1, &full, "files_grep", json!({"query": "needle"})).await);
+    let paths: Vec<&str> = all["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"llm/guide.md"), "{paths:?}");
+    assert!(paths.contains(&"reboot/grub/grub.cfg"), "{paths:?}");
+    assert!(paths.contains(&"Makefile"), "{paths:?}");
+    assert!(paths.contains(&"llm/minified.txt"), "{paths:?}");
+    assert!(!paths.contains(&"llm/pic.png"), "{paths:?}");
+    assert!(!paths.contains(&"llm/fake.txt"), "{paths:?}");
+    assert!(!paths.contains(&"llm/blob"), "{paths:?}");
+    assert!(!paths.contains(&"llm/huge.log"), "{paths:?}");
+    assert!(all["skippedBinary"].as_u64().unwrap() >= 2, "{all}");
+
+    // Excerpt on the 4000-char minified line is bounded and contains the needle.
+    let mini = all["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["path"] == "llm/minified.txt")
+        .unwrap();
+    let excerpt = mini["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("needle-here"), "{excerpt}");
+    assert!(
+        excerpt.chars().count() <= 202,
+        "excerpt too long: {}",
+        excerpt.chars().count()
+    );
+
+    // 2. Case-sensitive & Unicode case-folding.
+    let cs = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "NEEDLE", "caseSensitive": true}),
+        )
+        .await,
+    );
+    let cs_paths: Vec<&str> = cs["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect();
+    assert!(cs_paths.contains(&"reboot/grub/grub.cfg"));
+    assert!(!cs_paths.contains(&"llm/guide.md"));
+
+    let uni = succeeded(&tool(&e, A.1, &full, "files_grep", json!({"query": "été"})).await);
+    assert_eq!(uni["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(uni["matches"][0]["line"], 3);
+    let ist = succeeded(&tool(&e, A.1, &full, "files_grep", json!({"query": "i\u{307}stanbul"})).await);
+    assert_eq!(ist["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(ist["matches"][0]["line"], 4);
+
+    // 3. Glob filter and direct single-file path (including oversized file directly targeted).
+    let only_cfg = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "needle", "glob": "*.cfg"}),
+        )
+        .await,
+    );
+    assert_eq!(only_cfg["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(only_cfg["matches"][0]["path"], "reboot/grub/grub.cfg");
+
+    let single = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "timeout=5", "path": "reboot/grub/grub.cfg"}),
+        )
+        .await,
+    );
+    assert_eq!(single["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(single["matches"][0]["line"], 1);
+
+    let single_huge = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "needle", "path": "llm/huge.log"}),
+        )
+        .await,
+    );
+    assert!(single_huge["matches"].as_array().unwrap().is_empty());
+    assert_eq!(single_huge["skippedLarge"], 1);
+    assert_eq!(single_huge["truncated"], true);
+
+    // 4. maxMatches and maxMatchesPerFile bounds.
+    create(&e, &full, "llm/many.txt", "hit 1\nhit 2\nhit 3\nhit 4\n").await;
+    let per_file = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "hit", "path": "llm/many.txt", "maxMatchesPerFile": 2}),
+        )
+        .await,
+    );
+    assert_eq!(per_file["matches"].as_array().unwrap().len(), 2);
+    let capped = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "needle", "maxMatches": 2}),
+        )
+        .await,
+    );
+    assert_eq!(capped["matches"].as_array().unwrap().len(), 2);
+    assert_eq!(capped["truncated"], true);
+
+    // 5. Multi-scope and read-only keys: strictly confined, parent & outside refused with 403.
+    let t_alpha = e.state.registry.by_name("alpha").unwrap();
+    let sp = |s: &str| crate::fs::SafePath::new(s).unwrap();
+    let multi_ro = format!(
+        "Bearer {}",
+        crate::auth::new_app_password_with_access(
+            &e.state.db,
+            &t_alpha,
+            "alice",
+            "multi-grep",
+            &crate::auth::TokenAccess::new(true, vec![sp("llm"), sp("reboot/grub")]),
+        )
+        .unwrap()
+    );
+    let scoped = succeeded(&tool(&e, A.1, &multi_ro, "files_grep", json!({"query": "needle"})).await);
+    assert_eq!(scoped["scope"], "llm, reboot/grub");
+    let spaths: Vec<&str> = scoped["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap())
+        .collect();
+    assert!(spaths.contains(&"llm/guide.md") && spaths.contains(&"reboot/grub/grub.cfg"));
+    assert!(!spaths.contains(&"reboot/secret.txt") && !spaths.contains(&"outside.md") && !spaths.contains(&"Makefile"));
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &multi_ro,
+                "files_grep",
+                json!({"query": "needle", "path": "reboot"})
+            )
+            .await
+        ),
+        403
+    );
+    assert_eq!(
+        error_status(
+            &tool(
+                &e,
+                A.1,
+                &multi_ro,
+                "files_grep",
+                json!({"query": "needle", "path": "outside.md"})
+            )
+            .await
+        ),
+        403
+    );
+
+    // 6. Validation errors and missing path.
+    for bad in [
+        json!({"query": ""}),
+        json!({"query": "a".repeat(201)}),
+        json!({"query": "x", "glob": "dir/a.md"}),
+        json!({"query": "x", "maxMatches": 0}),
+        json!({"query": "x", "maxMatches": 201}),
+        json!({"query": "x", "maxMatchesPerFile": 0}),
+        json!({"query": "x", "maxMatchesPerFile": 21}),
+        json!({"query": "x", "path": "../etc"}),
+    ] {
+        assert_eq!(tool(&e, A.1, &full, "files_grep", bad).await["error"]["code"], -32602);
+    }
+    assert_eq!(
+        error_status(&tool(&e, A.1, &full, "files_grep", json!({"query": "x", "path": "nope"})).await),
+        404
+    );
+
+    // 7. Concurrency cap: exhausting mcp_grep returns 503.
+    let _held = e
+        .state
+        .mcp_grep
+        .acquire_many(e.state.mcp_grep.available_permits() as u32)
+        .await
+        .unwrap();
+    assert_eq!(
+        error_status(&tool(&e, A.1, &full, "files_grep", json!({"query": "needle"})).await),
+        503
+    );
 }
 
 #[test]
