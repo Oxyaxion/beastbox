@@ -598,6 +598,27 @@ pub fn enter_capability_mode() -> io::Result<()> {
     cvt(unsafe { libc::cap_enter() }).map(drop)
 }
 
+/// Local date and time for restored copy names: `YYYY-MM-DD HH-MM` (no colon: Windows and sync clients refuse it).
+pub fn date_stamp(ts: i64) -> String {
+    let t: libc::time_t = ts;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: valid pointer to a buffer of the right size; localtime_r is reentrant.
+    let r = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+    if r.is_null() {
+        return "1970-01-01 00-00".to_owned();
+    }
+    // SAFETY: localtime_r succeeded and filled `tm`.
+    let tm = unsafe { tm.assume_init() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
+}
+
 /// Offset of the server's local time from UTC at instant `ts`, in seconds (DST included); 0 if unknown.
 pub fn utc_offset(ts: i64) -> i64 {
     let t: libc::time_t = ts;

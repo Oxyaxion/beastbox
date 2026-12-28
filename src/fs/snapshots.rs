@@ -1,7 +1,7 @@
 //! Read-only file versions in ZFS snapshots, and atomic restore into the live tree.
 
 use super::dir::kind_at;
-use super::{AtomicWriter, Meta, Refused, Root, SafePath, cstr, is_refused, openat, read_dir_names};
+use super::{AtomicWriter, FileId, Meta, Refused, Root, SafePath, cstr, is_refused, openat, read_dir_names};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read, Seek};
@@ -117,16 +117,16 @@ fn path_exists(root: &Root, path: &SafePath) -> io::Result<bool> {
     }
 }
 
-fn copy_path(path: &SafePath, snapshot: &str, attempt: usize, is_dir: bool) -> io::Result<SafePath> {
+fn copy_path(path: &SafePath, stamp: &str, attempt: usize, is_dir: bool) -> io::Result<SafePath> {
     let (parent, name) = path.split_parent();
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !is_dir && !s.is_empty() && !e.is_empty() => (s, format!(".{e}")),
         _ => (name, String::new()),
     };
     let name = if attempt == 1 {
-        format!("{stem} ({snapshot}){ext}")
+        format!("{stem} ({stamp}){ext}")
     } else {
-        format!("{stem} ({snapshot} {attempt}){ext}")
+        format!("{stem} ({stamp} {attempt}){ext}")
     };
     let raw = match parent {
         Some(p) => format!("{}/{name}", p.as_str()),
@@ -219,19 +219,83 @@ impl Root {
         self.open_snapshot(snapshot)?.open_file(path)
     }
 
+    fn trashed_file_fd(&self, slot: &str) -> io::Result<std::os::fd::OwnedFd> {
+        let (dir, name) = self.trash_item(slot)?;
+        openat(dir.fd.as_fd(), &cstr(&name)?, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+    }
+
+    fn set_trashed_id(&self, slot: &str, id: FileId) -> io::Result<()> {
+        let fd = self.trashed_file_fd(slot)?;
+        super::xattr_set(fd.as_fd(), super::XATTR_ID, &id.0)
+    }
+
+    /// Copies the old file's xattrs (identity, tags, favorite, any custom one) onto the restored file,
+    /// keeping the freshly recorded checksum of the new content.
+    fn copy_old_xattrs(&self, slot: &str, path: &SafePath, old_id: Option<FileId>) -> io::Result<()> {
+        let source = self.trashed_file_fd(slot)?;
+        let target = self.open_any(Some(path))?;
+        for attr in super::xattr_list(source.as_fd())? {
+            if attr.as_bytes().starts_with(super::XATTR_CKSUM_PREFIX) || attr.as_bytes() == super::XATTR_ID.to_bytes() {
+                continue;
+            }
+            if let Some(v) = super::xattr_get(source.as_fd(), &attr)? {
+                super::xattr_set(target.as_fd(), &attr, &v)?;
+            }
+        }
+        if let Some(id) = old_id {
+            super::xattr_set(target.as_fd(), super::XATTR_ID, &id.0)?;
+        }
+        Ok(())
+    }
+
+    /// Replaces the live file with the snapshot's content, moving the current file to the trash first.
+    /// The live file keeps its identity, tags and favorite; the trashed copy gets a fresh identity so
+    /// restoring it later never duplicates the live one.
+    fn replace_snapshot_file(&self, path: &SafePath, source: &mut File) -> io::Result<()> {
+        let old_id = self.file_id(path)?;
+        let fresh_id = if old_id.is_some() {
+            Some(FileId::random()?)
+        } else {
+            None
+        };
+        let mut writer = self.writer(path)?;
+        pump(source, &mut writer)?;
+        let slot = self.trash_to_slot(path, "beastbox restore")?;
+        if let Some(fresh) = fresh_id
+            && let Err(e) = self.set_trashed_id(&slot, fresh)
+        {
+            return match self.trash_restore(&slot) {
+                Ok(_) => Err(e),
+                Err(t) => Err(io::Error::other(format!("{e}; old file left in trash: {t}"))),
+            };
+        }
+        if let Err(e) = writer.commit(None, None, |old| old.is_none()) {
+            if let Some(id) = old_id
+                && let Err(t) = self.set_trashed_id(&slot, id)
+            {
+                tracing::warn!("snapshot replace: old file identity not restored in trash: {t}");
+            }
+            return match self.trash_restore(&slot) {
+                Ok(_) => Err(e),
+                Err(t) => Err(io::Error::other(format!("{e}; old file left in trash: {t}"))),
+            };
+        }
+        self.copy_old_xattrs(&slot, path, old_id)?;
+        Ok(())
+    }
+
     pub fn restore_snapshot_file(&self, snapshot: &str, path: &SafePath, as_copy: bool) -> io::Result<SafePath> {
         if !self.item_kind(path)?.1 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        let (mut source, _) = self.open_snapshot(snapshot)?.open_file(path)?;
+        let (mut source, snapshot_meta) = self.open_snapshot(snapshot)?.open_file(path)?;
+        let stamp = super::date_stamp(snapshot_meta.mtime);
         if !as_copy {
-            let mut writer = self.writer(path)?;
-            pump(&mut source, &mut writer)?;
-            writer.commit(None, None, |old| old.is_some())?;
+            self.replace_snapshot_file(path, &mut source)?;
             return Ok(path.clone());
         }
         for attempt in 1..=COPY_ATTEMPTS {
-            let target = copy_path(path, snapshot, attempt, false)?;
+            let target = copy_path(path, &stamp, attempt, false)?;
             if path_exists(self, &target)? {
                 continue;
             }
@@ -257,8 +321,9 @@ impl Root {
         if !source.item_kind(path)?.0 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
+        let stamp = super::date_stamp(source.meta(Some(path))?.mtime);
         for attempt in 1..=COPY_ATTEMPTS {
-            let target = copy_path(path, snapshot, attempt, true)?;
+            let target = copy_path(path, &stamp, attempt, true)?;
             if path_exists(self, &target)? {
                 continue;
             }
@@ -516,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_replace_preserves_identity_tags_and_favorite() {
+    fn restore_replace_preserves_identity_tags_and_favorite_and_trashes_the_old_file() {
         let (d, root) = setup();
         let path = sp("doc.txt");
         let id = root.atomic_write(&path, &mut &b"current"[..]).unwrap();
@@ -528,6 +593,18 @@ mod tests {
         assert_eq!(std::fs::read(d.path().join("doc.txt")).unwrap(), b"old");
         assert_eq!(root.file_id(&path).unwrap(), Some(id));
         assert_eq!(root.labels(Some(&path)).unwrap(), (vec!["urgent".to_owned()], true));
+        let trashed = root.trash_list().unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].name, "doc.txt");
+        assert_eq!(trashed[0].origin, Some(path.clone()));
+        let (slot, name) = root.trash_item(&trashed[0].slot).unwrap();
+        let old = sp(&name);
+        let (mut f, _) = slot.open_file(&old).unwrap();
+        let mut body = String::new();
+        f.read_to_string(&mut body).unwrap();
+        assert_eq!(body, "current");
+        assert_ne!(slot.file_id(&old).unwrap(), Some(id));
+        assert_eq!(slot.labels(Some(&old)).unwrap(), (vec!["urgent".to_owned()], true));
         assert_eq!(root.clean_tmp().unwrap(), 0);
     }
 
@@ -537,29 +614,40 @@ mod tests {
         let path = sp("doc.txt");
         let id = root.atomic_write(&path, &mut &b"current"[..]).unwrap();
         snap(d.path(), "daily-1", "doc.txt", b"old", 100);
-        put(d.path(), "doc (daily-1).txt", b"keep", 200);
+        let label = crate::fs::date_stamp(100);
+        put(d.path(), &format!("doc ({label}).txt"), b"keep", 200);
 
         let copy = root.restore_snapshot_file("daily-1", &path, true).unwrap();
-        assert_eq!(copy, sp("doc (daily-1 2).txt"));
+        assert_eq!(copy, sp(&format!("doc ({label} 2).txt")));
+        assert!(!copy.as_str().contains("daily-1"));
         assert_eq!(std::fs::read(d.path().join("doc.txt")).unwrap(), b"current");
         assert_eq!(root.file_id(&path).unwrap(), Some(id));
-        assert_eq!(std::fs::read(d.path().join("doc (daily-1).txt")).unwrap(), b"keep");
-        assert_eq!(std::fs::read(d.path().join("doc (daily-1 2).txt")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(d.path().join(format!("doc ({label}).txt"))).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            std::fs::read(d.path().join(format!("doc ({label} 2).txt"))).unwrap(),
+            b"old"
+        );
         assert_ne!(root.file_id(&copy).unwrap(), Some(id));
         assert_eq!(root.clean_tmp().unwrap(), 0);
 
-        std::os::unix::fs::symlink("doc.txt", d.path().join("doc (daily-1 3).txt")).unwrap();
-        fifo(&d.path().join("doc (daily-1 4).txt"));
-        socket(&d.path().join("doc (daily-1 5).txt"));
+        std::os::unix::fs::symlink("doc.txt", d.path().join(format!("doc ({label} 3).txt"))).unwrap();
+        fifo(&d.path().join(format!("doc ({label} 4).txt")));
+        socket(&d.path().join(format!("doc ({label} 5).txt")));
         let second = root.restore_snapshot_file("daily-1", &path, true).unwrap();
-        assert_eq!(second, sp("doc (daily-1 6).txt"));
-        assert_eq!(std::fs::read(d.path().join("doc (daily-1 6).txt")).unwrap(), b"old");
+        assert_eq!(second, sp(&format!("doc ({label} 6).txt")));
+        assert_eq!(
+            std::fs::read(d.path().join(format!("doc ({label} 6).txt"))).unwrap(),
+            b"old"
+        );
         assert_eq!(root.clean_tmp().unwrap(), 0);
 
         root.atomic_write(&sp(".env"), &mut &b"current"[..]).unwrap();
         snap(d.path(), "daily-1", ".env", b"secret", 100);
         let hidden = root.restore_snapshot_file("daily-1", &sp(".env"), true).unwrap();
-        assert_eq!(hidden, sp(".env (daily-1)"));
+        assert_eq!(hidden, sp(&format!(".env ({label})")));
         assert_eq!(
             root.restore_snapshot_file("daily-1", &sp("missing"), true)
                 .unwrap_err()
@@ -576,21 +664,24 @@ mod tests {
         root.atomic_write(&sp("Docs/current.txt"), &mut &b"current"[..])
             .unwrap();
         snap(d.path(), "daily-1", "Docs/old.txt", b"old", 100);
-        std::fs::create_dir(d.path().join("Docs (daily-1)")).unwrap();
-        std::fs::write(d.path().join("Docs (daily-1)/keep.txt"), b"keep").unwrap();
+        stamp(&d.path().join(".zfs/snapshot/daily-1/Docs"), 100);
+        let label = crate::fs::date_stamp(100);
+        std::fs::create_dir(d.path().join(format!("Docs ({label})"))).unwrap();
+        std::fs::write(d.path().join(format!("Docs ({label})/keep.txt")), b"keep").unwrap();
 
         let copy = root.restore_snapshot_dir("daily-1", &path).unwrap();
-        assert_eq!(copy, sp("Docs (daily-1 2)"));
+        assert_eq!(copy, sp(&format!("Docs ({label} 2)")));
+        assert!(!copy.as_str().contains("daily-1"));
         assert_eq!(
-            std::fs::read(d.path().join("Docs (daily-1 2)/old.txt")).unwrap(),
+            std::fs::read(d.path().join(format!("Docs ({label} 2)/old.txt"))).unwrap(),
             b"old"
         );
         assert_eq!(std::fs::read(d.path().join("Docs/current.txt")).unwrap(), b"current");
         assert_eq!(
-            std::fs::read(d.path().join("Docs (daily-1)/keep.txt")).unwrap(),
+            std::fs::read(d.path().join(format!("Docs ({label})/keep.txt"))).unwrap(),
             b"keep"
         );
-        assert!(!d.path().join("Docs (daily-1 2)/current.txt").exists());
+        assert!(!d.path().join(format!("Docs ({label} 2)/current.txt")).exists());
 
         snap(d.path(), "daily-2", "Docs", b"not a directory", 100);
         assert_eq!(
@@ -669,9 +760,13 @@ mod tests {
         let nested = sp("sub/doc.txt");
         root.atomic_write(&nested, &mut &b"current"[..]).unwrap();
         snap(d.path(), "daily-1", "sub/doc.txt", b"old", 100);
+        let label = crate::fs::date_stamp(100);
         let copy = root.restore_snapshot_file("daily-1", &nested, true).unwrap();
-        assert_eq!(copy, sp("sub/doc (daily-1).txt"));
-        assert_eq!(std::fs::read(d.path().join("sub/doc (daily-1).txt")).unwrap(), b"old");
+        assert_eq!(copy, sp(&format!("sub/doc ({label}).txt")));
+        assert_eq!(
+            std::fs::read(d.path().join(format!("sub/doc ({label}).txt"))).unwrap(),
+            b"old"
+        );
 
         let long = format!("{}.txt", "a".repeat(245));
         let path = sp(&long);
@@ -682,5 +777,18 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         assert_eq!(root.clean_tmp().unwrap(), 0);
+    }
+
+    #[test]
+    fn date_stamp_is_local_and_filename_safe() {
+        for ts in [-2, 0, 100, 1_798_372_800, 2_000_000_000] {
+            assert_eq!(
+                crate::fs::date_stamp(ts),
+                crate::web::render::date(ts).replace(':', "-"),
+                "{ts}"
+            );
+        }
+        let stamp = crate::fs::date_stamp(100);
+        assert!(!stamp.contains(':') && stamp.len() == 16, "{stamp}");
     }
 }

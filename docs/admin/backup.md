@@ -40,7 +40,7 @@ hosts = ["files.alpha.example"]
 data_root = "/mnt/data/beastbox-alpha"
 snapshots = true       # false by default
 ```
-Beastbox never creates, mounts or destroys snapshots: rotation stays in the host's backup scripts. The web UI reads at most 64 snapshots for an existing file or non-root directory. For a file, restoring **as a copy** never overwrites, while **replace current** keeps the file's identity, tags and favorite. A directory can be downloaded as ZIP or restored **as a copy only**, after a size/free-space warning and explicit confirmation; the UI does not calculate a recursive size and never replaces a whole directory. Deleted files/directories stay out of scope (use `.trash/` or `beastbox restore` for those).
+Beastbox never creates, mounts or destroys snapshots: rotation stays in the host's backup scripts. The web UI reads at most 64 snapshots for an existing file or non-root directory and shows only each version's date (no snapshot name). Copy names use that local date (`YYYY-MM-DD HH-MM`, no colon): a file copy is `stem (date).ext`, a directory copy or ZIP is `folder (date)`. Restoring **as a copy** never overwrites; **replace current file** moves the current file to the trash first, while the live file keeps its identity, tags and favorite. A directory can be downloaded as ZIP or restored **as a copy only**, after a size/free-space warning and explicit confirmation; the UI does not calculate a recursive size and never replaces a whole directory. Deleted files/directories stay out of scope (use `.trash/` or `beastbox restore` for those).
 
 A jail that mounts snapshots on demand needs these permissions (tested on the bench with `securelevel = 2`):
 ```sh

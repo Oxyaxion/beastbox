@@ -5,6 +5,7 @@ use crate::auth;
 use crate::fs::SafePath;
 use crate::http::tests::{A, Env, basic, call, env, env_with_snapshots, send, status, token};
 use axum::http::{HeaderMap, StatusCode};
+use std::io::Read;
 
 const B: (&str, &str) = ("host", "x.beta.example");
 
@@ -6262,10 +6263,17 @@ async fn snapshot_versions_restore_copy_replace_csrf_index_and_etags() {
     let root = alpha.data_root().open_subdir(&SafePath::new("alice").unwrap()).unwrap();
     let path = SafePath::new("doc.txt").unwrap();
     let id = root.file_id(&path).unwrap();
-    std::fs::write(disk(&e).join("doc (daily-1).txt"), b"keep").unwrap();
+    let stamp = crate::fs::date_stamp(1_798_372_800);
+    let copy_name = format!("doc ({stamp} 2).txt");
+    let copy_url = format!("/web/view/{}", crate::dav::href("", Some(&copy_name), false));
+    let day = stamp.split(' ').next().unwrap();
+    std::fs::write(disk(&e).join(format!("doc ({stamp}).txt")), b"keep").unwrap();
     root.renew_etags(None).unwrap();
     let etag = root.meta(None).unwrap().dir_etag;
-    assert_eq!(status(&e.app, "GET", "/web/search?q=daily-1", &c).await, StatusCode::OK);
+    assert_eq!(
+        status(&e.app, "GET", &format!("/web/search?q={day}"), &c).await,
+        StatusCode::OK
+    );
     let (s, h, _) = call(
         &e.app,
         "POST",
@@ -6275,13 +6283,16 @@ async fn snapshot_versions_restore_copy_replace_csrf_index_and_etags() {
     )
     .await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    assert_eq!(h["location"].to_str().unwrap(), "/web/view/doc%20%28daily-1%202%29.txt");
+    assert_eq!(h["location"].to_str().unwrap(), copy_url);
     assert_eq!(std::fs::read(disk(&e).join("doc.txt")).unwrap(), b"current");
-    assert_eq!(std::fs::read(disk(&e).join("doc (daily-1).txt")).unwrap(), b"keep");
-    assert_eq!(std::fs::read(disk(&e).join("doc (daily-1 2).txt")).unwrap(), b"old");
+    assert_eq!(
+        std::fs::read(disk(&e).join(format!("doc ({stamp}).txt"))).unwrap(),
+        b"keep"
+    );
+    assert_eq!(std::fs::read(disk(&e).join(&copy_name)).unwrap(), b"old");
     assert_ne!(root.meta(None).unwrap().dir_etag, etag);
-    let (_, _, found) = call(&e.app, "GET", "/web/search?q=daily-1", &c, "").await;
-    assert!(found.contains("/web/view/doc%20%28daily-1%202%29.txt"), "{found}");
+    let (_, _, found) = call(&e.app, "GET", &format!("/web/search?q={day}"), &c, "").await;
+    assert!(found.contains(&copy_url), "{found}");
 
     let etag = root.meta(None).unwrap().dir_etag;
     let (s, h, _) = call(
@@ -6298,6 +6309,17 @@ async fn snapshot_versions_restore_copy_replace_csrf_index_and_etags() {
     assert_eq!(root.file_id(&path).unwrap(), id);
     assert_eq!(root.labels(Some(&path)).unwrap(), (vec!["urgent".to_owned()], true));
     assert_ne!(root.meta(None).unwrap().dir_etag, etag);
+    let trashed = root.trash_list().unwrap();
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(trashed[0].name, "doc.txt");
+    assert_eq!(trashed[0].origin, Some(path.clone()));
+    let (slot, slot_name) = root.trash_item(&trashed[0].slot).unwrap();
+    let old = SafePath::new(&slot_name).unwrap();
+    let (mut file, _) = slot.open_file(&old).unwrap();
+    let mut body = String::new();
+    file.read_to_string(&mut body).unwrap();
+    assert_eq!(body, "current");
+    assert_ne!(slot.file_id(&old).unwrap(), id);
 }
 
 #[tokio::test]
@@ -6327,7 +6349,11 @@ async fn snapshot_versions_restore_read_only_low_space_and_busy() {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(std::fs::read(disk(&e).join("doc.txt")).unwrap(), b"current");
-        assert!(!disk(&e).join("doc (daily-1).txt").exists());
+        assert!(
+            !disk(&e)
+                .join(format!("doc ({}).txt", crate::fs::date_stamp(1_798_372_800)))
+                .exists()
+        );
     }
 
     let (e, cookie, csrf) = snapshot_env(crate::http::Settings::default()).await;

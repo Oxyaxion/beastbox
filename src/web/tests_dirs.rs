@@ -8,6 +8,7 @@ use axum::http::StatusCode;
 async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
     let (e, cookie, csrf) = snapshot_env(crate::http::Settings::default()).await;
     let c = [A, ("cookie", cookie.as_str())];
+    let stamp = crate::fs::date_stamp(1_798_372_800);
     let (s, _, body) = call(&e.app, "GET", "/web/view/Docs", &c, "").await;
     assert_eq!(s, StatusCode::OK);
     assert!(body.contains("id=\"fiche-versions\""), "{body}");
@@ -35,10 +36,14 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "application/zip");
-    // The archive carries the version's name: two versions of one folder do not collide once extracted.
+    // The archive carries the version's date: two versions of one folder do not collide once extracted.
+    let zip_name = format!("Docs ({stamp}).zip");
     assert_eq!(
         response.headers()["content-disposition"].to_str().unwrap(),
-        "attachment; filename*=UTF-8''Docs%20%28daily-1%29.zip"
+        format!(
+            "attachment; filename*=UTF-8''{}",
+            crate::dav::href("", Some(&zip_name), false)
+        )
     );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let zip = tempfile::tempdir().unwrap();
@@ -46,7 +51,7 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
     let old = std::process::Command::new("unzip")
         .arg("-p")
         .arg(zip.path().join("docs.zip"))
-        .arg("Docs (daily-1)/old.txt")
+        .arg(format!("Docs ({stamp})/old.txt"))
         .output()
         .unwrap();
     assert!(old.status.success(), "{}", String::from_utf8_lossy(&old.stderr));
@@ -64,7 +69,8 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
             .0,
         StatusCode::BAD_REQUEST
     );
-    assert!(!disk(&e).join("Docs (daily-1)").exists());
+    let existing = format!("Docs ({stamp})");
+    assert!(!disk(&e).join(&existing).exists());
     assert_eq!(
         call(&e.app, "POST", "/web/version/restore", &c, &form("replace", true))
             .await
@@ -72,21 +78,23 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
         StatusCode::BAD_REQUEST
     );
 
-    std::fs::create_dir(disk(&e).join("Docs (daily-1)")).unwrap();
-    std::fs::write(disk(&e).join("Docs (daily-1)/keep.txt"), b"keep").unwrap();
+    std::fs::create_dir(disk(&e).join(&existing)).unwrap();
+    std::fs::write(disk(&e).join(format!("{existing}/keep.txt")), b"keep").unwrap();
     let (s, h, _) = call(&e.app, "POST", "/web/version/restore", &c, &form("copy", true)).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    assert_eq!(h["location"].to_str().unwrap(), "/web/view/Docs%20%28daily-1%202%29");
+    let copy_name = format!("Docs ({stamp} 2)");
+    let copy_url = format!("/web/view/{}", crate::dav::href("", Some(&copy_name), false));
+    assert_eq!(h["location"].to_str().unwrap(), copy_url);
     assert_eq!(
-        std::fs::read(disk(&e).join("Docs (daily-1 2)/old.txt")).unwrap(),
+        std::fs::read(disk(&e).join(format!("{copy_name}/old.txt"))).unwrap(),
         b"old"
     );
     assert_eq!(std::fs::read(disk(&e).join("Docs/current.txt")).unwrap(), b"current");
     assert_eq!(
-        std::fs::read(disk(&e).join("Docs (daily-1)/keep.txt")).unwrap(),
+        std::fs::read(disk(&e).join(format!("{existing}/keep.txt"))).unwrap(),
         b"keep"
     );
-    assert!(!disk(&e).join("Docs (daily-1 2)/current.txt").exists());
+    assert!(!disk(&e).join(format!("{copy_name}/current.txt")).exists());
 
     // Deleted live items stay outside this feature's scope.
     put_snapshot(&disk(&e), "daily-1", "Ghost/old.txt", b"old", 1_798_372_800);
@@ -106,7 +114,7 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
         .0,
         StatusCode::NOT_FOUND
     );
-    assert!(!disk(&e).join("Ghost (daily-1)").exists());
+    assert!(!disk(&e).join(format!("Ghost ({stamp})")).exists());
 }
 
 /// A full disk or an exhausted quota on a restore answers 507, as every other write (§0.2), never a 500.
@@ -171,11 +179,12 @@ async fn snapshot_versions_reject_type_changes_and_special_files() {
 async fn snapshot_versions_copy_conflict_after_100_collisions() {
     let (e, cookie, csrf) = snapshot_env(crate::http::Settings::default()).await;
     let c = [A, ("cookie", cookie.as_str())];
+    let stamp = crate::fs::date_stamp(1_798_372_800);
     for attempt in 1..=100 {
         let name = if attempt == 1 {
-            "doc (daily-1).txt".to_owned()
+            format!("doc ({stamp}).txt")
         } else {
-            format!("doc (daily-1 {attempt}).txt")
+            format!("doc ({stamp} {attempt}).txt")
         };
         std::fs::write(disk(&e).join(name), b"keep").unwrap();
     }

@@ -36,7 +36,7 @@ mod zip;
 
 use crate::auth::{self, UserCtx};
 use crate::dav::{self, Serve};
-use crate::fs::{Meta, SafePath, SnapshotVersion, normalize_tag, valid_snapshot_name};
+use crate::fs::{Meta, SafePath, SnapshotVersion, date_stamp, normalize_tag, valid_snapshot_name};
 use crate::http::{App, Base, ClientIp, blocking, form_field, too_many};
 use crate::i18n::Lang;
 use crate::tenant::TenantCtx;
@@ -2822,14 +2822,20 @@ async fn version_download(
     let name = path.split_parent().1.to_owned();
     let u = w.u.clone();
     let (u2, p2, s2) = (u.clone(), path.clone(), snapshot.clone());
-    let kinds = blocking(move || -> io::Result<((bool, bool), (bool, bool))> {
+    let kinds = blocking(move || -> io::Result<((bool, bool), (bool, bool), i64)> {
         let root = u2.root()?;
         let live = root.item_kind(&p2)?;
-        let saved = root.open_snapshot(&s2)?.item_kind(&p2)?;
-        Ok((live, saved))
+        let snapshot_root = root.open_snapshot(&s2)?;
+        let saved = snapshot_root.item_kind(&p2)?;
+        let saved_mtime = if saved.0 {
+            snapshot_root.meta(Some(&p2))?.mtime
+        } else {
+            0
+        };
+        Ok((live, saved, saved_mtime))
     })
     .await;
-    let ((live_dir, live_file), (saved_dir, saved_file)) = match kinds {
+    let ((live_dir, live_file), (saved_dir, saved_file), saved_mtime) = match kinds {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => return io_page(lang, &e),
         Err(r) => return r,
@@ -2838,8 +2844,8 @@ async fn version_download(
         return not_found(lang);
     }
     if live_dir {
-        // The archive is named after the version too: several versions of one folder never collide when extracted.
-        let top = format!("{name} ({snapshot})");
+        // The archive is named after the version's date too: versions of one folder never collide when extracted.
+        let top = format!("{name} ({})", date_stamp(saved_mtime));
         return zip_response(
             &app,
             lang,
