@@ -35,11 +35,10 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "application/zip");
-    assert!(
-        response.headers()["content-disposition"]
-            .to_str()
-            .unwrap()
-            .starts_with("attachment")
+    // The archive carries the version's name: two versions of one folder do not collide once extracted.
+    assert_eq!(
+        response.headers()["content-disposition"].to_str().unwrap(),
+        "attachment; filename*=UTF-8''Docs%20%28daily-1%29.zip"
     );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
     let zip = tempfile::tempdir().unwrap();
@@ -47,7 +46,7 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
     let old = std::process::Command::new("unzip")
         .arg("-p")
         .arg(zip.path().join("docs.zip"))
-        .arg("Docs/old.txt")
+        .arg("Docs (daily-1)/old.txt")
         .output()
         .unwrap();
     assert!(old.status.success(), "{}", String::from_utf8_lossy(&old.stderr));
@@ -108,6 +107,26 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
         StatusCode::NOT_FOUND
     );
     assert!(!disk(&e).join("Ghost (daily-1)").exists());
+}
+
+/// A full disk or an exhausted quota on a restore answers 507, as every other write (§0.2), never a 500.
+#[test]
+fn snapshot_version_restore_maps_space_errors_to_507() {
+    use crate::i18n::Lang;
+    use std::io;
+    let code = |e: &io::Error| super::restore_page(Lang::En, e).status();
+    for raw in [libc::ENOSPC, libc::EDQUOT, libc::EFBIG] {
+        assert_eq!(
+            code(&io::Error::from_raw_os_error(raw)),
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{raw}"
+        );
+    }
+    assert_eq!(code(&io::Error::from_raw_os_error(libc::ENOENT)), StatusCode::NOT_FOUND);
+    assert_eq!(
+        code(&io::Error::other("disk failed")),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }
 
 #[test]

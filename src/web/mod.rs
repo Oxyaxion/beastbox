@@ -2838,12 +2838,14 @@ async fn version_download(
         return not_found(lang);
     }
     if live_dir {
+        // The archive is named after the version too: several versions of one folder never collide when extracted.
+        let top = format!("{name} ({snapshot})");
         return zip_response(
             &app,
             lang,
             move || u.root().and_then(|root| root.open_snapshot(&snapshot)),
             ZipOf::Dir(Some(path)),
-            name,
+            top,
         )
         .await;
     }
@@ -2928,8 +2930,24 @@ async fn version_restore(
         Ok(Err(e)) if crate::fs::is_refused(&e, crate::fs::Refused::Precondition) => {
             StatusCode::PRECONDITION_FAILED.into_response()
         }
-        Ok(Err(e)) => io_page(lang, &e),
+        Ok(Err(e)) => restore_page(lang, &e),
         Err(r) => r,
+    }
+}
+
+/// A failed version restore: a full disk or an exhausted quota answers 507, as every other write
+/// (`dav::write::write_status`), not a generic 500.
+fn restore_page(lang: Lang, e: &io::Error) -> Response {
+    if dav::write::write_status(e) == StatusCode::INSUFFICIENT_STORAGE {
+        message(
+            lang,
+            StatusCode::INSUFFICIENT_STORAGE,
+            lang.t("Error"),
+            lang.t("Not enough space left (quota or disk)."),
+            "/web/files/",
+        )
+    } else {
+        io_page(lang, e)
     }
 }
 

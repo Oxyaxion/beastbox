@@ -9,6 +9,9 @@ use std::os::fd::AsFd;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SNAPSHOT_MAX: usize = 64;
+/// Folder entries read before the newest ones are picked: `readdir` gives them in ZAP hash order, so a dataset with
+/// hourly, daily and weekly retention must be scanned past 64, then sorted, to keep its newest snapshots.
+const SNAPSHOT_SCAN_MAX: usize = 1024;
 const COPY_CHUNK: usize = 256 * 1024;
 const COPY_ATTEMPTS: usize = 100;
 
@@ -98,6 +101,13 @@ fn version_size(m: &Meta) -> u64 {
     if m.is_file { m.size } else { 0 }
 }
 
+/// What makes two versions of the same item identical. A folder's mtime only follows its direct children, while the
+/// server renews its ETag up to the root on every write (§6): without the ETag a change deeper down is invisible
+/// (`dir_etag` is only ever set on folders).
+fn dedup_key(m: &Meta) -> (u64, SystemTime, Option<[u8; 16]>) {
+    (version_size(m), mtime(m), m.dir_etag)
+}
+
 fn path_exists(root: &Root, path: &SafePath) -> io::Result<bool> {
     let (dir, name) = parent(root, path)?;
     match kind_at(dir.fd.as_fd(), &name) {
@@ -163,14 +173,15 @@ impl Root {
             Err(e) if unavailable(&e) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let mut names: Vec<String> = read_dir_names(snapshots.fd.as_fd(), SNAPSHOT_MAX)?
+        let mut names: Vec<String> = read_dir_names(snapshots.fd.as_fd(), SNAPSHOT_SCAN_MAX)?
             .iter()
             .filter_map(|n| n.to_str().ok())
             .filter(|n| valid_snapshot_name(n))
             .map(str::to_owned)
             .collect();
         names.sort_by(|a, b| b.cmp(a));
-        let mut seen = HashSet::from([(version_size(current), mtime(current))]);
+        names.truncate(SNAPSHOT_MAX);
+        let mut seen = HashSet::from([dedup_key(current)]);
         let mut versions = Vec::new();
         for name in names {
             let result = snapshot_root(&snapshots, &name).and_then(|root| {
@@ -182,13 +193,12 @@ impl Root {
             });
             match result {
                 Ok(Some(m)) => {
-                    let version = SnapshotVersion {
-                        snapshot: name,
-                        size: version_size(&m),
-                        mtime: mtime(&m),
-                    };
-                    if seen.insert((version.size, version.mtime)) {
-                        versions.push(version);
+                    if seen.insert(dedup_key(&m)) {
+                        versions.push(SnapshotVersion {
+                            snapshot: name,
+                            size: version_size(&m),
+                            mtime: mtime(&m),
+                        });
                     }
                 }
                 Ok(None) => {}
@@ -415,10 +425,37 @@ mod tests {
             );
         }
         let current = root.meta(Some(&sp("doc.txt"))).unwrap();
-        assert_eq!(
-            root.list_versions(&sp("doc.txt"), &current).unwrap().len(),
-            SNAPSHOT_MAX
-        );
+        let versions = root.list_versions(&sp("doc.txt"), &current).unwrap();
+        let names: Vec<&str> = versions.iter().map(|v| v.snapshot.as_str()).collect();
+        let expected: Vec<String> = (6..70).rev().map(|i| format!("daily-{i:02}")).collect();
+        assert_eq!(names, expected, "the newest ones are the ones kept");
+    }
+
+    /// A folder's mtime only follows its direct children: a change deeper down shows only in its ETag, which the
+    /// server renews up to the root on every write (§6).
+    #[test]
+    fn list_keeps_a_directory_whose_nested_item_changed() {
+        let (d, root) = setup();
+        let docs = sp("Docs");
+        put(d.path(), "Docs/sub/notes.txt", b"new", 400);
+        root.renew_etags(Some(&docs)).unwrap();
+        let live = root.meta(Some(&docs)).unwrap().dir_etag.unwrap();
+        for (snapshot, notes) in [("daily-1", b"old"), ("daily-2", b"new")] {
+            snap(d.path(), snapshot, "Docs/sub/notes.txt", notes, 400);
+        }
+        // Same top-level mtime everywhere (a nested change does not touch it): only the ETag tells them apart.
+        for dir in ["Docs".to_owned(), "Docs/sub".to_owned()] {
+            stamp(&d.path().join(&dir), 400);
+            for snapshot in ["daily-1", "daily-2"] {
+                stamp(&d.path().join(".zfs/snapshot").join(snapshot).join(&dir), 400);
+            }
+        }
+        crate::fs::set_dir_etag(&d.path().join(".zfs/snapshot/daily-1/Docs"), [1; 16]).unwrap();
+        crate::fs::set_dir_etag(&d.path().join(".zfs/snapshot/daily-2/Docs"), live).unwrap();
+        let current = root.meta(Some(&docs)).unwrap();
+        let versions = root.list_versions(&docs, &current).unwrap();
+        let names: Vec<&str> = versions.iter().map(|v| v.snapshot.as_str()).collect();
+        assert_eq!(names, ["daily-1"], "the older tree kept, the identical one dropped");
     }
 
     #[test]
@@ -426,12 +463,15 @@ mod tests {
         let (d, root) = setup();
         put(d.path(), "Docs/current.txt", b"current", 400);
         stamp(&d.path().join("Docs"), 400);
+        root.renew_etags(Some(&sp("Docs"))).unwrap();
+        let live = root.meta(Some(&sp("Docs"))).unwrap().dir_etag.unwrap();
         snap(d.path(), "daily-1", "Docs/old.txt", b"old", 100);
         stamp(&d.path().join(".zfs/snapshot/daily-1/Docs"), 100);
         snap(d.path(), "daily-2", "Docs/old.txt", b"old", 100);
         stamp(&d.path().join(".zfs/snapshot/daily-2/Docs"), 100);
         snap(d.path(), "daily-3", "Docs/current.txt", b"current", 400);
         stamp(&d.path().join(".zfs/snapshot/daily-3/Docs"), 400);
+        crate::fs::set_dir_etag(&d.path().join(".zfs/snapshot/daily-3/Docs"), live).unwrap();
         snap(d.path(), "daily-4", "Docs", b"not a directory", 500);
         let current = root.meta(Some(&sp("Docs"))).unwrap();
         let versions = root.list_versions(&sp("Docs"), &current).unwrap();

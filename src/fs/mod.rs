@@ -235,6 +235,12 @@ fn xattr_del(fd: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
     cvt(unsafe { libc::extattr_delete_fd(fd.as_raw_fd(), libc::EXTATTR_NAMESPACE_USER, name.as_ptr()) }).map(drop)
 }
 
+/// Tests elsewhere in the crate: gives a folder the given ETag, as `renew_etags` would on a real write.
+#[cfg(test)]
+pub(crate) fn set_dir_etag(path: &std::path::Path, etag: [u8; 16]) -> io::Result<()> {
+    xattr_set(std::fs::File::open(path)?.as_fd(), dir::XATTR_ETAG, &etag)
+}
+
 /// Tests elsewhere in the crate: every user xattr of a file or folder, by path, sorted (a fingerprint of a tree).
 #[cfg(test)]
 pub(crate) fn xattrs_of(path: &std::path::Path) -> Vec<(String, Vec<u8>)> {

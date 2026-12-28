@@ -83,6 +83,13 @@ pub(super) async fn snapshot_env(settings: crate::http::Settings) -> (Env, Strin
     }
     put_snapshot(&disk(&e), "daily-3", "Docs/current.txt", b"current", 1_798_459_200);
     stamp(&disk(&e).join(".zfs/snapshot/daily-3/Docs"), 1_798_459_200);
+    // Real ZFS: a folder that did not change keeps the ETag the server gave it, at every snapshot.
+    let docs_etag = root
+        .meta(Some(&SafePath::new("Docs").unwrap()))
+        .unwrap()
+        .dir_etag
+        .unwrap();
+    crate::fs::set_dir_etag(&disk(&e).join(".zfs/snapshot/daily-3/Docs"), docs_etag).unwrap();
     let (cookie, csrf) = login(&e, A, "pw-alice").await;
     (e, cookie, csrf)
 }
