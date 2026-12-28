@@ -6,11 +6,14 @@ ignore_files = ["Cargo.lock", "fuzz/Cargo.lock", "CHANGELOG.md"]
 [openai]
 api_base = "https://openrouter.ai/api/v1"
 
+[github_app]
+handle_push_trigger = true
+push_commands = ["/review", "/improve"]
+
 [github_action_config]
 auto_review = true
 auto_improve = true
 auto_describe = false
-handle_push_trigger = true
 
 [pr_reviewer]
 require_security_review = true
