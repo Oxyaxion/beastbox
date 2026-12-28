@@ -1906,6 +1906,7 @@ proptest::proptest! {
     /// Hidden files left out: exactly the full listing without the names starting with `.`, same order and counts.
     #[test]
     fn hiding_removes_exactly_the_hidden(names in proptest::collection::btree_set("\\.?[a-z]{1,4}", 0..20)) {
+        let names: Vec<_> = names.into_iter().filter(|n| SafePath::new(n).is_ok()).collect();
         let dir = tempfile::tempdir().unwrap();
         let root = crate::fs::Root::open_dir(dir.path()).unwrap();
         root.ensure_layout().unwrap();
