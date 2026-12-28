@@ -10,6 +10,7 @@ api_base = "https://openrouter.ai/api/v1"
 auto_review = true
 auto_improve = true
 auto_describe = false
+handle_push_trigger = true
 
 [pr_reviewer]
 require_security_review = true

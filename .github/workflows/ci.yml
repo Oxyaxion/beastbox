@@ -20,7 +20,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.action == 'edited' && 'meta' || 'code' }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -111,7 +111,7 @@ jobs:
 
   freebsd-tests:
     name: FreeBSD clippy and tests
-    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.action != 'edited')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -179,6 +179,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request' &&
       !github.event.pull_request.draft &&
+      github.event.action != 'edited' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.sender.type != 'Bot'
     runs-on: ubuntu-latest
