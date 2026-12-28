@@ -23,7 +23,8 @@ comments, commits and docs stay in English.
   domains or tenant names.
 - Never mention local/private infrastructure from `CLAUDE.local.md` or `scripts/local.env` (hostnames, IPs, real
   domains, tenant names, bench/prod notes like "test on …") in code, docs, plans, commits, PR descriptions, PR
-  comments, or GitHub issues. Keep all public GitHub content strictly generic.
+  comments, or GitHub issues. Keep all public GitHub content strictly generic, and fill
+  `.github/pull_request_template.md` factually (check only what actually ran).
 - Before a release: `scripts/release.sh X.Y.Z` (runs `scripts/vm.sh ci --long` in a throwaway VM, deploys the binary
   built there on the bench, records the runs, writes the test report; commits and tags only if every gate passed).
   **The heavy chain (tests, fuzz, mutants, long property runs) runs in the VM only** — the bench host only hosts the bench, it is

@@ -31,7 +31,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && 0 || 1 }}
-      - name: Check for private terms
+      - id: private
+        name: Check for private terms
         env:
           PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
           CHECK_PR_TITLE: ${{ github.event.pull_request.title }}
@@ -57,6 +58,15 @@ jobs:
           else
             python3 scripts/check-private.py --env
           fi
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Hygiene (\`${GITHUB_SHA::8}\`)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Private terms (${GITHUB_EVENT_NAME}) | ${{ steps.private.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   linux-checks:
     name: Format, supply chain, JS tests
@@ -64,22 +74,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Check Rust formatting
+      - id: fmt
+        name: Check Rust formatting
         run: cargo fmt --check
-      - name: Run JavaScript tests
+      - id: js
+        name: Run JavaScript tests
         run: node --test 'tests/js/*.test.mjs'
       - name: Install supply-chain tools
         uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
           tool: cargo-deny,cargo-vet,cargo-machete
-      - name: Check licenses, advisories, sources, duplicates
+      - id: deny
+        name: Check licenses, advisories, sources, duplicates
         run: cargo deny check
-      - name: Check supply-chain audits
+      - id: vet
+        name: Check supply-chain audits
         run: cargo vet --locked
-      - name: Check unused dependencies
+      - id: machete
+        name: Check unused dependencies
         run: |
           cargo machete
           (cd fuzz && cargo machete)
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Linux checks (\`${GITHUB_SHA::8}\`)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| \`cargo fmt --check\` | ${{ steps.fmt.outcome }} |"
+            echo "| \`node --test\` | ${{ steps.js.outcome }} |"
+            echo "| \`cargo deny check\` | ${{ steps.deny.outcome }} |"
+            echo "| \`cargo vet --locked\` | ${{ steps.vet.outcome }} |"
+            echo "| \`cargo machete\` | ${{ steps.machete.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   freebsd-tests:
     name: FreeBSD clippy and tests
@@ -95,7 +123,8 @@ jobs:
             target/.cargo/registry/cache
           key: freebsd-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: freebsd-cargo-
-      - name: Clippy and tests in FreeBSD VM
+      - id: freebsd
+        name: Clippy and tests in FreeBSD VM
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
         with:
           release: "15"
@@ -127,3 +156,12 @@ jobs:
             cargo test --locked
             cargo test --locked --features fuzzing --lib -- fuzz_seeds
             python3 scripts/bench-report.py check-names
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### FreeBSD 15 CI (\`${GITHUB_SHA::8}\`)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| \`clippy\` + \`cargo test\` + \`fuzz_seeds\` + \`check-names\` | ${{ steps.freebsd.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
