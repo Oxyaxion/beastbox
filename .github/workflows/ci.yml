@@ -31,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && 0 || 1 }}
+          fetch-depth: 0
       - id: private
         name: Check for private terms
         env:
@@ -42,12 +42,13 @@ jobs:
           CHECK_ISSUE_BODY: ${{ github.event.issue.body }}
           CHECK_COMMENT_BODY: ${{ github.event.comment.body }}
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.sha }}
         run: |
           python3 scripts/check-private.py --self-test
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            python3 scripts/check-private.py --files --env --commits "HEAD^1..HEAD^2"
+            python3 scripts/check-private.py --files --env --commits "origin/${BASE_REF}..HEAD"
           elif [ "$EVENT_NAME" = "push" ]; then
             if [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
               python3 scripts/check-private.py --files --commits "${PUSH_BEFORE}..${PUSH_AFTER}"
