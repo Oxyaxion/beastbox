@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+
+# Strictly read-only: CI can never post comments on PRs or issues.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene (no private terms)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && 0 || 1 }}
+      - name: Check for private terms
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+          CHECK_PR_TITLE: ${{ github.event.pull_request.title }}
+          CHECK_PR_BODY: ${{ github.event.pull_request.body }}
+          CHECK_ISSUE_TITLE: ${{ github.event.issue.title }}
+          CHECK_ISSUE_BODY: ${{ github.event.issue.body }}
+          CHECK_COMMENT_BODY: ${{ github.event.comment.body }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/check-private.py --files --env --commits "${PR_BASE}..${PR_HEAD}"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              python3 scripts/check-private.py --files --commits "${PUSH_BEFORE}..${PUSH_AFTER}"
+            else
+              python3 scripts/check-private.py --files --commits "${PUSH_AFTER}~1..${PUSH_AFTER}"
+            fi
+          else
+            python3 scripts/check-private.py --env
+          fi
+
+  checks:
+    name: Format and JS tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Rust formatting
+        run: cargo fmt --check
+      - name: Run JavaScript tests
+        run: node --test 'tests/js/*.test.mjs'
