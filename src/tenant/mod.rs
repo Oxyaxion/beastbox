@@ -12,7 +12,7 @@ use std::sync::Arc;
 const WRITE_SLOTS: usize = 64;
 
 /// A tenant to register: name, host names, data root, key, link key, OIDC client (runtime).
-pub(crate) type Part = (String, Vec<String>, Root, [u8; 32], [u8; 32], Option<OidcRuntime>);
+pub(crate) type Part = (String, Vec<String>, Root, [u8; 32], [u8; 32], Option<OidcRuntime>, bool);
 
 #[derive(Debug)]
 pub struct Tenant {
@@ -24,6 +24,7 @@ pub struct Tenant {
     link_key: [u8; 32],
     /// Single sign-on client, when `[tenant.oidc]` is configured (None: password only).
     oidc: Option<OidcRuntime>,
+    snapshots: bool,
     flows: crate::nc::Flows,
     failures: crate::auth::Failures,
     /// Single sign-on flows already used (a flow signs in once).
@@ -43,6 +44,9 @@ impl TenantCtx {
     }
     pub fn data_root(&self) -> &Root {
         &self.0.data_root
+    }
+    pub fn snapshots_enabled(&self) -> bool {
+        self.0.snapshots
     }
     /// HMAC-SHA-256 digest of a secret, bound to the tenant (§4.1): tenant key, and tenant name in the data.
     pub fn mac(&self, secret: &[u8]) -> [u8; 32] {
@@ -169,7 +173,7 @@ impl Registry {
                 Some(o) => Some(OidcRuntime::build(o, &c.hosts)?),
                 None => None,
             };
-            parts.push((c.name.clone(), c.hosts.clone(), root, key, link_key, oidc));
+            parts.push((c.name.clone(), c.hosts.clone(), root, key, link_key, oidc, c.snapshots));
         }
         Self::from_parts(parts)
     }
@@ -180,13 +184,14 @@ impl Registry {
             wildcard: HashMap::new(),
             by_name: Vec::new(),
         };
-        for (name, hosts, data_root, key, link_key, oidc) in parts {
+        for (name, hosts, data_root, key, link_key, oidc, snapshots) in parts {
             let ctx = TenantCtx(Arc::new(Tenant {
                 name,
                 data_root,
                 key,
                 link_key,
                 oidc,
+                snapshots,
                 flows: Default::default(),
                 failures: Default::default(),
                 oidc_used: Default::default(),
@@ -287,6 +292,22 @@ pub(crate) mod tests {
         alpha_oidc: Option<OidcRuntime>,
         beta_oidc: Option<OidcRuntime>,
     ) -> (Registry, tempfile::TempDir, tempfile::TempDir) {
+        two_tenants_configured(alpha_oidc, beta_oidc, false, false)
+    }
+
+    pub(crate) fn two_tenants_with_snapshots(
+        alpha: bool,
+        beta: bool,
+    ) -> (Registry, tempfile::TempDir, tempfile::TempDir) {
+        two_tenants_configured(None, None, alpha, beta)
+    }
+
+    fn two_tenants_configured(
+        alpha_oidc: Option<OidcRuntime>,
+        beta_oidc: Option<OidcRuntime>,
+        alpha_snapshots: bool,
+        beta_snapshots: bool,
+    ) -> (Registry, tempfile::TempDir, tempfile::TempDir) {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let reg = Registry::from_parts(vec![
             (
@@ -296,6 +317,7 @@ pub(crate) mod tests {
                 [1; 32],
                 [11; 32],
                 alpha_oidc,
+                alpha_snapshots,
             ),
             (
                 "beta".into(),
@@ -304,6 +326,7 @@ pub(crate) mod tests {
                 [2; 32],
                 [12; 32],
                 beta_oidc,
+                beta_snapshots,
             ),
         ])
         .unwrap();
@@ -321,6 +344,7 @@ pub(crate) mod tests {
                 [1; 32],
                 [11; 32],
                 None,
+                false,
             ),
             (
                 "b".into(),
@@ -329,6 +353,7 @@ pub(crate) mod tests {
                 [2; 32],
                 [12; 32],
                 None,
+                false,
             ),
         ])
     }
@@ -395,6 +420,7 @@ pub(crate) mod tests {
             data_root: p.into(),
             two_factor: Default::default(),
             mcp: false,
+            snapshots: false,
             public_base_url: None,
             oidc: None,
         };
@@ -409,6 +435,9 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("tenant a") && err.contains("absent"), "{err}");
-        assert!(Registry::build(&[t("a", "a.org", a.path())], state.path()).is_ok());
+        let mut alpha = t("a", "a.org", a.path());
+        alpha.snapshots = true;
+        let reg = Registry::build(&[alpha], state.path()).unwrap();
+        assert!(reg.by_name("a").unwrap().snapshots_enabled());
     }
 }

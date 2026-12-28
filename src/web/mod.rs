@@ -23,6 +23,8 @@ mod tests;
 #[cfg(test)]
 mod tests_activation;
 #[cfg(test)]
+mod tests_dirs;
+#[cfg(test)]
 mod tests_edges;
 #[cfg(test)]
 mod tests_failures;
@@ -34,7 +36,7 @@ mod zip;
 
 use crate::auth::{self, UserCtx};
 use crate::dav::{self, Serve};
-use crate::fs::{Meta, SafePath, normalize_tag};
+use crate::fs::{Meta, SafePath, SnapshotVersion, normalize_tag, valid_snapshot_name};
 use crate::http::{App, Base, ClientIp, blocking, form_field, too_many};
 use crate::i18n::Lang;
 use crate::tenant::TenantCtx;
@@ -179,6 +181,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/web/tree/", get(tree_root))
         .route("/web/tree/{*path}", get(tree))
         .route("/web/view/{*path}", get(view))
+        .route("/web/version/restore", post(version_restore))
+        .route("/web/version/{snapshot}/{*path}", get(version_download))
         .route(
             "/web/edit/{*path}",
             // The body (a raw `Body`, outside the global 64 KiB limit) is read by `edit_save` itself, after the
@@ -2088,6 +2092,26 @@ async fn bulk(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>, h
     }
 }
 
+struct VersionRow {
+    snapshot: String,
+    date: String,
+    size: String,
+    download: String,
+}
+
+fn unix_seconds(t: std::time::SystemTime) -> i64 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        Err(e) => {
+            let d = e.duration();
+            i64::try_from(d.as_secs())
+                .unwrap_or(i64::MAX)
+                .saturating_neg()
+                .saturating_sub(i64::from(d.subsec_nanos() > 0))
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "view.html")]
 struct ViewPage {
@@ -2120,6 +2144,8 @@ struct ViewPage {
     syntax: &'static str,
     /// Raw file to copy to the clipboard (text or Markdown shown in full), or "".
     copy: String,
+    snapshots_enabled: bool,
+    versions: Vec<VersionRow>,
 }
 
 /// A text file the web interface can edit: text or Markdown, ≤ `PREVIEW_MAX`, valid UTF-8.
@@ -2614,6 +2640,7 @@ async fn view_at(
         .as_ref()
         .map_or(lang.t("Files").to_owned(), |p| p.split_parent().1.to_owned());
     let kind = render::kind(&name);
+    let snapshots_enabled = t.snapshots_enabled();
     let (u, p, show) = (w.u.clone(), path.clone(), w.show_hidden);
     let maybe = render::no_extension(&name) && kind == render::Kind::None;
     type Read = (
@@ -2623,10 +2650,15 @@ async fn view_at(
         (Option<String>, bool),
         (Option<String>, Option<String>),
         Side,
+        Vec<SnapshotVersion>,
     );
     let read = blocking(move || -> io::Result<Read> {
         let root = u.root()?;
         let m = root.meta(p.as_ref())?;
+        let versions = match &p {
+            Some(p) if snapshots_enabled && (m.is_file || m.is_dir) => root.list_versions(p, &m)?,
+            _ => Vec::new(),
+        };
         let neighbours = match (&p, kind) {
             (Some(p), render::Kind::Image(_)) if m.is_file => gallery(&root, p)?,
             _ => (None, None),
@@ -2654,15 +2686,28 @@ async fn view_at(
             _ => p.clone(),
         };
         let side = side_of(lang, &u, &root, (here.as_ref(), show), None, "files")?;
-        Ok((m, tags, fav, (text, edit), neighbours, side))
+        Ok((m, tags, fav, (text, edit), neighbours, side, versions))
     })
     .await;
-    let (m, tags, favorite, (text, edit), (prev, next), side) = match read {
+    let (m, tags, favorite, (text, edit), (prev, next), side, versions) = match read {
         Ok(Ok(x)) => x,
         Ok(Err(e)) => return io_page(lang, &e),
         Err(r) => return r,
     };
     let rel = enc(path.as_ref());
+    let versions = versions
+        .into_iter()
+        .map(|v| VersionRow {
+            download: format!("/web/version/{}/{}", dav::href("", Some(&v.snapshot), false), rel),
+            date: render::date(unix_seconds(v.mtime)),
+            size: if m.is_dir {
+                String::new()
+            } else {
+                render::size(lang, v.size)
+            },
+            snapshot: v.snapshot,
+        })
+        .collect();
     let inline = format!("/web/raw/{rel}?inline=1");
     // The file itself (Markdown: its source), only when the page shows it in full.
     let copy = if text.is_some() && m.size <= render::PREVIEW_MAX as u64 {
@@ -2717,6 +2762,8 @@ async fn view_at(
         },
         syntax: syntax(&name),
         copy,
+        snapshots_enabled: snapshots_enabled && (m.is_file || m.is_dir) && path.as_ref().is_some(),
+        versions,
         name,
         side,
         nav: nav(&w),
@@ -2748,6 +2795,142 @@ async fn raw(
     };
     let u = w.u.clone();
     dav::serve_file(move || u.root(), path, false, &h, mode).await
+}
+
+async fn version_download(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Path((snapshot, raw)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    let lang = lang(&app, &h);
+    if !t.snapshots_enabled() {
+        return not_found(lang);
+    }
+    let w = match need(&app, &t, &h).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if !valid_snapshot_name(&snapshot) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = match safe(&raw, lang) {
+        Ok(Some(p)) => p,
+        Ok(None) => return not_found(lang),
+        Err(r) => return r,
+    };
+    let name = path.split_parent().1.to_owned();
+    let u = w.u.clone();
+    let (u2, p2, s2) = (u.clone(), path.clone(), snapshot.clone());
+    let kinds = blocking(move || -> io::Result<((bool, bool), (bool, bool))> {
+        let root = u2.root()?;
+        let live = root.item_kind(&p2)?;
+        let saved = root.open_snapshot(&s2)?.item_kind(&p2)?;
+        Ok((live, saved))
+    })
+    .await;
+    let ((live_dir, live_file), (saved_dir, saved_file)) = match kinds {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => return io_page(lang, &e),
+        Err(r) => return r,
+    };
+    if !((live_file && saved_file) || (live_dir && saved_dir)) {
+        return not_found(lang);
+    }
+    if live_dir {
+        return zip_response(
+            &app,
+            lang,
+            move || u.root().and_then(|root| root.open_snapshot(&snapshot)),
+            ZipOf::Dir(Some(path)),
+            name,
+        )
+        .await;
+    }
+    dav::serve_opened_file(
+        move || u.root().and_then(|root| root.open_snapshot_file(&snapshot, &path)),
+        false,
+        &h,
+        dav::Serve::Attachment(name),
+    )
+    .await
+}
+
+async fn version_restore(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    h: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let lang = lang(&app, &h);
+    if !t.snapshots_enabled() {
+        return not_found(lang);
+    }
+    let w = match need_form(&app, &t, &h, &body).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if let Err(r) = dav::write::writable_tenant(&app, &t).await {
+        return r;
+    }
+    let snapshot = form_field(&body, "snapshot").unwrap_or_default();
+    if !valid_snapshot_name(&snapshot) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = match safe(&form_field(&body, "path").unwrap_or_default(), lang) {
+        Ok(Some(p)) => p,
+        Ok(None) => return StatusCode::BAD_REQUEST.into_response(),
+        Err(r) => return r,
+    };
+    let as_copy = match form_field(&body, "mode").as_deref() {
+        Some("copy") => true,
+        Some("replace") => false,
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let confirmed = form_field(&body, "confirm").as_deref() == Some("1");
+    let u = w.u.clone();
+    let (u2, p2) = (u.clone(), path.clone());
+    let live = blocking(move || u2.root().and_then(|root| root.item_kind(&p2))).await;
+    let (is_dir, is_file) = match live {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => return io_page(lang, &e),
+        Err(r) => return r,
+    };
+    if !is_dir && !is_file {
+        return not_found(lang);
+    }
+    if is_dir && (!as_copy || !confirmed) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(5), app.heavy_io.clone().acquire_owned()).await
+    else {
+        return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response();
+    };
+    let restored = blocking(move || {
+        let root = u.root()?;
+        let parent = path.split_parent().0;
+        dav::write::journaled(&u, &root, &[parent.as_ref()], || {
+            if root.item_kind(&path)? != (is_dir, is_file) {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            if is_dir {
+                root.restore_snapshot_dir(&snapshot, &path)
+            } else {
+                root.restore_snapshot_file(&snapshot, &path, as_copy)
+            }
+        })
+    })
+    .await;
+    match restored {
+        Ok(Ok(path)) => see_other(&format!("/web/view/{}", enc(Some(&path)))),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::AlreadyExists => StatusCode::CONFLICT.into_response(),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST.into_response(),
+        Ok(Err(e)) if crate::fs::is_refused(&e, crate::fs::Refused::Precondition) => {
+            StatusCode::PRECONDITION_FAILED.into_response()
+        }
+        Ok(Err(e)) => io_page(lang, &e),
+        Err(r) => r,
+    }
 }
 
 async fn zip_root(s: State<Arc<App>>, t: Extension<TenantCtx>, h: HeaderMap) -> Response {

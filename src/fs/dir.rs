@@ -104,7 +104,7 @@ fn index_meta_of(fd: BorrowedFd<'_>) -> io::Result<(Meta, Vec<String>)> {
 }
 
 /// Type of an entry without following or opening it (a FIFO would block an `open`).
-fn kind_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::mode_t> {
+pub(super) fn kind_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<libc::mode_t> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: valid descriptor, NUL-terminated name, buffer of the right size.
     cvt(unsafe {

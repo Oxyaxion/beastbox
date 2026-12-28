@@ -138,6 +138,7 @@ import json, sys
 FLOORS = {
     "auth/mod.rs": 97, "auth/oidc.rs": 98, "auth/oidc_net.rs": 85, "auth/totp.rs": 97, "tenant/mod.rs": 96,
     "fs/safepath.rs": 100, "fs/write.rs": 93, "fs/mod.rs": 91, "fs/dir.rs": 90, "fs/trash.rs": 92,
+    "fs/snapshots.rs": 92,
     "fs/casper.rs": 87, "fs/manifest.rs": 95,
     "web/share.rs": 93, "web/activate.rs": 95, "web/zip.rs": 91, "web/render.rs": 97,
     "nc/share.rs": 94, "nc/notes.rs": 93, "nc/thumb.rs": 95, "db/mod.rs": 92, "etag/mod.rs": 100, "config.rs": 99,

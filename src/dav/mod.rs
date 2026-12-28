@@ -717,7 +717,17 @@ pub(crate) async fn serve_file(
     h: &HeaderMap,
     mode: Serve,
 ) -> Response {
-    let opened = blocking(move || open().and_then(|r| r.open_file(&path))).await;
+    serve_opened_file(move || open().and_then(|r| r.open_file(&path)), head, h, mode).await
+}
+
+/// Serves a file opened by the caller, with the same streaming and response hardening as [`serve_file`].
+pub(crate) async fn serve_opened_file(
+    open: impl FnOnce() -> io::Result<(std::fs::File, Meta)> + Send + 'static,
+    head: bool,
+    h: &HeaderMap,
+    mode: Serve,
+) -> Response {
+    let opened = blocking(open).await;
     let (mut file, m) = match opened {
         Ok(Ok(x)) => x,
         Ok(Err(e)) if head && e.kind() == io::ErrorKind::IsADirectory => return StatusCode::OK.into_response(),

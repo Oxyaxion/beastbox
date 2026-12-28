@@ -75,6 +75,9 @@ pub struct TenantConfig {
     /// Expose the authenticated MCP file tools on `/mcp` (disabled by default).
     #[serde(default)]
     pub mcp: bool,
+    /// Browse and restore file versions from read-only ZFS snapshots (disabled by default).
+    #[serde(default)]
+    pub snapshots: bool,
     /// The tenant's public address for the links the CLI prints (activation), `scheme://host[:port]`: `https`, or `http`
     /// on a test bench (`insecure_cookies`); one of the tenant's hosts. Default: `https://` + its first exact host.
     #[serde(default)]
@@ -536,6 +539,13 @@ mod tests {
                 .unwrap()
                 .tenants[0]
                 .mcp
+        );
+        assert!(!c.tenants[0].snapshots);
+        assert!(
+            parse(&format!("trusted_proxies=[\"127.0.0.1\"]\n{T}snapshots=true\n"))
+                .unwrap()
+                .tenants[0]
+                .snapshots
         );
         let tf = |v: &str| parse(&format!("trusted_proxies=[\"127.0.0.1\"]\n{T}two_factor=\"{v}\"\n"));
         assert_eq!(

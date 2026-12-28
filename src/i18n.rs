@@ -268,6 +268,23 @@ const FR: &[(&str, &str)] = &[
     ("Details of", "Détails de"),
     ("Details, tags and sharing", "Détails, tags et partage"),
     ("Download", "Télécharger"),
+    (
+        "Earlier versions from ZFS snapshots.",
+        "Versions antérieures issues de snapshots ZFS.",
+    ),
+    (
+        "Directory restores can be large: the copy may take time and needs enough free space.",
+        "La restauration d'un répertoire peut être volumineuse : la copie peut être longue et nécessiter beaucoup d'espace libre.",
+    ),
+    (
+        "I understand the size and free-space impact.",
+        "Je comprends l'impact sur la taille et l'espace libre.",
+    ),
+    ("No earlier version available.", "Aucune version antérieure disponible."),
+    ("Restore as copy", "Restaurer en copie"),
+    ("Replace current", "Remplacer la version actuelle"),
+    ("Snapshot", "Instantané"),
+    ("Versions", "Versions"),
     ("Download all", "Tout télécharger"),
     ("Download all (ZIP)", "Tout télécharger (ZIP)"),
     (

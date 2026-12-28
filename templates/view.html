@@ -20,6 +20,7 @@
   <a class="bouton" href="{{ download }}"><span class="ico ico-download"></span> {{ lang.t("Download (ZIP)") }}</a>
   {% else %}<a class="bouton principal" href="{{ download }}"><span class="ico ico-download"></span> {{ lang.t("Download") }}</a>{% endif %}
   {% if !edit.is_empty() %}<a class="bouton" href="{{ edit }}"><span class="ico ico-edit"></span> {{ lang.t("Edit") }}</a>{% endif %}
+  {% if snapshots_enabled %}<button type="button" popovertarget="fiche-versions">{{ lang.t("Versions") }}{% if !versions.is_empty() %} ({{ versions.len() }}){% endif %}</button>{% endif %}
   <form method="post" action="/web/favorite" class="enligne">
     <input type="hidden" name="csrf" value="{{ nav.csrf }}"><input type="hidden" name="path" value="{{ path }}">
     <input type="hidden" name="on" value="{% if favorite %}0{% else %}1{% endif %}">
@@ -38,6 +39,47 @@
 {% if let Some(u) = audio %}<audio controls src="{{ u }}"></audio>{% endif %}
 {% if let Some(u) = video %}<video class="apercu" controls src="{{ u }}"></video>{% endif %}
 </div>
+
+{% if snapshots_enabled %}
+<div id="fiche-versions" popover class="fenetre fenetre-large" aria-labelledby="t-versions">
+  <h2 id="t-versions">{{ lang.t("Versions") }}</h2>
+  <p class="note">{{ lang.t("Earlier versions from ZFS snapshots.") }}</p>
+  {% if is_dir %}<p class="avertissement"><span class="ico ico-warn" aria-hidden="true"></span><span>{{ lang.t("Directory restores can be large: the copy may take time and needs enough free space.") }}</span></p>{% endif %}
+  {% if versions.is_empty() %}<p class="vide-court">{{ lang.t("No earlier version available.") }}</p>{% else %}
+  <ul class="liste-evenements">
+  {% for v in versions %}
+    <li>
+      <span class="ico ico-download" aria-hidden="true"></span>
+      <div>
+        <strong><time>{{ v.date }}</time></strong>
+        <span class="meta">{% if !is_dir %}{{ v.size }} · {% endif %}{{ lang.t("Snapshot") }} : {{ v.snapshot }}</span>
+        <p><a class="bouton" href="{{ v.download }}"><span class="ico ico-download"></span> {% if is_dir %}{{ lang.t("Download (ZIP)") }}{% else %}{{ lang.t("Download") }}{% endif %}</a></p>
+        {% if is_dir %}
+        <form method="post" action="/web/version/restore">
+          <input type="hidden" name="csrf" value="{{ nav.csrf }}"><input type="hidden" name="path" value="{{ path }}">
+          <input type="hidden" name="snapshot" value="{{ v.snapshot }}"><input type="hidden" name="mode" value="copy">
+          <label class="option"><input type="checkbox" name="confirm" value="1" required><span>{{ lang.t("I understand the size and free-space impact.") }}</span></label>
+          <p><button type="submit">{{ lang.t("Restore as copy") }}</button></p>
+        </form>
+        {% else %}
+        <form method="post" action="/web/version/restore" class="enligne">
+          <input type="hidden" name="csrf" value="{{ nav.csrf }}"><input type="hidden" name="path" value="{{ path }}">
+          <input type="hidden" name="snapshot" value="{{ v.snapshot }}"><input type="hidden" name="mode" value="copy">
+          <button type="submit">{{ lang.t("Restore as copy") }}</button>
+        </form>
+        <form method="post" action="/web/version/restore" class="enligne">
+          <input type="hidden" name="csrf" value="{{ nav.csrf }}"><input type="hidden" name="path" value="{{ path }}">
+          <input type="hidden" name="snapshot" value="{{ v.snapshot }}"><input type="hidden" name="mode" value="replace">
+          <button type="submit">{{ lang.t("Replace current") }}</button>
+        </form>
+        {% endif %}
+      </div>
+    </li>
+  {% endfor %}
+  </ul>{% endif %}
+  <p class="choix"><button type="button" popovertarget="fiche-versions" popovertargetaction="hide">{{ lang.t("Close") }}</button></p>
+</div>
+{% endif %}
 
 <div id="fiche-tags" popover class="fenetre" aria-labelledby="t-tags">
   <h2 id="t-tags">{{ lang.t("Tags") }}</h2>

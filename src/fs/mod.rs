@@ -9,6 +9,7 @@ mod casper;
 mod dir;
 mod manifest;
 mod safepath;
+mod snapshots;
 mod trash;
 mod write;
 
@@ -46,6 +47,7 @@ pub use manifest::fuzz as fuzz_manifest;
 pub(crate) use manifest::tests::copy_without_xattrs;
 pub use manifest::{MANIFEST, ManifestApplied, ManifestReport, RESCAN_READERS};
 pub use safepath::SafePath;
+pub use snapshots::{SNAPSHOT_MAX, SnapshotVersion, valid_snapshot_name};
 pub use trash::{TRASH_LIST_MAX, Trashed};
 #[cfg(feature = "fuzzing")]
 pub use write::fuzz_restore;
@@ -67,7 +69,7 @@ pub const UPLOADS_DIR: &str = ".beastbox-uploads";
 /// Reserved folders, created by `ensure_layout`.
 const RESERVED_DIRS: [&str; 3] = [TMP_DIR, TRASH_DIR, UPLOADS_DIR];
 /// Reserved names at a user's root: refused by `SafePath`, hidden from listings (clients, index, verify).
-pub const RESERVED: [&str; 4] = [TMP_DIR, TRASH_DIR, UPLOADS_DIR, manifest::MANIFEST];
+pub const RESERVED: [&str; 5] = [TMP_DIR, TRASH_DIR, UPLOADS_DIR, manifest::MANIFEST, ".zfs"];
 
 const XATTR_ID: &CStr = c"beastbox.id";
 /// Prefix of checksum xattrs: never copied over on replacement, they are recomputed (§6).

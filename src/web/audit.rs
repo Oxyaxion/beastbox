@@ -2,7 +2,7 @@
 //! accessibility basics and the security rules the CSP and CSRF depend on; the stylesheet has no class nobody uses and
 //! the pages use no class it lacks; the scripts never build HTML from strings nor evaluate code.
 
-use super::tests::{login, make_share};
+use super::tests::{login, make_share, snapshot_env};
 use crate::fs::SafePath;
 use crate::http::tests::{A, basic, call, env, send, token};
 use std::collections::{BTreeMap, BTreeSet};
@@ -355,6 +355,35 @@ async fn every_page_passes_the_audit() {
     ] {
         pages.push((u.into(), call(app, "GET", u, &c, "").await.2));
     }
+    let (snap, snap_cookie, _) = snapshot_env(crate::http::Settings::default()).await;
+    let snap_page = call(
+        &snap.app,
+        "GET",
+        "/web/view/doc.txt",
+        &[A, ("cookie", snap_cookie.as_str())],
+        "",
+    )
+    .await
+    .2;
+    assert!(
+        snap_page.contains("daily-2"),
+        "the audit needs a populated versions popover"
+    );
+    pages.push(("/web/view (snapshots)".into(), snap_page));
+    let snap_dir = call(
+        &snap.app,
+        "GET",
+        "/web/view/Docs",
+        &[A, ("cookie", snap_cookie.as_str())],
+        "",
+    )
+    .await
+    .2;
+    assert!(
+        snap_dir.contains("name=\"confirm\""),
+        "the directory size confirmation is audited"
+    );
+    pages.push(("/web/view (directory snapshots)".into(), snap_dir));
     let qr = call(
         app,
         "POST",

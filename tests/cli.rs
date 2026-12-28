@@ -12,8 +12,9 @@
 use beastbox::auth;
 use beastbox::config::Config;
 use beastbox::db::Db;
+use beastbox::fs::{Root, SafePath};
 use beastbox::tenant::{Registry, TenantCtx};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -645,4 +646,89 @@ fn activation_links_from_the_cli() {
         db.user_list(&t, 100).unwrap().iter().all(|u| u.user_id != "dave"),
         "nothing created"
     );
+}
+
+/// Real ZFS snapshots stay readable after the root descriptor is restricted and the process enters Capsicum.
+/// The child process is essential: capability mode is irreversible for every thread in the process.
+#[test]
+fn zfs_snapshots_work_in_capability_mode() {
+    const CHILD: &str = "BEASTBOX_TEST_ZFS_CAP_CHILD";
+    const ROOT: &str = "BEASTBOX_TEST_ZFS_ROOT";
+    const SNAPSHOT: &str = "BEASTBOX_TEST_ZFS_SNAPSHOT";
+    if std::env::var_os(CHILD).is_some() {
+        let root = Root::open_dir(std::path::Path::new(&std::env::var_os(ROOT).unwrap())).unwrap();
+        root.limit_rights().unwrap();
+        beastbox::fs::enter_capability_mode().unwrap();
+        let path = SafePath::new("doc.txt").unwrap();
+        let current = root.meta(Some(&path)).unwrap();
+        let snapshot = std::env::var(SNAPSHOT).unwrap();
+        assert!(
+            root.list_versions(&path, &current)
+                .unwrap()
+                .iter()
+                .any(|v| v.snapshot == snapshot && v.size == 3)
+        );
+        let (mut file, _) = root.open_snapshot_file(&snapshot, &path).unwrap();
+        let mut body = Vec::new();
+        file.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"old");
+        let dir = SafePath::new("Docs").unwrap();
+        let current = root.meta(Some(&dir)).unwrap();
+        assert!(
+            root.list_versions(&dir, &current)
+                .unwrap()
+                .iter()
+                .any(|v| v.snapshot == snapshot && v.size == 0)
+        );
+        let saved = root.open_snapshot(&snapshot).unwrap();
+        assert!(saved.meta(Some(&dir)).unwrap().is_dir);
+        let names: Vec<String> = saved
+            .read_dir(Some(&dir))
+            .unwrap()
+            .map(|entry| entry.unwrap().0)
+            .collect();
+        assert!(names.iter().any(|name| name == "old.txt"));
+        println!("ZFS capability mode: ok");
+        return;
+    }
+
+    let b = Bench::new();
+    let root_path = b.ci.join("alpha/carol");
+    let snapshot = format!("beastbox-test-{}", std::process::id());
+    let zfs = |args: &[&str]| Command::new("doas").arg("zfs").args(args).output().unwrap();
+    let list = zfs(&["list", "-H", "-o", "name,mountpoint"]);
+    assert!(list.status.success(), "{}", String::from_utf8_lossy(&list.stderr));
+    let list = String::from_utf8(list.stdout).unwrap();
+    let dataset = list
+        .lines()
+        .find_map(|line| {
+            let (name, mountpoint) = line.split_once('\t')?;
+            (std::path::Path::new(mountpoint) == root_path).then_some(name.to_owned())
+        })
+        .unwrap();
+    let full = format!("{dataset}@{snapshot}");
+    let _ = zfs(&["destroy", &full]);
+    std::fs::write(root_path.join("doc.txt"), b"old").unwrap();
+    std::fs::create_dir(root_path.join("Docs")).unwrap();
+    std::fs::write(root_path.join("Docs/old.txt"), b"old").unwrap();
+    let created = zfs(&["snapshot", &full]);
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    std::fs::write(root_path.join("doc.txt"), b"current").unwrap();
+    std::fs::write(root_path.join("Docs/current.txt"), b"current").unwrap();
+
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "zfs_snapshots_work_in_capability_mode", "--nocapture"])
+        .env(CHILD, "1")
+        .env(ROOT, &root_path)
+        .env(SNAPSHOT, &snapshot)
+        .output()
+        .unwrap();
+    let destroyed = zfs(&["destroy", &full]);
+    assert!(
+        destroyed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&destroyed.stderr)
+    );
+    let log = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && log.contains("ZFS capability mode: ok"), "{log}");
 }
