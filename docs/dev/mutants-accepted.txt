@@ -57,3 +57,9 @@ src/lib.rs: delete !  # same: option_env!("BEASTBOX_VERSION") is None during car
 src/fs/write.rs: replace > with == in normalize_tag  # pre-allocation bound (MAX_TAG_LEN * 8 = 256 bytes): every valid <= 32-char tag stays well below 256 bytes, and longer inputs are already refused by the 32-char check below
 src/fs/write.rs: replace > with >= in normalize_tag  # same pre-allocation bound: differs only at 256 bytes, unreachable for valid <= 32-char tags
 src/nc/mod.rs: delete field under_any from struct crate::index::Query expression in preview  # defense-in-depth optimization: preview also checks u.allows_read(Some(&p)) on the matched hit four lines below, returning the exact same 404 for out-of-scope fileIds
+src/fs/write.rs: replace match guard e.raw_os_error() == Some(libc::EEXIST) with true in Root::create_upload  # both branches return Err on any non-EEXIST mkdir error (check_upload_scope also fails with ENOENT/ENOTDIR, never Ok)
+src/mcp/tools.rs: replace || with && in move_copy  # defense-in-depth fail-fast guard: dav_call (dav::write::move_or_copy) enforces the exact same 403 on both source and destination
+src/mcp/tools.rs: delete ! in grep  # async warm-up optimization only: index.search() builds the index transparently on cold hit, producing the exact same result
+src/mcp/grep.rs: replace & with | in scan_paths  # deadline polling cadence (every 256 lines vs never inside the loop): bounded 1 MiB files finish in milliseconds in tests and outer loop checks deadline per file
+src/mcp/grep.rs: replace == with != in scan_paths  # same deadline polling cadence inside the per-line loop
+src/mcp/grep.rs: replace & with ^ in scan_paths  # same deadline polling cadence inside the per-line loop

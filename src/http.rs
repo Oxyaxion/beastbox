@@ -4220,8 +4220,13 @@ pub(crate) mod tests {
             status(app, "MKCOL", "/remote.php/dav/uploads/alice/sc-bad", &bad_dest).await,
             StatusCode::FORBIDDEN
         );
+        let ok_dest = [
+            A,
+            ("authorization", scoped.as_str()),
+            ("destination", "/remote.php/dav/files/alice/mcp/up.bin"),
+        ];
         assert_eq!(
-            status(app, "MKCOL", "/remote.php/dav/uploads/alice/sc-ok", &sh).await,
+            status(app, "MKCOL", "/remote.php/dav/uploads/alice/sc-ok", &ok_dest).await,
             StatusCode::CREATED
         );
         assert_eq!(
@@ -4235,11 +4240,6 @@ pub(crate) mod tests {
             status(app, "MOVE", "/remote.php/dav/uploads/alice/sc-ok/.file", &bad_dest).await,
             StatusCode::FORBIDDEN
         );
-        let ok_dest = [
-            A,
-            ("authorization", scoped.as_str()),
-            ("destination", "/remote.php/dav/files/alice/mcp/up.bin"),
-        ];
         assert_eq!(
             status(app, "MOVE", "/remote.php/dav/uploads/alice/sc-ok/.file", &ok_dest).await,
             StatusCode::CREATED

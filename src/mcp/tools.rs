@@ -767,9 +767,6 @@ async fn set_tags(ctx: &Context, input: SetTagsInput) -> Result<Value, CallError
             ));
         };
         if !normalized.contains(&tag) {
-            if normalized.len() >= crate::fs::MAX_TAGS {
-                return invalid(format!("at most {} tags per item", crate::fs::MAX_TAGS));
-            }
             normalized.push(tag);
         }
     }

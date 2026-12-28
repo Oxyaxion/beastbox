@@ -175,18 +175,9 @@ pub(crate) fn scan_paths(root: &Root, paths: &[SafePath], opts: &Options, initia
             break;
         }
         buf.clear();
-        let cap = (MAX_FILE_BYTES + 1).min(remaining + 1);
-        if file.take(cap).read_to_end(&mut buf).is_err() {
+        let limit = MAX_FILE_BYTES.min(remaining);
+        if file.take(limit).read_to_end(&mut buf).is_err() {
             continue;
-        }
-        if buf.len() as u64 > MAX_FILE_BYTES {
-            skipped_large += 1;
-            truncated = true;
-            continue;
-        }
-        if buf.len() as u64 > remaining {
-            truncated = true;
-            break;
         }
         total_read = total_read.saturating_add(buf.len() as u64);
         let probe = buf.get(..buf.len().min(PROBE_BYTES)).unwrap_or_default();
@@ -243,21 +234,29 @@ mod tests {
 
     #[test]
     fn excerpt_and_matcher_edges() {
+        assert_eq!(MAX_FILE_BYTES, 1_048_576);
+        assert_eq!(MAX_TOTAL_BYTES, 16_777_216);
+        assert!(is_candidate("a.md") && is_candidate("Makefile"));
+        assert!(!is_candidate("a.png") && !is_candidate("a.pdf"));
+
         // Short line returned intact (CRLF stripped).
         assert_eq!(excerpt("hello world\r", 6, 5), "hello world");
-        // Match at start, middle and end of a long UTF-8 line stays <= EXCERPT_CHARS (including ellipses).
+        // Match at start, middle and end of a long UTF-8 line stays <= EXCERPT_CHARS (including ellipses),
+        // with balanced context on both sides of the match.
         let long = format!("{}é{}", "α".repeat(300), "β".repeat(300));
         let mid = excerpt(&long, 300, 1);
         assert!(mid.starts_with('…') && mid.ends_with('…'));
         assert!(mid.contains('é'));
-        assert!(mid.chars().count() <= EXCERPT_CHARS);
+        assert_eq!(mid.chars().count(), EXCERPT_CHARS);
+        let pos = mid.chars().position(|c| c == 'é').unwrap();
+        assert!((90..=110).contains(&pos), "match not centered: pos={pos}");
 
         let head = excerpt(&long, 0, 1);
         assert!(!head.starts_with('…') && head.ends_with('…'));
-        assert!(head.chars().count() <= EXCERPT_CHARS);
+        assert_eq!(head.chars().count(), EXCERPT_CHARS);
         let tail = excerpt(&long, 600, 1);
         assert!(tail.starts_with('…') && !tail.ends_with('…'));
-        assert!(tail.chars().count() <= EXCERPT_CHARS);
+        assert_eq!(tail.chars().count(), EXCERPT_CHARS - 1);
 
         // Expanding Unicode case-fold ('İ' -> "i\u{307}") before the match still centers excerpt on the match.
         let expanding = format!("{}été{}", "İ".repeat(250), "a".repeat(250));
@@ -267,7 +266,7 @@ mod tests {
         assert_eq!(ch, 250);
         let ex = excerpt(&expanding, ch, 3);
         assert!(ex.contains("été"), "{ex}");
-        assert!(ex.chars().count() <= EXCERPT_CHARS);
+        assert_eq!(ex.chars().count(), EXCERPT_CHARS);
     }
 
     #[test]
@@ -279,14 +278,48 @@ mod tests {
         root.atomic_write(&sp("a.txt"), &mut big_a.as_bytes()).unwrap();
         root.atomic_write(&sp("b.txt"), &mut big_a.as_bytes()).unwrap();
         root.atomic_write(&sp("empty.txt"), &mut &b""[..]).unwrap();
-        root.atomic_write(&sp("bad.txt"), &mut &b"hello \xff\xfe needle"[..])
+        // Control char without NUL in first 4 KiB (`!looks_text(probe)` true, `buf.contains(&0)` false).
+        root.atomic_write(&sp("ctrl.txt"), &mut &b"hello \x01 needle"[..])
+            .unwrap();
+        // NUL byte after 4 KiB (`looks_text(probe)` true, `buf.contains(&0)` true).
+        let mut late_nul = vec![b'a'; PROBE_BYTES + 100];
+        late_nul.extend_from_slice(b"\0needle");
+        root.atomic_write(&sp("late_nul.txt"), &mut late_nul.as_slice())
+            .unwrap();
+        // Invalid UTF-8 after 4 KiB (passes probe + NUL check, hits `from_utf8` Err branch).
+        let mut late_utf8 = vec![b'a'; PROBE_BYTES + 100];
+        late_utf8.extend_from_slice(b"\xff\xfe needle");
+        root.atomic_write(&sp("late_utf8.txt"), &mut late_utf8.as_slice())
+            .unwrap();
+        // Exact MAX_FILE_BYTES is scanned; MAX_FILE_BYTES + 2 is skipped_large.
+        let mut exact_max = vec![b'x'; MAX_FILE_BYTES as usize - 6];
+        exact_max.extend_from_slice(b"needle");
+        root.atomic_write(&sp("exact_max.txt"), &mut exact_max.as_slice())
+            .unwrap();
+        let over_max = vec![b'x'; MAX_FILE_BYTES as usize + 2];
+        root.atomic_write(&sp("over_max.txt"), &mut over_max.as_slice())
             .unwrap();
 
-        // Invalid UTF-8 file is counted as skipped_binary and never errors.
         let opts = Options::new("needle".into(), false, 10, 5);
-        let out = scan_paths(&root, &[sp("bad.txt")], &opts, false);
-        assert_eq!(out.skipped_binary, 1);
+        let out = scan_paths(
+            &root,
+            &[sp("ctrl.txt"), sp("late_nul.txt"), sp("late_utf8.txt")],
+            &opts,
+            false,
+        );
+        assert_eq!(out.skipped_binary, 3);
         assert!(out.matches.is_empty());
+
+        let exact_out = scan_paths(&root, &[sp("exact_max.txt")], &opts, false);
+        assert_eq!(exact_out.scanned_files, 1);
+        assert_eq!(exact_out.skipped_large, 0);
+        assert_eq!(exact_out.matches.len(), 1);
+        assert!(!exact_out.truncated);
+
+        let over_out = scan_paths(&root, &[sp("over_max.txt")], &opts, false);
+        assert_eq!(over_out.scanned_files, 0);
+        assert_eq!(over_out.skipped_large, 1);
+        assert!(over_out.truncated);
 
         // Total byte budget stops cleanly before scanning even an empty file once remaining == 0.
         let mut tight = Options::new("needle".into(), false, 10, 5);

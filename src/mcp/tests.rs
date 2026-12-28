@@ -2408,6 +2408,20 @@ async fn tags_and_favorites_tools() {
     );
     assert_eq!(dir_tags["tags"], json!(["work"]));
 
+    // Exactly 20 tags succeeds; 21 and 22 (even duplicates) are refused.
+    let exact20: Vec<String> = (0..20).map(|i| format!("t{i}")).collect();
+    let r20 = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_set_tags",
+            json!({"path": "note.md", "tags": exact20}),
+        )
+        .await,
+    );
+    assert_eq!(r20["tags"].as_array().unwrap().len(), 20);
+
     // Clear tags with empty list.
     let cleared = succeeded(&tool(&e, A.1, &full, "files_set_tags", json!({"path": "note.md", "tags": []})).await);
     assert_eq!(cleared["tags"], json!([]));
@@ -2420,7 +2434,8 @@ async fn tags_and_favorites_tools() {
         json!({"path": "note.md", "tags": ["   "]}),
         json!({"path": "note.md", "tags": ["a".repeat(33)]}),
         json!({"path": "note.md", "tags": ["a ".repeat(1_000)]}),
-        json!({"path": "note.md", "tags": (0..21).map(|i| format!("t{i}")).collect::<Vec<_>>()}),
+        json!({"path": "note.md", "tags": vec!["dup"; 21]}),
+        json!({"path": "note.md", "tags": vec!["dup"; 22]}),
         json!({"path": "", "tags": ["ok"]}),
     ] {
         let r = tool(&e, A.1, &full, "files_set_tags", bad).await;
@@ -2693,6 +2708,7 @@ async fn trash_list_and_restore_tools() {
     assert_eq!(p1["entries"].as_array().unwrap().len(), 1);
 
     let all = succeeded(&tool(&e, A.1, &full, "trash_list", json!({})).await);
+    assert_eq!(all["truncated"], false);
     let entries = all["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
     let slot_a = entries.iter().find(|x| x["origin"] == "docs/a.txt").unwrap()["slot"]
@@ -2799,6 +2815,11 @@ async fn trash_list_and_restore_tools() {
         tool(&e, A.1, &full, "trash_list", json!({"limit": 201})).await["error"]["code"],
         -32602
     );
+    assert_eq!(
+        tool(&e, A.1, &full, "trash_list", json!({"page": 10_001})).await["error"]["code"],
+        -32602
+    );
+    succeeded(&tool(&e, A.1, &full, "trash_list", json!({"page": 10_000})).await);
 
     // 6. Server read_only mode allows trash_list (200) and refuses trash_restore (503).
     let ro_srv = env_with(Settings {
@@ -3095,6 +3116,80 @@ async fn files_grep_content_bounds_and_scopes() {
         ),
         403
     );
+
+    // Exact 200-char query is accepted; 201 is rejected.
+    succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "a".repeat(200), "path": "llm"}),
+        )
+        .await,
+    );
+    // Plain-text content in a non-text extension (.pdf) is never matched (filtered by is_candidate).
+    create(&e, &full, "llm/fake.pdf", "plain ascii needle inside pdf extension\n").await;
+    let pdf_scan = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "pdf extension", "path": "llm"}),
+        )
+        .await,
+    );
+    assert!(pdf_scan["matches"].as_array().unwrap().is_empty());
+
+    // 501 small files + 1 oversized file in a folder: max_hits=500 scans all 500 small files (more -> truncated),
+    // and max_size excludes the oversized file so it never evicts one of the 500 small files.
+    let root = e
+        .state
+        .registry
+        .by_name("alpha")
+        .unwrap()
+        .data_root()
+        .open_subdir(&sp("alice"))
+        .unwrap();
+    root.mkdir(&sp("bulk501")).unwrap();
+    for i in 0..501 {
+        root.atomic_write(&sp(&format!("bulk501/f{i:03}.txt")), &mut &b"hello"[..])
+            .unwrap();
+    }
+    root.renew_etags(None).unwrap();
+    let g501 = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "nope", "path": "bulk501"}),
+        )
+        .await,
+    );
+    assert_eq!(g501["scannedFiles"], 500, "{g501}");
+    assert_eq!(g501["skippedLarge"], 0, "{g501}");
+    assert_eq!(g501["truncated"], true, "{g501}");
+
+    // Add a newer oversized file in bulk501: max_size filters it before the 500-file cap so scannedFiles stays 500.
+    let big_newer = vec![b'x'; 1_048_577];
+    root.atomic_write(&sp("bulk501/zzz_huge.log"), &mut big_newer.as_slice())
+        .unwrap();
+    root.renew_etags(None).unwrap();
+    let g501_big = succeeded(
+        &tool(
+            &e,
+            A.1,
+            &full,
+            "files_grep",
+            json!({"query": "nope", "path": "bulk501"}),
+        )
+        .await,
+    );
+    assert_eq!(g501_big["scannedFiles"], 500, "{g501_big}");
+    assert_eq!(g501_big["skippedLarge"], 1, "{g501_big}");
+    assert_eq!(g501_big["truncated"], true, "{g501_big}");
 
     // 6. Validation errors and missing path.
     for bad in [
