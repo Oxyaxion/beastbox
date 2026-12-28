@@ -287,6 +287,7 @@ const FR: &[(&str, &str)] = &[
     ("No earlier version available.", "Aucune version antérieure disponible."),
     ("Restore as copy", "Restaurer en copie"),
     ("Replace current file", "Remplacer le fichier actuel"),
+    ("Deleted by restoration", "Supprimée par restauration"),
     ("Versions", "Versions"),
     ("Download all", "Tout télécharger"),
     ("Download all (ZIP)", "Tout télécharger (ZIP)"),

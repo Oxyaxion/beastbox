@@ -37,8 +37,8 @@ pub(crate) fn forked_elsewhere(test_name: &str) -> bool {
 
 pub use dir::{DirReader, Meta, RescanReport, Space, VERIFY_MAX, VerifyReport, load_or_create_key};
 pub use write::{
-    AtomicWriter, CopyReport, Journal, MAX_CHUNKS, MAX_TAG_LEN, MAX_TAGS, Pending, Refused, Written, is as is_refused,
-    normalize_tag, recorded_sha1,
+    AtomicWriter, CopyReport, Journal, MAX_CHUNKS, MAX_TAG_LEN, MAX_TAGS, Pending, Refused, TRASH_BY_RESTORE, Written,
+    is as is_refused, normalize_tag, recorded_sha1,
 };
 
 #[cfg(feature = "fuzzing")]

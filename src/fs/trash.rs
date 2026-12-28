@@ -30,6 +30,23 @@ fn valid_slot(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Strips an existing generated restore suffix so repeated trash restores do not stack `(restored)` tags.
+fn restored_base(stem: &str) -> &str {
+    if let Some(base) = stem.strip_suffix(" (restored)") {
+        return base;
+    }
+    if let Some(i) = stem.rfind(" (restored ") {
+        let tail = &stem[i..];
+        if let Some(num) = tail.strip_prefix(" (restored ").and_then(|t| t.strip_suffix(')'))
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            return &stem[..i];
+        }
+    }
+    stem
+}
+
 fn text(fd: BorrowedFd<'_>, name: &CStr) -> Option<String> {
     xattr_get(fd, name)
         .ok()
@@ -178,7 +195,8 @@ impl Root {
     }
 
     /// Restores an item to its original path (parent folders re-created if needed); name already taken → suffix
-    /// "(restored)", "(restored 2)"… Parent impossible to re-create (a file occupies the path) → root.
+    /// "(restored)", "(restored 2)"… (an existing generated suffix is replaced, never stacked).
+    /// Parent impossible to re-create (a file occupies the path) → root.
     /// Returns the path where the item was put back. Identity, tags and favorites come back with it.
     /// shortcut: existence checked then `renameat` (no non-overwriting renameat): a concurrent creation with the same
     /// name in the same millisecond would be overwritten; acceptable for a manual action, revisit with a per-path lock.
@@ -195,20 +213,21 @@ impl Root {
             Some(p) if self.make_parents(&p).is_ok() => Some(p),
             _ => None,
         };
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+            _ => (name.as_str(), String::new()),
+        };
+        let base = restored_base(stem);
         let target = |suffix: usize| -> io::Result<SafePath> {
             let n = match suffix {
                 0 => name.clone(),
                 _ => {
-                    let (stem, ext) = match name.rsplit_once('.') {
-                        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
-                        _ => (name.as_str(), String::new()),
-                    };
                     let tag = if suffix == 1 {
                         "restored".to_owned()
                     } else {
                         format!("restored {suffix}")
                     };
-                    format!("{stem} ({tag}){ext}")
+                    format!("{base} ({tag}){ext}")
                 }
             };
             SafePath::new(&match &parent {
@@ -365,8 +384,38 @@ mod tests {
             "A/B/n (restored).txt"
         );
         assert_eq!(std::fs::read(_d.path().join("A/B/n.txt")).unwrap(), b"new");
+        // Restoring an already-restored name next to itself replaces the suffix instead of stacking it.
+        r.trash(&sp("A/B/n (restored).txt"), "alice").unwrap();
+        r.atomic_write(&sp("A/B/n (restored).txt"), &mut &b"new2"[..]).unwrap();
+        assert_eq!(
+            r.trash_restore(&slot("n (restored).txt")).unwrap().as_str(),
+            "A/B/n (restored 2).txt"
+        );
+        r.trash(&sp("A/B/n (restored 2).txt"), "alice").unwrap();
+        r.atomic_write(&sp("A/B/n (restored 2).txt"), &mut &b"new3"[..])
+            .unwrap();
+        assert_eq!(
+            r.trash_restore(&slot("n (restored 2).txt")).unwrap().as_str(),
+            "A/B/n (restored 3).txt"
+        );
+        // A literal non-numeric suffix is not our generated one and is kept.
+        r.atomic_write(&sp("A/B/n (restored x).txt"), &mut &b"x"[..]).unwrap();
+        r.trash(&sp("A/B/n (restored x).txt"), "alice").unwrap();
+        r.atomic_write(&sp("A/B/n (restored x).txt"), &mut &b"taken"[..])
+            .unwrap();
+        assert_eq!(
+            r.trash_restore(&slot("n (restored x).txt")).unwrap().as_str(),
+            "A/B/n (restored x) (restored).txt"
+        );
         // The original folder A (emptied of n.txt) comes back next to the one that was re-created.
         assert_eq!(r.trash_restore(&slot("A")).unwrap().as_str(), "A (restored)");
+    }
+
+    #[test]
+    fn trash_error_leaves_no_slot() {
+        let (_d, r) = setup();
+        assert!(r.trash(&sp("missing"), "alice").is_err());
+        assert!(r.trash_list().unwrap().is_empty());
     }
 
     #[test]

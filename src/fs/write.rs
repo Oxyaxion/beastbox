@@ -20,6 +20,8 @@ pub(super) const XATTR_CKSUM_SHA1: &CStr = c"beastbox.cksum.sha1";
 pub(super) const XATTR_TRASH_PATH: &CStr = c"beastbox.trash.path";
 pub(super) const XATTR_TRASH_TIME: &CStr = c"beastbox.trash.time";
 pub(super) const XATTR_TRASH_BY: &CStr = c"beastbox.trash.by";
+/// Author recorded when a restore sends an item to the trash (shown as a clear mention in the web trash).
+pub const TRASH_BY_RESTORE: &str = "beastbox restore";
 const XATTR_UPLOAD_SCOPE: &CStr = c"beastbox.scope";
 
 /// Business errors carried in an `io::Error` (kind `Other`): the HTTP layer recognizes them with [`is`].
@@ -577,7 +579,7 @@ impl Root {
         let mut rep = CopyReport::default();
         if let Err(e) = self.copy_tree(src, path, m.is_dir, to, &mut rep) {
             if rep.files + rep.dirs > 0
-                && let Err(t) = self.trash(to, "beastbox restore")
+                && let Err(t) = self.trash(to, TRASH_BY_RESTORE)
             {
                 return Err(io::Error::other(format!(
                     "{e}; partial copy left at {}: {t}",

@@ -3818,6 +3818,8 @@ struct TrashLine {
     folder_url: String,
     deleted: String,
     size: String,
+    /// Replaced by a version restore (shown as a clear mention in the list).
+    by_restore: bool,
 }
 
 #[derive(Template)]
@@ -3856,6 +3858,7 @@ async fn trash_page(State(app): State<Arc<App>>, Extension(t): Extension<TenantC
                 .and_then(|o| o.split_parent().0)
                 .map(|f| f.as_str().to_owned())
                 .unwrap_or_default();
+            let by_restore = it.by == crate::fs::TRASH_BY_RESTORE;
             TrashLine {
                 icon: render::icon(&it.name, it.is_dir),
                 // The item is no longer there: the folder itself.
@@ -3869,6 +3872,7 @@ async fn trash_page(State(app): State<Arc<App>>, Extension(t): Extension<TenantC
                 },
                 name: it.name,
                 slot: it.slot,
+                by_restore,
             }
         })
         .collect();

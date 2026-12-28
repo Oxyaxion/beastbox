@@ -126,7 +126,7 @@ fn copy_path(path: &SafePath, stamp: &str, attempt: usize, is_dir: bool) -> io::
     let name = if attempt == 1 {
         format!("{stem} ({stamp}){ext}")
     } else {
-        format!("{stem} ({stamp} {attempt}){ext}")
+        format!("{stem} ({stamp}) ({attempt}){ext}")
     };
     let raw = match parent {
         Some(p) => format!("{}/{name}", p.as_str()),
@@ -260,7 +260,7 @@ impl Root {
         };
         let mut writer = self.writer(path)?;
         pump(source, &mut writer)?;
-        let slot = self.trash_to_slot(path, "beastbox restore")?;
+        let slot = self.trash_to_slot(path, super::TRASH_BY_RESTORE)?;
         if let Some(fresh) = fresh_id
             && let Err(e) = self.set_trashed_id(&slot, fresh)
         {
@@ -603,9 +603,40 @@ mod tests {
         let mut body = String::new();
         f.read_to_string(&mut body).unwrap();
         assert_eq!(body, "current");
+        assert_eq!(trashed[0].by, crate::fs::TRASH_BY_RESTORE);
         assert_ne!(slot.file_id(&old).unwrap(), Some(id));
         assert_eq!(slot.labels(Some(&old)).unwrap(), (vec!["urgent".to_owned()], true));
+        assert!(root.meta(Some(&path)).unwrap().sha1.is_some(), "new checksum recorded");
         assert_eq!(root.clean_tmp().unwrap(), 0);
+    }
+
+    #[test]
+    fn replace_without_live_identity_and_custom_xattr() {
+        let (d, root) = setup();
+        let path = sp("plain.txt");
+        put(d.path(), "plain.txt", b"current", 50);
+        assert_eq!(root.file_id(&path).unwrap(), None);
+        {
+            let f = std::fs::File::open(d.path().join("plain.txt")).unwrap();
+            super::super::xattr_set(f.as_fd(), c"beastbox.custom", b"keep").unwrap();
+        }
+        snap(d.path(), "daily-1", "plain.txt", b"old", 100);
+        assert_eq!(root.restore_snapshot_file("daily-1", &path, false).unwrap(), path);
+        assert_eq!(std::fs::read(d.path().join("plain.txt")).unwrap(), b"old");
+        assert!(root.file_id(&path).unwrap().is_some());
+        assert_eq!(
+            crate::fs::xattrs_of(&d.path().join("plain.txt"))
+                .iter()
+                .find(|(k, _)| k == "beastbox.custom")
+                .map(|(_, v)| v.as_slice()),
+            Some(&b"keep"[..])
+        );
+        let trashed = root.trash_list().unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].by, crate::fs::TRASH_BY_RESTORE);
+        let (slot, name) = root.trash_item(&trashed[0].slot).unwrap();
+        let old = sp(&name);
+        assert_eq!(slot.file_id(&old).unwrap(), None);
     }
 
     #[test]
@@ -618,7 +649,7 @@ mod tests {
         put(d.path(), &format!("doc ({label}).txt"), b"keep", 200);
 
         let copy = root.restore_snapshot_file("daily-1", &path, true).unwrap();
-        assert_eq!(copy, sp(&format!("doc ({label} 2).txt")));
+        assert_eq!(copy, sp(&format!("doc ({label}) (2).txt")));
         assert!(!copy.as_str().contains("daily-1"));
         assert_eq!(std::fs::read(d.path().join("doc.txt")).unwrap(), b"current");
         assert_eq!(root.file_id(&path).unwrap(), Some(id));
@@ -627,19 +658,19 @@ mod tests {
             b"keep"
         );
         assert_eq!(
-            std::fs::read(d.path().join(format!("doc ({label} 2).txt"))).unwrap(),
+            std::fs::read(d.path().join(format!("doc ({label}) (2).txt"))).unwrap(),
             b"old"
         );
         assert_ne!(root.file_id(&copy).unwrap(), Some(id));
         assert_eq!(root.clean_tmp().unwrap(), 0);
 
-        std::os::unix::fs::symlink("doc.txt", d.path().join(format!("doc ({label} 3).txt"))).unwrap();
-        fifo(&d.path().join(format!("doc ({label} 4).txt")));
-        socket(&d.path().join(format!("doc ({label} 5).txt")));
+        std::os::unix::fs::symlink("doc.txt", d.path().join(format!("doc ({label}) (3).txt"))).unwrap();
+        fifo(&d.path().join(format!("doc ({label}) (4).txt")));
+        socket(&d.path().join(format!("doc ({label}) (5).txt")));
         let second = root.restore_snapshot_file("daily-1", &path, true).unwrap();
-        assert_eq!(second, sp(&format!("doc ({label} 6).txt")));
+        assert_eq!(second, sp(&format!("doc ({label}) (6).txt")));
         assert_eq!(
-            std::fs::read(d.path().join(format!("doc ({label} 6).txt"))).unwrap(),
+            std::fs::read(d.path().join(format!("doc ({label}) (6).txt"))).unwrap(),
             b"old"
         );
         assert_eq!(root.clean_tmp().unwrap(), 0);
@@ -670,10 +701,10 @@ mod tests {
         std::fs::write(d.path().join(format!("Docs ({label})/keep.txt")), b"keep").unwrap();
 
         let copy = root.restore_snapshot_dir("daily-1", &path).unwrap();
-        assert_eq!(copy, sp(&format!("Docs ({label} 2)")));
+        assert_eq!(copy, sp(&format!("Docs ({label}) (2)")));
         assert!(!copy.as_str().contains("daily-1"));
         assert_eq!(
-            std::fs::read(d.path().join(format!("Docs ({label} 2)/old.txt"))).unwrap(),
+            std::fs::read(d.path().join(format!("Docs ({label}) (2)/old.txt"))).unwrap(),
             b"old"
         );
         assert_eq!(std::fs::read(d.path().join("Docs/current.txt")).unwrap(), b"current");
@@ -681,7 +712,7 @@ mod tests {
             std::fs::read(d.path().join(format!("Docs ({label})/keep.txt"))).unwrap(),
             b"keep"
         );
-        assert!(!d.path().join(format!("Docs ({label} 2)/current.txt")).exists());
+        assert!(!d.path().join(format!("Docs ({label}) (2)/current.txt")).exists());
 
         snap(d.path(), "daily-2", "Docs", b"not a directory", 100);
         assert_eq!(
@@ -790,5 +821,34 @@ mod tests {
         }
         let stamp = crate::fs::date_stamp(100);
         assert!(!stamp.contains(':') && stamp.len() == 16, "{stamp}");
+    }
+
+    #[test]
+    fn restored_snapshot_copy_loops_keep_clean_names() {
+        let (d, root) = setup();
+        let path = sp("doc.txt");
+        root.atomic_write(&path, &mut &b"current"[..]).unwrap();
+        snap(d.path(), "daily-1", "doc.txt", b"old", 100);
+        let label = crate::fs::date_stamp(100);
+        let base = format!("doc ({label}).txt");
+        let copy = root.restore_snapshot_file("daily-1", &path, true).unwrap();
+        assert_eq!(copy.as_str(), base);
+        root.trash(&copy, "alice").unwrap();
+        root.atomic_write(&copy, &mut &b"other"[..]).unwrap();
+        let slot = |name: &str| {
+            root.trash_list()
+                .unwrap()
+                .into_iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .slot
+        };
+        let restored = root.trash_restore(&slot(&base)).unwrap();
+        let restored_name = format!("doc ({label}) (restored).txt");
+        assert_eq!(restored.as_str(), restored_name);
+        root.trash(&restored, "alice").unwrap();
+        root.atomic_write(&restored, &mut &b"other2"[..]).unwrap();
+        let again = root.trash_restore(&slot(&restored_name)).unwrap();
+        assert_eq!(again.as_str(), format!("doc ({label}) (restored 2).txt"));
     }
 }

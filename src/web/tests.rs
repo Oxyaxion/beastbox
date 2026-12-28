@@ -3281,6 +3281,10 @@ async fn trash_restore_from_web() {
         page.contains("contrat.pdf") && page.contains("<a href=\"/web/files/Docs/\" title=\"Docs\">Docs</a>"),
         "{page}"
     );
+    assert!(
+        !page.contains("Deleted by restoration"),
+        "a normal delete carries no restoration mention"
+    );
     let slot = |page: &str, name: &str| -> String {
         let i = page.find(&format!(">{name}<")).unwrap();
         let rest = &page[i..];
@@ -6264,7 +6268,7 @@ async fn snapshot_versions_restore_copy_replace_csrf_index_and_etags() {
     let path = SafePath::new("doc.txt").unwrap();
     let id = root.file_id(&path).unwrap();
     let stamp = crate::fs::date_stamp(1_798_372_800);
-    let copy_name = format!("doc ({stamp} 2).txt");
+    let copy_name = format!("doc ({stamp}) (2).txt");
     let copy_url = format!("/web/view/{}", crate::dav::href("", Some(&copy_name), false));
     let day = stamp.split(' ').next().unwrap();
     std::fs::write(disk(&e).join(format!("doc ({stamp}).txt")), b"keep").unwrap();
@@ -6320,6 +6324,8 @@ async fn snapshot_versions_restore_copy_replace_csrf_index_and_etags() {
     file.read_to_string(&mut body).unwrap();
     assert_eq!(body, "current");
     assert_ne!(slot.file_id(&old).unwrap(), id);
+    let (_, _, trash) = call(&e.app, "GET", "/web/trash", &c, "").await;
+    assert!(trash.contains("Deleted by restoration"), "{trash}");
 }
 
 #[tokio::test]

@@ -82,7 +82,7 @@ async fn snapshot_versions_directory_zip_copy_and_size_confirmation() {
     std::fs::write(disk(&e).join(format!("{existing}/keep.txt")), b"keep").unwrap();
     let (s, h, _) = call(&e.app, "POST", "/web/version/restore", &c, &form("copy", true)).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    let copy_name = format!("Docs ({stamp} 2)");
+    let copy_name = format!("Docs ({stamp}) (2)");
     let copy_url = format!("/web/view/{}", crate::dav::href("", Some(&copy_name), false));
     assert_eq!(h["location"].to_str().unwrap(), copy_url);
     assert_eq!(
@@ -184,7 +184,7 @@ async fn snapshot_versions_copy_conflict_after_100_collisions() {
         let name = if attempt == 1 {
             format!("doc ({stamp}).txt")
         } else {
-            format!("doc ({stamp} {attempt}).txt")
+            format!("doc ({stamp}) ({attempt}).txt")
         };
         std::fs::write(disk(&e).join(name), b"keep").unwrap();
     }
