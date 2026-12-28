@@ -132,8 +132,8 @@ jobs:
           usesh: true
           prepare: |
             pkg install -y curl python3 doas
-            vmuser=$(awk -F: '$3 >= 1000 && $3 < 65000 {print $1; exit}' /etc/passwd)
-            printf 'permit nopass :wheel\npermit nopass %s\n' "$vmuser" > /usr/local/etc/doas.conf
+            pw useradd dev -m -G wheel -s /bin/sh
+            printf 'permit nopass dev\n' > /usr/local/etc/doas.conf
             kldload zfs || true
             truncate -s 2G /var/tmp/ztest.img
             md=$(mdconfig -a -t vnode -f /var/tmp/ztest.img)
@@ -143,8 +143,11 @@ jobs:
             zfs create ztest/beastbox-ci/beta
             zfs create ztest/beastbox-ci/alpha/carol
             zfs create -o mountpoint=/ztest/tmp -o sync=disabled ztest/tmp
-            chown -R "$vmuser" /var/tmp/beastbox-ci /ztest/tmp
+            chown -R dev /var/tmp/beastbox-ci /ztest/tmp
           run: |
+            set -eu
+            chown -R dev "$PWD"
+            su dev -s /bin/sh <<'EOF'
             set -eu
             export CARGO_HOME="$PWD/target/.cargo"
             export TMPDIR=/ztest/tmp
@@ -156,6 +159,7 @@ jobs:
             cargo test --locked
             cargo test --locked --features fuzzing --lib -- fuzz_seeds
             python3 scripts/bench-report.py check-names
+            EOF
       - name: Write job summary
         if: always()
         run: |
