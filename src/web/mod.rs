@@ -2822,20 +2822,39 @@ async fn version_download(
     let name = path.split_parent().1.to_owned();
     let u = w.u.clone();
     let (u2, p2, s2) = (u.clone(), path.clone(), snapshot.clone());
-    let kinds = blocking(move || -> io::Result<((bool, bool), (bool, bool), i64)> {
+    struct Kinds {
+        live_dir: bool,
+        live_file: bool,
+        saved_dir: bool,
+        saved_file: bool,
+        saved_mtime: i64,
+    }
+    let kinds = blocking(move || -> io::Result<Kinds> {
         let root = u2.root()?;
-        let live = root.item_kind(&p2)?;
+        let (live_dir, live_file) = root.item_kind(&p2)?;
         let snapshot_root = root.open_snapshot(&s2)?;
-        let saved = snapshot_root.item_kind(&p2)?;
-        let saved_mtime = if saved.0 {
+        let (saved_dir, saved_file) = snapshot_root.item_kind(&p2)?;
+        let saved_mtime = if saved_dir {
             snapshot_root.meta(Some(&p2))?.mtime
         } else {
             0
         };
-        Ok((live, saved, saved_mtime))
+        Ok(Kinds {
+            live_dir,
+            live_file,
+            saved_dir,
+            saved_file,
+            saved_mtime,
+        })
     })
     .await;
-    let ((live_dir, live_file), (saved_dir, saved_file), saved_mtime) = match kinds {
+    let Kinds {
+        live_dir,
+        live_file,
+        saved_dir,
+        saved_file,
+        saved_mtime,
+    } = match kinds {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => return io_page(lang, &e),
         Err(r) => return r,
