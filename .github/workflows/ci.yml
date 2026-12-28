@@ -10,6 +10,9 @@ on:
     types: [created, edited]
   pull_request_review_comment:
     types: [created, edited]
+  schedule:
+    # Weekly advisory check (Monday 06:00 UTC).
+    - cron: "0 6 * * 1"
 
 # Strictly read-only: CI can never post comments on PRs or issues.
 permissions:
@@ -22,6 +25,7 @@ concurrency:
 jobs:
   hygiene:
     name: Hygiene (no private terms)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -41,6 +45,7 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.sha }}
         run: |
+          python3 scripts/check-private.py --self-test
           if [ "$EVENT_NAME" = "pull_request" ]; then
             python3 scripts/check-private.py --files --env --commits "${PR_BASE}..${PR_HEAD}"
           elif [ "$EVENT_NAME" = "push" ]; then
@@ -53,9 +58,9 @@ jobs:
             python3 scripts/check-private.py --env
           fi
 
-  checks:
-    name: Format and JS tests
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
+  linux-checks:
+    name: Format, supply chain, JS tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -63,3 +68,62 @@ jobs:
         run: cargo fmt --check
       - name: Run JavaScript tests
         run: node --test 'tests/js/*.test.mjs'
+      - name: Install supply-chain tools
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: cargo-deny,cargo-vet,cargo-machete
+      - name: Check licenses, advisories, sources, duplicates
+        run: cargo deny check
+      - name: Check supply-chain audits
+        run: cargo vet --locked
+      - name: Check unused dependencies
+        run: |
+          cargo machete
+          (cd fuzz && cargo machete)
+
+  freebsd-tests:
+    name: FreeBSD clippy and tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            target/.cargo/registry/index
+            target/.cargo/registry/cache
+          key: freebsd-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: freebsd-cargo-
+      - name: Clippy and tests in FreeBSD VM
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
+        with:
+          release: "15"
+          mem: 8192
+          usesh: true
+          prepare: |
+            pkg install -y curl python3 doas
+            vmuser=$(awk -F: '$3 >= 1000 && $3 < 65000 {print $1; exit}' /etc/passwd)
+            printf 'permit nopass :wheel\npermit nopass %s\n' "$vmuser" > /usr/local/etc/doas.conf
+            kldload zfs || true
+            truncate -s 2G /var/tmp/ztest.img
+            md=$(mdconfig -a -t vnode -f /var/tmp/ztest.img)
+            zpool create -O xattr=sa -O compression=lz4 -O atime=off ztest "/dev/$md"
+            zfs create -o mountpoint=/var/tmp/beastbox-ci ztest/beastbox-ci
+            zfs create ztest/beastbox-ci/alpha
+            zfs create ztest/beastbox-ci/beta
+            zfs create ztest/beastbox-ci/alpha/carol
+            zfs create -o mountpoint=/ztest/tmp -o sync=disabled ztest/tmp
+            chown -R "$vmuser" /var/tmp/beastbox-ci /ztest/tmp
+          run: |
+            set -eu
+            export CARGO_HOME="$PWD/target/.cargo"
+            export TMPDIR=/ztest/tmp
+            export BEASTBOX_CI_ROOT=/var/tmp/beastbox-ci
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.95.0 --component clippy
+            . "$CARGO_HOME/env"
+            cargo clippy --locked --all-targets -- -D warnings
+            cargo clippy --locked --all-targets --features fuzzing -- -D warnings
+            cargo test --locked
+            cargo test --locked --features fuzzing --lib -- fuzz_seeds
+            python3 scripts/bench-report.py check-names
