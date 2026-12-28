@@ -33,6 +33,9 @@ comments, commits and docs stay in English.
   (`scripts/release.sh X.Y.Z --reuse`).
 - Each commit: `cargo clippy --all-targets` and `cargo test` only. Long campaigns run once, just before a tag, on the
   diff since the last tag.
+- PR workflow: keep work-in-progress and bench testing in a **Draft PR** (or on the branch) so GitHub CI only runs fast
+  checks (`hygiene`, `linux-checks`). Mark **Ready for review** once bench testing is validated: GitHub CI then runs
+  `freebsd-tests` and `PR Agent` once on the stabilized diff before merge.
 - Mutation testing before a tag, on the core only (`-e src/web/mod.rs -e src/web/render.rs`: page rendering is held by end to
   end tests and the audit): `cargo mutants --in-diff <diff since last tag> -j 2 -o <dir>` (~1 min per mutant), then only the
   survivors again: `--iterate -o <same dir>`. A survivor is a missing test, a rule written twice, or equivalent (say why
