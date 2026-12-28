@@ -19,6 +19,8 @@ release notes.
   `rclone`. Two-way sync, large files uploaded in chunks, search, favorites, tags, share links. iOS not tested.
 - **Web interface** — browse, upload, search, trash, share links; server-rendered, framework-free (~105 KB of JS and CSS,
   ~28 KB compressed).
+- **Restore past versions** — per-tenant opt-in: browse read-only ZFS snapshots in the web interface and restore a past
+  file or folder as a dated copy, replace a file (the current one goes to the trash), or download a folder as a ZIP.
 - **Multi-tenant** — one domain per tenant, several families or associations on the same server.
 - **Optional MCP tools** — authenticated agents can search, read and modify files through `/mcp`, disabled by default per tenant.
 

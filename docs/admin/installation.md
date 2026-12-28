@@ -30,6 +30,36 @@ su -m beastbox -c 'beastbox rescan --tenant alpha --user alice'                 
 sysrc beastbox_enable=YES && service beastbox start                              # log: /var/log/beastbox/
 ```
 
+## ZFS snapshot versions
+Beastbox never creates, mounts or destroys snapshots: schedule them on the host (for example with `zfs snapshot` from
+cron), then enable the feature per tenant in `/usr/local/etc/beastbox.toml`:
+
+```toml
+[[tenant]]
+name = "alpha"
+hosts = ["files.alpha.example"]
+data_root = "/mnt/data/beastbox-alpha"
+snapshots = true
+```
+
+The unprivileged daemon must be able to read `.zfs/snapshot/<name>` inside the jail. On the host, add these permissions
+to the jail configuration (for Bastille, `/usr/local/bastille/jails/beastbox/jail.conf`), then restart the jail:
+
+```sh
+enforce_statfs = 1;
+allow.mount;
+allow.mount.zfs;
+zfs.mount_snapshot = 1;
+```
+
+`securelevel = 2` can stay. On a hardened jail without `allow.mount.zfs`, pre-traverse each new snapshot from the host
+(`ls /mnt/data/beastbox-alpha/alice/.zfs/snapshot/<name> >/dev/null`); `backup.md` gives the rotation and unmount details.
+
+Snapshot names are 1–128 ASCII characters from `[A-Za-z0-9_.:-]`, never starting with `.`; keep them chronological
+(e.g. `daily-2026-12-28`, `hourly-2026-12-28T10`), since the web interface keeps the newest 64 per item by name. Restores
+write into the live dataset (replace moves the current file to the trash first) and folder restores are copies, so keep
+enough free quota/space.
+
 ## Reverse proxy (nginx)
 ```nginx
 upstream beastbox {
