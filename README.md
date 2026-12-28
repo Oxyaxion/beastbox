@@ -56,7 +56,7 @@ cargo clippy --all-targets -- -D warnings
 cargo +nightly fuzz run <target>             # http, propfind, proppatch, search, headers, query, manifest, thumb, restore, oidc_url, oidc_provider, notes, mcp
 cargo build --release --locked
 ```
-Testing policy, local CI and release: `docs/dev/TESTING.md`. Working rules: `CLAUDE.md`.
+Testing policy, local CI and release: `docs/dev/TESTING.md`. Working rules: `AGENTS.md`.
 
 ## License
 [GNU Affero General Public License](LICENSE), version 3 or (at your option) any later version (`AGPL-3.0-or-later`).
