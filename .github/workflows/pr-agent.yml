@@ -1,0 +1,41 @@
+name: PR Agent
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+
+# Isolated from ci.yml (which stays strictly read-only).
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  pr_agent_job:
+    name: PR Agent review
+    if: >-
+      github.event.sender.type != 'Bot' &&
+      (
+        (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+        (
+          github.event_name == 'issue_comment' &&
+          github.event.issue.pull_request &&
+          contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+          (startsWith(github.event.comment.body, '/review') || startsWith(github.event.comment.body, '/improve'))
+        )
+      )
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Run PR Agent
+        if: env.HAS_KEY == 'true'
+        uses: The-PR-Agent/pr-agent@e34269a5faca6de7c5ef29b0a8eee417ee3019d0 # v0.51.0
+        env:
+          HAS_KEY: ${{ secrets.OPENROUTER_API_KEY != '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI__API_BASE: "https://openrouter.ai/api/v1"
+          CONFIG__MODEL: ${{ vars.PR_AGENT_MODEL || 'openrouter/mistralai/codestral-2508' }}
