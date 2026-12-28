@@ -113,25 +113,29 @@ jobs:
     name: FreeBSD clippy and tests
     if: github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
+            target/.cargo/bin/cargo-llvm-cov
+            target/.cargo/bin/cargo-geiger
             target/.cargo/registry/index
             target/.cargo/registry/cache
-          key: freebsd-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: freebsd-cargo-
+          key: freebsd-cargo-llvm0.9.1-geiger0.13.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            freebsd-cargo-llvm0.9.1-geiger0.13.0-
+            freebsd-cargo-
       - id: freebsd
-        name: Clippy and tests in FreeBSD VM
+        name: Clippy, tests, coverage, proptest, litmus in FreeBSD VM
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
         with:
           release: "15"
           mem: 8192
           usesh: true
           prepare: |
-            pkg install -y curl python3 doas
+            pkg install -y curl python3 doas litmus
             pw useradd dev -m -G wheel -s /bin/sh
             printf 'permit nopass dev\n' > /usr/local/etc/doas.conf
             kldload zfs || true
@@ -152,13 +156,12 @@ jobs:
             export CARGO_HOME="$PWD/target/.cargo"
             export TMPDIR=/ztest/tmp
             export BEASTBOX_CI_ROOT=/var/tmp/beastbox-ci
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.95.0 --component clippy
+            export BEASTBOX_PROPTEST_CASES=500
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.95.0 --component clippy,llvm-tools
             . "$CARGO_HOME/env"
-            cargo clippy --locked --all-targets -- -D warnings
-            cargo clippy --locked --all-targets --features fuzzing -- -D warnings
-            cargo test --locked
-            cargo test --locked --features fuzzing --lib -- fuzz_seeds
-            python3 scripts/bench-report.py check-names
+            command -v cargo-llvm-cov >/dev/null || cargo install -q --locked cargo-llvm-cov@0.9.1
+            command -v cargo-geiger >/dev/null || cargo install -q --locked cargo-geiger@0.13.0
+            sh scripts/check.sh --pr
             EOF
       - name: Write job summary
         if: always()
@@ -167,7 +170,7 @@ jobs:
             echo "### FreeBSD 15 CI (\`${GITHUB_SHA::8}\`)"
             echo "| Check | Result |"
             echo "| --- | --- |"
-            echo "| \`clippy\` + \`cargo test\` + \`fuzz_seeds\` + \`check-names\` | ${{ steps.freebsd.outcome }} |"
+            echo "| \`scripts/check.sh --pr\` (clippy, geiger, tests, fuzz_seeds, check-names, llvm-cov, proptest x500, litmus) | ${{ steps.freebsd.outcome }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   pr-review:

@@ -35,7 +35,9 @@ comments, commits and docs stay in English.
   diff since the last tag.
 - PR workflow: keep work-in-progress and bench testing in a **Draft PR** (or on the branch) so GitHub CI only runs fast
   checks (`hygiene`, `linux-checks`). Mark **Ready for review** once bench testing is validated: GitHub CI then runs
-  `freebsd-tests` and `PR Agent` once on the stabilized diff before merge.
+  `freebsd-tests` (`scripts/check.sh --pr`: clippy, geiger, all tests, fuzz seeds, coverage floors, 500-case proptests,
+  litmus) and `PR Agent` once on the stabilized diff before merge. Heavy campaigns (`scripts/vm.sh ci --long`: 3,000-case
+  proptests, fuzzing, mutation testing) remain release-only via `scripts/release.sh`.
 - Mutation testing before a tag, on the core only (`-e src/web/mod.rs -e src/web/render.rs`: page rendering is held by end to
   end tests and the audit): `cargo mutants --in-diff <diff since last tag> -j 2 -o <dir>` (~1 min per mutant), then only the
   survivors again: `--iterate -o <same dir>`. A survivor is a missing test, a rule written twice, or equivalent (say why

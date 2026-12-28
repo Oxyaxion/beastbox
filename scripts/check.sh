@@ -2,11 +2,13 @@
 # Every gate a change must pass (docs/dev/TESTING.md). Same script for a developer and for CI.
 #   scripts/check.sh           quick gates: format, lint, licenses, unused deps, supply chain, unsafe crates, tests,
 #                              coverage floors (a few minutes)
+#   scripts/check.sh --pr      GitHub FreeBSD VM PR gates: clippy, geiger, tests, fuzz seeds, coverage floors,
+#                              extended proptest (BEASTBOX_PROPTEST_CASES, default 500), litmus
 #   scripts/check.sh --long    + long property runs, fuzz (http 10 min on 3 workers, others 60 s), litmus, mutation testing
 #   scripts/check.sh --mutants mutation testing only (the diff since the last tag)
 # Exit status 0 = every gate passed. Run from the repository root, on FreeBSD (xattrs, Capsicum, ZFS).
 set -eu
-long=${1:-}
+mode=${1:-}
 step() { printf '\n== %s (%s)\n' "$*" "$(date +%H:%M:%S)"; }
 
 # Mutation testing, alone with --mutants (after a failed campaign: a new test or an accepted survivor checked in
@@ -68,24 +70,86 @@ print("\n".join(["unexplained survivors or mutants not tested (add a test, accep
 sys.exit(1 if bad else 0)
 EOF
 }
-if [ "$long" = "--mutants" ]; then
+if [ "$mode" = "--mutants" ]; then
     mutation_step
     step "mutation testing passed"
     exit 0
 fi
 
-step "format"
-cargo fmt --check
+proptest_step() {
+    cases=$1
+    step "extended property runs ($cases scenarios each)"
+    PROPTEST_CASES="$cases" cargo test --lib -- _the_model alpha_never_touches_beta login_return qr_login \
+        identity_and_etag_follow_the_content restore_never_touches_the_current_tree \
+        restored_name_is_legal_and_keeps_the_extension glob_is_the_recursive_definition the_page_chosen_holds_the_item \
+        copy_names_are_new_and_legal alice_never_touches_bob weakness_is_monotonic must_change_follows_who_set_the_password \
+        second_step_model a_code_is_accepted_once ip_key_is_the_64 constant_time_eq_is_equality \
+        unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
+        accounts_model hiding_removes_exactly_the_hidden type_order_is_total favorite_order_is_total looks_text_holds \
+        move_takes_the_first_free_name other_site_rule notes_sanitizers_never_escape_or_panic \
+        arbitrary_parser_input_never_panics token_access_rules_hold
+}
+
+litmus_step() {
+    step "WebDAV compliance: litmus against a server of this code, started here (under a minute)"
+    # A temporary server on the CI datasets (TESTING.md): tenant alpha, account carol (a real dataset, as user add wants).
+    # Its app password is obtained as a user would: the activation link (password chosen there),
+    # sign-in, account page; so this also walks a new account's first steps end to end.
+    ci=${BEASTBOX_CI_ROOT:-/var/tmp/beastbox-ci}
+    cargo build --locked -q
+    bin=${CARGO_TARGET_DIR:-target}/debug/beastbox
+    lt=$(mktemp -d)
+    find "$ci/alpha/carol" -mindepth 1 -delete
+    printf 'listen = "127.0.0.1:18080"\ntrusted_proxies = ["127.0.0.1"]\nstate_dir = "%s"\nlog_level = "warn"\ninsecure_cookies = true\n[[tenant]]\nname = "alpha"\nhosts = ["localhost"]\ndata_root = "%s/alpha"\n' \
+        "$lt" "$ci" > "$lt/b.toml"
+    # `user add` prints an activation link (no password): its path, the host is this local server.
+    link=$("$bin" -c "$lt/b.toml" user add --tenant alpha carol | grep -oE '/activate/[0-9a-f]{64}')
+    [ -n "$link" ] || { echo "no activation link from user add"; exit 1; }
+    "$bin" -c "$lt/b.toml" serve > target/litmus-server.log 2>&1 &
+    srv=$!
+    trap 'kill $srv 2>/dev/null' EXIT
+    web() { curl -sf -c "$lt/jar" -b "$lt/jar" "$@"; }
+    csrf() { web "http://localhost:18080$1" | grep -oE 'name="csrf" value="[0-9a-f]+"' | head -1 | cut -d'"' -f4; }
+    i=0; until web -o /dev/null http://localhost:18080/status.php; do i=$((i + 1)); [ $i -lt 30 ] || { echo "server down"; exit 1; }; sleep 1; done
+    new=litmus-pass-$$-ok
+    web -o /dev/null --data-urlencode "new=$new" --data-urlencode "again=$new" "http://localhost:18080$link"
+    web -o /dev/null --data-urlencode user=carol --data-urlencode "password=$new" http://localhost:18080/login
+    c=$(csrf /web/account)
+    # A new app password asks the password again (`web::Reproof`), as for a person.
+    token=$(web --data-urlencode "csrf=$c" --data-urlencode label=litmus --data-urlencode "password=$new" \
+        http://localhost:18080/web/account/tokens |
+        grep -oE '<code>[0-9a-f]{64}</code>' | grep -oE '[0-9a-f]{64}')
+    [ -n "$token" ] || { echo "no app password for litmus (first sign-in failed, see target/litmus-server.log)"; exit 1; }
+    # No proxy: litmus opens its own connections to the URL's host (expect100), so the host must resolve.
+    litmus -k http://localhost:18080/remote.php/dav/files/carol/ carol "$token" \
+        > target/litmus.txt 2>&1 || true
+    kill $srv; trap - EXIT; rm -rf "$lt"
+    # Expected: everything passes but 3 props tests (no free-form properties: only oc:favorite, by design).
+    got=$(awk '/^<- summary for/ { n = $4; gsub(/[^a-z]/, "", n); printf "%s %s/%s ", n, $9, $6 }' target/litmus.txt)
+    got="$got$(grep -oE '[a-z_]+\.+ FAIL' target/litmus.txt | sed 's/\.* FAIL//' | sort -u | tr '\n' ' ')"
+    want="basic 16/16 copymove 13/13 props 11/14 locks 3/3 http 4/4 propget propmanyns propset "
+    echo "$got"
+    if [ "$got" != "$want" ]; then
+        echo "litmus differs from the expected result: $want"; exit 1
+    fi
+}
+
+if [ "$mode" != "--pr" ]; then
+    step "format"
+    cargo fmt --check
+fi
 step "lint (warnings are errors), with and without fuzzing"
-cargo clippy --all-targets -- -D warnings
-cargo clippy --all-targets --features fuzzing -- -D warnings
-step "licenses, advisories, sources, duplicates"
-cargo deny check
-step "unused dependencies"
-cargo machete
-(cd fuzz && cargo machete)
-step "supply chain: every crate audited by a trusted party or explicitly exempted (supply-chain/)"
-cargo vet --locked
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --features fuzzing -- -D warnings
+if [ "$mode" != "--pr" ]; then
+    step "licenses, advisories, sources, duplicates"
+    cargo deny check
+    step "unused dependencies"
+    cargo machete
+    (cd fuzz && cargo machete)
+    step "supply chain: every crate audited by a trusted party or explicitly exempted (supply-chain/)"
+    cargo vet --locked
+fi
 step "unsafe in the dependencies: only the crates listed in docs/dev/unsafe-crates.txt"
 cargo geiger --output-format Json > target/geiger.json 2> target/geiger.log
 python3 - <<'EOF'
@@ -114,11 +178,13 @@ if grep -q 'test result: FAILED' target/test-output.txt || ! grep -q 'test resul
 fi
 step "every test the report names exists (security rules, models)"
 python3 scripts/bench-report.py check-names
-step "JavaScript rules (optional: skipped without node)"
-if command -v node >/dev/null 2>&1; then
-    node --test 'tests/js/*.test.mjs'
-else
-    echo "node not installed: skipped"
+if [ "$mode" != "--pr" ]; then
+    step "JavaScript rules (optional: skipped without node)"
+    if command -v node >/dev/null 2>&1; then
+        node --test 'tests/js/*.test.mjs'
+    else
+        echo "node not installed: skipped"
+    fi
 fi
 step "fuzz harnesses replay their corpus seeds (a harness that panics on its own input, not in the code)"
 cargo test --features fuzzing --lib -- fuzz_seeds 2>&1 | tee target/fuzz-seeds.txt
@@ -161,17 +227,11 @@ print("\n".join(bad) if bad else f"ok (regions {total:.1f} %, lines {lines:.1f} 
 sys.exit(1 if bad else 0)
 EOF
 
-if [ "$long" = "--long" ]; then
-    step "long property runs (3,000 scenarios each)"
-    PROPTEST_CASES=3000 cargo test --lib -- _the_model alpha_never_touches_beta login_return qr_login \
-        identity_and_etag_follow_the_content restore_never_touches_the_current_tree \
-        restored_name_is_legal_and_keeps_the_extension glob_is_the_recursive_definition the_page_chosen_holds_the_item \
-        copy_names_are_new_and_legal alice_never_touches_bob weakness_is_monotonic must_change_follows_who_set_the_password \
-        second_step_model a_code_is_accepted_once ip_key_is_the_64 constant_time_eq_is_equality \
-        unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
-        accounts_model hiding_removes_exactly_the_hidden type_order_is_total favorite_order_is_total looks_text_holds \
-        move_takes_the_first_free_name other_site_rule notes_sanitizers_never_escape_or_panic \
-        arbitrary_parser_input_never_panics token_access_rules_hold
+if [ "$mode" = "--pr" ]; then
+    proptest_step "${BEASTBOX_PROPTEST_CASES:-500}"
+    litmus_step
+elif [ "$mode" = "--long" ]; then
+    proptest_step 3000
     step "fuzz: http 10 minutes on 3 workers, the others 60 s each"
     # The whole HTTP surface is slow per input (router, SQLite, disk): 10 minutes on 3 workers (TESTING.md); the
     # parsers 60 s each. -jobs/-workers, not -fork (it hangs on FreeBSD); the workers write fuzz-N.log.
@@ -190,47 +250,7 @@ if [ "$long" = "--long" ]; then
         fi
         grep -h '^Done ' "target/fuzz-$t.log" || { echo "fuzz $t: no run"; exit 1; }
     done
-    step "WebDAV compliance: litmus against a server of this code, started here (under a minute)"
-    # A temporary server on the CI datasets (TESTING.md): tenant alpha, account carol (a real dataset, as user add wants).
-    # Its app password is obtained as a user would: the activation link (password chosen there),
-    # sign-in, account page; so this also walks a new account's first steps end to end.
-    ci=${BEASTBOX_CI_ROOT:-/var/tmp/beastbox-ci}
-    cargo build --locked -q
-    bin=${CARGO_TARGET_DIR:-target}/debug/beastbox
-    lt=$(mktemp -d)
-    find "$ci/alpha/carol" -mindepth 1 -delete
-    printf 'listen = "127.0.0.1:18080"\ntrusted_proxies = ["127.0.0.1"]\nstate_dir = "%s"\nlog_level = "warn"\ninsecure_cookies = true\n[[tenant]]\nname = "alpha"\nhosts = ["localhost"]\ndata_root = "%s/alpha"\n' \
-        "$lt" "$ci" > "$lt/b.toml"
-    # `user add` prints an activation link (no password): its path, the host is this local server.
-    link=$("$bin" -c "$lt/b.toml" user add --tenant alpha carol | grep -oE '/activate/[0-9a-f]{64}')
-    [ -n "$link" ] || { echo "no activation link from user add"; exit 1; }
-    "$bin" -c "$lt/b.toml" serve > target/litmus-server.log 2>&1 &
-    srv=$!
-    trap 'kill $srv 2>/dev/null' EXIT
-    web() { curl -sf -c "$lt/jar" -b "$lt/jar" "$@"; }
-    csrf() { web "http://localhost:18080$1" | grep -oE 'name="csrf" value="[0-9a-f]+"' | head -1 | cut -d'"' -f4; }
-    i=0; until web -o /dev/null http://localhost:18080/status.php; do i=$((i + 1)); [ $i -lt 30 ] || { echo "server down"; exit 1; }; sleep 1; done
-    new=litmus-pass-$$-ok
-    web -o /dev/null --data-urlencode "new=$new" --data-urlencode "again=$new" "http://localhost:18080$link"
-    web -o /dev/null --data-urlencode user=carol --data-urlencode "password=$new" http://localhost:18080/login
-    c=$(csrf /web/account)
-    # A new app password asks the password again (`web::Reproof`), as for a person.
-    token=$(web --data-urlencode "csrf=$c" --data-urlencode label=litmus --data-urlencode "password=$new" \
-        http://localhost:18080/web/account/tokens |
-        grep -oE '<code>[0-9a-f]{64}</code>' | grep -oE '[0-9a-f]{64}')
-    [ -n "$token" ] || { echo "no app password for litmus (first sign-in failed, see target/litmus-server.log)"; exit 1; }
-    # No proxy: litmus opens its own connections to the URL's host (expect100), so the host must resolve.
-    litmus -k http://localhost:18080/remote.php/dav/files/carol/ carol "$token" \
-        > target/litmus.txt 2>&1 || true
-    kill $srv; trap - EXIT; rm -rf "$lt"
-    # Expected: everything passes but 3 props tests (no free-form properties: only oc:favorite, by design).
-    got=$(awk '/^<- summary for/ { n = $4; gsub(/[^a-z]/, "", n); printf "%s %s/%s ", n, $9, $6 }' target/litmus.txt)
-    got="$got$(grep -oE '[a-z_]+\.+ FAIL' target/litmus.txt | sed 's/\.* FAIL//' | sort -u | tr '\n' ' ')"
-    want="basic 16/16 copymove 13/13 props 11/14 locks 3/3 http 4/4 propget propmanyns propset "
-    echo "$got"
-    if [ "$got" != "$want" ]; then
-        echo "litmus differs from the expected result: $want"; exit 1
-    fi
+    litmus_step
     mutation_step
 fi
 step "all gates passed"
