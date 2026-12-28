@@ -42,6 +42,13 @@ snapshots = true       # false by default
 ```
 Beastbox never creates, mounts or destroys snapshots: rotation stays in the host's backup scripts. The web UI reads at most 64 snapshots for an existing file or non-root directory. For a file, restoring **as a copy** never overwrites, while **replace current** keeps the file's identity, tags and favorite. A directory can be downloaded as ZIP or restored **as a copy only**, after a size/free-space warning and explicit confirmation; the UI does not calculate a recursive size and never replaces a whole directory. Deleted files/directories stay out of scope (use `.trash/` or `beastbox restore` for those).
 
+A jail that mounts snapshots on demand needs these permissions (tested on the bench with `securelevel = 2`):
+```sh
+enforce_statfs = 1;
+allow.mount;
+allow.mount.zfs;
+zfs.mount_snapshot = 1;
+```
 In a jail without `allow.mount.zfs`, pre-traverse each new snapshot **from the host** after the backup, so the unprivileged daemon can read it:
 ```sh
 S=/mnt/data/beastbox-alpha/alice/.zfs/snapshot/daily-2026-12-28
