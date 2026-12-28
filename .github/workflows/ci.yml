@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
-    types: [opened, edited, synchronize, reopened]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
   issues:
     types: [opened, edited]
   issue_comment:
@@ -14,7 +15,7 @@ on:
     # Weekly advisory check (Monday 06:00 UTC).
     - cron: "0 6 * * 1"
 
-# Strictly read-only: CI can never post comments on PRs or issues.
+# Strictly read-only by default: check jobs can never post comments on PRs or issues.
 permissions:
   contents: read
 
@@ -41,14 +42,12 @@ jobs:
           CHECK_ISSUE_BODY: ${{ github.event.issue.body }}
           CHECK_COMMENT_BODY: ${{ github.event.comment.body }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.sha }}
         run: |
           python3 scripts/check-private.py --self-test
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            python3 scripts/check-private.py --files --env --commits "${PR_BASE}..${PR_HEAD}"
+            python3 scripts/check-private.py --files --env --commits "HEAD^1..HEAD^2"
           elif [ "$EVENT_NAME" = "push" ]; then
             if [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
               python3 scripts/check-private.py --files --commits "${PUSH_BEFORE}..${PUSH_AFTER}"
@@ -169,3 +168,28 @@ jobs:
             echo "| --- | --- |"
             echo "| \`clippy\` + \`cargo test\` + \`fuzz_seeds\` + \`check-names\` | ${{ steps.freebsd.outcome }} |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  pr-review:
+    name: PR Agent review
+    needs: [hygiene, linux-checks, freebsd-tests]
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.sender.type != 'Bot'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Run PR Agent
+        if: env.HAS_KEY == 'true'
+        uses: The-PR-Agent/pr-agent@e34269a5faca6de7c5ef29b0a8eee417ee3019d0 # v0.51.0
+        env:
+          HAS_KEY: ${{ secrets.OPENROUTER_API_KEY != '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI__API_BASE: "https://openrouter.ai/api/v1"
+          CONFIG__MODEL: ${{ vars.PR_AGENT_MODEL || 'openrouter/mistralai/codestral-2508' }}
