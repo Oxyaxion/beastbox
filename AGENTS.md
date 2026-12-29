@@ -1,7 +1,7 @@
 # Working on Beastbox
 
-Rules for anyone (people and coding agents) changing this repository. The owner speaks French: answer in French; code,
-comments, commits and docs stay in English.
+Rules for anyone (people and coding agents) changing this repository. Code, comments, commits, PRs, issues, and docs
+stay in English.
 
 ## Read first
 - `docs/dev/beastbox-plan.md` (the plan; when a request contradicts it, say so and let the owner decide),

@@ -1,5 +1,6 @@
 [config]
 model = "openrouter/mistralai/mistral-5-flash"
+response_language = "en"
 ignore_pr_title = ["^Release "]
 ignore_files = ["Cargo.lock", "fuzz/Cargo.lock", "CHANGELOG.md"]
 
@@ -20,9 +21,10 @@ require_security_review = true
 require_tests_review = true
 require_score_review = false
 extra_instructions = """
+Always write all PR reviews, comments, and suggestions in English.
 Follow AGENTS.md strictly:
 - `unsafe` is only allowed in `src/fs/`.
-- Never allow `unwrap`, `expect`, `panic`, or unchecked indexing in `src/`.
+- Never allow `unwrap`, `expect`, `panic`, or unchecked indexing in production code (allowed inside `#[cfg(test)]` test modules).
 - Check multi-tenant isolation (alpha vs beta), permission checks, and strict CSP (no inline script, style, or handler).
 - Verify boundary, refusal, and cross-tenant tests for security-sensitive changes.
 - Flag any local/private infrastructure references (private hostnames, LAN IPs, real domains).
@@ -31,5 +33,5 @@ Keep comments concise and technical.
 
 [pr_code_suggestions]
 extra_instructions = """
-Keep suggestions minimal, idiomatic Rust 2024, and free of `unwrap`, `expect`, `panic`, or unchecked indexing.
+Always write suggestions in English. Keep suggestions minimal, idiomatic Rust 2024, and free of `unwrap`, `expect`, `panic`, or unchecked indexing in production code.
 """
