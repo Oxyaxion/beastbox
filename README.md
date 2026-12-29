@@ -15,18 +15,26 @@ rules.
 release notes.
 
 ## What it does
-- **Sync with the official clients** — tested for real: desktop client on **Linux** and **Windows**, **Android** app,
-  `rclone`. Two-way sync, large files uploaded in chunks, search, favorites, tags, share links. iOS not tested.
-- **Web interface** — browse, upload, search, trash, share links; server-rendered, framework-free (~105 KB of JS and CSS,
-  ~28 KB compressed).
-- **Restore past versions** — per-tenant opt-in: browse read-only ZFS snapshots in the web interface and restore a past
-  file or folder as a dated copy, replace a file (the current one goes to the trash), or download a folder as a ZIP.
-- **Multi-tenant** — one domain per tenant, several families or associations on the same server.
-- **Optional MCP tools** — authenticated agents can search, read and modify files through `/mcp`, disabled by default per tenant.
+- **Sync with the official Nextcloud clients** — tested for real: desktop client on **Linux** and **Windows**, **Android**
+  app, `rclone`. Two-way sync, large files uploaded in chunks, search, favorites, tags, share links. iOS not tested.
+- **Fast, lightweight web interface** — browse, upload, rename, move, search, manage favorites, tags, trash and share
+  links, and view or edit `.txt` and `.md` files directly in the browser; server-rendered, framework-free (~105 KB of JS
+  and CSS, ~28 KB compressed).
+- **Browse ZFS snapshots & restore versions** — per-tenant opt-in: users can browse read-only ZFS snapshots directly from
+  the web interface to download or restore past versions of a file or folder (as a dated copy, by replacing a file while
+  moving the current one to the trash, or as a folder ZIP). On the backend, administrators can also easily restore one or
+  more files or folders from snapshots or backups.
+- **Multi-tenant, multi-user** — host several isolated domains on the same server, each with its own users, ZFS datasets
+  and quotas.
+- **2FA and OIDC** — built-in TOTP two-factor authentication with recovery codes (optional or required per tenant), and
+  OpenID Connect (OIDC) SSO with per-device app passwords for sync clients.
+- **Optional MCP tools** — authenticated agents can search, read and modify files through `/mcp`, disabled by default per
+  tenant.
 
 ## Strengths
 - **Your files stay files** — one ZFS dataset per user (quota = their space); identity, tags and favorites live in extended
-  attributes, not in a database. Backed up with snapshots and restic.
+  attributes, not in a database. Just back up the datasets with ZFS snapshots, `restic`, or any standard filesystem backup
+  tool.
 - **No silent loss** — atomic writes (tested with a real `kill -9`), every delete goes through the trash, a conflicting
   write is refused rather than overwritten; backup and total loss tested for real.
 - **Security** — tenants isolated on every SQL query and every route, no access outside the dataset (the kernel refuses `..`
@@ -38,7 +46,8 @@ release notes.
   the kernel then refuses it any new path, outgoing connection or process. A flaw in the code stays inside what was
   already open: no other file of the machine, no shell; the identity provider is reached only through a Casper channel
   limited to the configured hosts.
-- **Small and fast** — a single Rust binary with embedded SQLite, nothing alongside (no PHP, no external database, no cache).
+- **Fast, minimal footprint** — a single Rust binary with embedded SQLite, low memory usage and nothing alongside (no PHP,
+  no external database, no cache).
 - **FreeBSD native** — jails, `rc.d`, `pf`, no portability layer; `unsafe` forbidden outside the filesystem module;
   dependencies justified one by one.
 - **Tested paranoidly** — unit, end-to-end, property, fuzz and mutation testing on every release, published in the
