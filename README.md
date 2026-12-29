@@ -5,8 +5,9 @@
 Self-hosted file server for **FreeBSD**, compatible with the official **Nextcloud** clients, with a web interface and share
 links. Built for a family or a small association that wants its files at home, on ZFS, without running a PHP stack.
 
-Security and testing are at the heart of the project, but Beastbox is new and has not been audited by an independent
-security firm.
+Security and testing are at the heart of the project, but Beastbox is still relatively new: it has not been audited by
+an independent security firm, and breaking changes may still occur before 1.0 (check the [release notes](CHANGELOG.md)
+before upgrading).
 
 **[Test report](https://oxyaxion.github.io/beastbox/)** of the latest release: tests, coverage, fuzzing, mutation testing, security
 rules.
