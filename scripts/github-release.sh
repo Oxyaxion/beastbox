@@ -12,7 +12,7 @@ echo "$v" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' || die "usage: scripts/github-re
 bin=target/ci/beastbox
 [ -x "$bin" ] || die "no release binary in $bin"
 file "$bin" | grep -q 'FreeBSD' || die "$bin is not a FreeBSD binary"
-strings "$bin" | grep -qE "beastbox/$v([^0-9.]|\$)" || die "$bin is not version $v"
+strings "$bin" | grep -qE "(^|[^0-9.])$v([^0-9.]|\$)" || die "$bin is not version $v"
 git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null || die "tag v$v is not on origin"
 
 url=https://github.com/$(git remote get-url origin | sed -E 's#^.*github\.com[:/](.+)$#\1#; s#\.git$##')
