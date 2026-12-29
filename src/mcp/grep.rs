@@ -197,6 +197,10 @@ pub(crate) fn scan_paths(root: &Root, paths: &[SafePath], opts: &Options, initia
                 break;
             }
             if let Some(ch) = matcher.find_char_index(line, &mut scratch) {
+                if file_hits >= opts.max_per_file {
+                    truncated = true;
+                    break;
+                }
                 matches.push(json!({
                     "path": p.as_str(),
                     "line": idx + 1,
@@ -205,9 +209,6 @@ pub(crate) fn scan_paths(root: &Root, paths: &[SafePath], opts: &Options, initia
                 file_hits += 1;
                 if matches.len() >= opts.max_matches {
                     truncated = true;
-                    break;
-                }
-                if file_hits >= opts.max_per_file {
                     break;
                 }
             }
@@ -334,5 +335,31 @@ mod tests {
         let out = scan_paths(&root, &[sp("a.txt")], &expired, false);
         assert_eq!(out.scanned_files, 0);
         assert!(out.truncated);
+    }
+
+    #[test]
+    fn per_file_cap_sets_truncated_only_when_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::open_dir(dir.path()).unwrap();
+        root.ensure_layout().unwrap();
+        root.atomic_write(&sp("below.txt"), &mut &b"hit 1\nhit 2\n"[..])
+            .unwrap();
+        root.atomic_write(&sp("exact.txt"), &mut &b"hit 1\nhit 2\nhit 3\n"[..])
+            .unwrap();
+        root.atomic_write(&sp("above.txt"), &mut &b"hit 1\nhit 2\nhit 3\nhit 4\n"[..])
+            .unwrap();
+
+        let opts = Options::new("hit".into(), false, 10, 3);
+        let below = scan_paths(&root, &[sp("below.txt")], &opts, false);
+        assert_eq!(below.matches.len(), 2);
+        assert!(!below.truncated);
+
+        let exact = scan_paths(&root, &[sp("exact.txt")], &opts, false);
+        assert_eq!(exact.matches.len(), 3);
+        assert!(!exact.truncated);
+
+        let above = scan_paths(&root, &[sp("above.txt")], &opts, false);
+        assert_eq!(above.matches.len(), 3);
+        assert!(above.truncated);
     }
 }

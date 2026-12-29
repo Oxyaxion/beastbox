@@ -1,4 +1,4 @@
-//! Read-only file versions in ZFS snapshots, and atomic restore into the live tree.
+//! Read-only file versions in ZFS snapshots, and restore into the live tree.
 
 use super::dir::kind_at;
 use super::{AtomicWriter, FileId, Meta, Refused, Root, SafePath, cstr, is_refused, openat, read_dir_names};
@@ -103,9 +103,10 @@ fn version_size(m: &Meta) -> u64 {
 
 /// What makes two versions of the same item identical. A folder's mtime only follows its direct children, while the
 /// server renews its ETag up to the root on every write (§6): without the ETag a change deeper down is invisible
-/// (`dir_etag` is only ever set on folders).
-fn dedup_key(m: &Meta) -> (u64, SystemTime, Option<[u8; 16]>) {
-    (version_size(m), mtime(m), m.dir_etag)
+/// (`dir_etag` is only ever set on folders). For regular files, the recorded SHA-1 xattr distinguishes two server
+/// writes of the same size that carry the same client-announced `X-OC-Mtime`, at zero extra I/O cost.
+fn dedup_key(m: &Meta) -> (u64, SystemTime, Option<[u8; 16]>, Option<String>) {
+    (version_size(m), mtime(m), m.dir_etag, m.sha1.clone())
 }
 
 fn path_exists(root: &Root, path: &SafePath) -> io::Result<bool> {
@@ -850,5 +851,33 @@ mod tests {
         root.atomic_write(&restored, &mut &b"other2"[..]).unwrap();
         let again = root.trash_restore(&slot(&restored_name)).unwrap();
         assert_eq!(again.as_str(), format!("doc ({label}) (restored 2).txt"));
+    }
+
+    #[test]
+    fn list_keeps_a_file_whose_recorded_sha1_changed() {
+        let (d, root) = setup();
+        let path = sp("doc.txt");
+        let write_with_mtime = |target_root: &Root, data: &[u8]| {
+            let mut w = target_root.writer(&path).unwrap();
+            w.write(data).unwrap();
+            w.commit(Some(400), None, |_| true).unwrap();
+        };
+        write_with_mtime(&root, b"live-1");
+        let snap1_dir = d.path().join(".zfs/snapshot/daily-1");
+        let snap2_dir = d.path().join(".zfs/snapshot/daily-2");
+        std::fs::create_dir_all(&snap1_dir).unwrap();
+        std::fs::create_dir_all(&snap2_dir).unwrap();
+        let s1 = Root::open_dir(&snap1_dir).unwrap();
+        s1.ensure_layout().unwrap();
+        write_with_mtime(&s1, b"old--1");
+        let s2 = Root::open_dir(&snap2_dir).unwrap();
+        s2.ensure_layout().unwrap();
+        write_with_mtime(&s2, b"live-1");
+
+        let current = root.meta(Some(&path)).unwrap();
+        assert!(current.sha1.is_some());
+        let versions = root.list_versions(&path, &current).unwrap();
+        let names: Vec<&str> = versions.iter().map(|v| v.snapshot.as_str()).collect();
+        assert_eq!(names, ["daily-1"]);
     }
 }

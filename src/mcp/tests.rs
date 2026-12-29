@@ -3053,6 +3053,7 @@ async fn files_grep_content_bounds_and_scopes() {
         .await,
     );
     assert_eq!(per_file["matches"].as_array().unwrap().len(), 2);
+    assert_eq!(per_file["truncated"], true);
     let capped = succeeded(
         &tool(
             &e,
