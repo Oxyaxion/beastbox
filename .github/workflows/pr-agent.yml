@@ -29,4 +29,4 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENAI_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENAI__API_BASE: "https://openrouter.ai/api/v1"
-          CONFIG__MODEL: ${{ vars.PR_AGENT_MODEL || 'openrouter/mistralai/codestral-2508' }}
+          CONFIG__MODEL: ${{ vars.PR_AGENT_MODEL || 'openrouter/mistralai/mistral-5-flash' }}

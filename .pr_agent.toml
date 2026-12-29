@@ -1,5 +1,5 @@
 [config]
-model = "openrouter/mistralai/codestral-2508"
+model = "openrouter/mistralai/mistral-5-flash"
 ignore_pr_title = ["^Release "]
 ignore_files = ["Cargo.lock", "fuzz/Cargo.lock", "CHANGELOG.md"]
 
