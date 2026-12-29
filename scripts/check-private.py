@@ -41,7 +41,8 @@ def check_files(pat: re.Pattern[str]) -> list[str]:
             continue
         for lineno, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
             if pat.search(line):
-                hits.append(f"{path}:{lineno}: contains a private term")
+                safe_path = pat.sub("[redacted]", str(path))
+                hits.append(f"{safe_path}:{lineno}: contains a private term")
     return hits
 
 
