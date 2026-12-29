@@ -215,6 +215,8 @@ pub const ROUTES: &[(&str, &str)] = &[
     ("GET", "/web/tree/"),
     ("GET", "/web/tree/x/"),
     ("GET", "/web/view/x"),
+    ("GET", "/web/version/daily-1/x"),
+    ("POST", "/web/version/restore"),
     ("GET", "/web/edit/x"),
     ("POST", "/web/edit/x"),
     ("GET", "/web/raw/x"),
@@ -663,6 +665,7 @@ pub mod fuzz {
                     [1; 32],
                     [11; 32],
                     None,
+                    false,
                 ),
                 (
                     "beta".into(),
@@ -671,6 +674,7 @@ pub mod fuzz {
                     [2; 32],
                     [12; 32],
                     None,
+                    false,
                 ),
             ])
             .unwrap();
@@ -934,7 +938,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::auth::tests::db_with_users;
     use crate::fs::SafePath;
-    use crate::tenant::tests::two_tenants;
+    use crate::tenant::tests::{two_tenants, two_tenants_with_snapshots};
     use axum::body::Body;
     use base64ct::Encoding;
     use tower::ServiceExt;
@@ -952,7 +956,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn env_with(settings: Settings) -> Env {
-        let (reg, a, b) = two_tenants();
+        env_from(two_tenants(), settings)
+    }
+
+    pub(crate) fn env_with_snapshots(settings: Settings) -> Env {
+        env_from(two_tenants_with_snapshots(true, true), settings)
+    }
+
+    fn env_from((reg, a, b): (Registry, tempfile::TempDir, tempfile::TempDir), settings: Settings) -> Env {
         for d in [a.path(), b.path()] {
             std::fs::create_dir(d.join("alice")).unwrap();
             crate::fs::Root::open_dir(&d.join("alice"))

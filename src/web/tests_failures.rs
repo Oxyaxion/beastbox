@@ -6,7 +6,7 @@ use crate::auth::tests::{code_at, enable_totp};
 use crate::auth::totp;
 use crate::fs::{Root, SafePath};
 use crate::http::Settings;
-use crate::http::tests::{A, Env, basic, call, env, env_with, send, status, token};
+use crate::http::tests::{A, Env, basic, call, env, env_with, env_with_snapshots, send, status, token};
 use crate::tenant::TenantCtx;
 use axum::http::{HeaderMap, StatusCode};
 use std::os::unix::fs::PermissionsExt;
@@ -320,7 +320,7 @@ async fn no_password_worker() {
 /// no write gets through.
 #[tokio::test]
 async fn unreadable_home() {
-    let e = env();
+    let e = env_with_snapshots(Settings::default());
     file(&e, "a.txt");
     let (cookie, csrf) = login(&e, A, "pw-alice").await;
     let link = make_share(&e, &cookie, &csrf, "a.txt", "&perms=read").await;
@@ -340,6 +340,7 @@ async fn unreadable_home() {
         "/web/view/a.txt",
         "/web/edit/a.txt",
         "/web/raw/a.txt",
+        "/web/version/daily-1/a.txt",
         "/web/zip/",
         "/web/tree/",
         "/web/search?q=a",
@@ -355,6 +356,7 @@ async fn unreadable_home() {
     for (p, rest) in [
         ("/web/tags", "&path=a.txt&op=add&tag=x"),
         ("/web/favorite", "&path=a.txt&on=1"),
+        ("/web/version/restore", "&snapshot=daily-1&path=a.txt&mode=copy"),
         ("/web/trash/restore", "&slot=x"),
         ("/web/trash/purge", "&slot=x&confirm=1"),
         ("/web/trash/empty", "&confirm=1"),

@@ -20,6 +20,8 @@ pub(super) const XATTR_CKSUM_SHA1: &CStr = c"beastbox.cksum.sha1";
 pub(super) const XATTR_TRASH_PATH: &CStr = c"beastbox.trash.path";
 pub(super) const XATTR_TRASH_TIME: &CStr = c"beastbox.trash.time";
 pub(super) const XATTR_TRASH_BY: &CStr = c"beastbox.trash.by";
+/// Author recorded when a restore sends an item to the trash (shown as a clear mention in the web trash).
+pub const TRASH_BY_RESTORE: &str = "beastbox restore";
 const XATTR_UPLOAD_SCOPE: &CStr = c"beastbox.scope";
 
 /// Business errors carried in an `io::Error` (kind `Other`): the HTTP layer recognizes them with [`is`].
@@ -318,13 +320,19 @@ impl Root {
     /// Deletes to the trash (§6): atomic `rename` into `.trash/<id>/<name>`, with the original path, date and
     /// author in the xattrs of the deletion folder. Identity and tags follow the item.
     pub fn trash(&self, path: &SafePath, by: &str) -> io::Result<()> {
+        self.trash_to_slot(path, by).map(drop)
+    }
+
+    /// [`Root::trash`], returning the new trash slot (used to roll back or adjust a replaced file).
+    pub(super) fn trash_to_slot(&self, path: &SafePath, by: &str) -> io::Result<String> {
         let (parent, name) = path.split_parent();
         let parent = match parent {
             Some(p) => self.open_subdir(&p)?,
             None => self.try_clone()?,
         };
         let trash = self.open_dir_raw(&cstr(TRASH_DIR)?)?;
-        let slot = cstr(&FileId::random()?.to_string())?;
+        let slot_id = FileId::random()?.to_string();
+        let slot = cstr(&slot_id)?;
         // SAFETY: valid borrowed descriptor, NUL-terminated C string.
         cvt(unsafe { libc::mkdirat(trash.fd.as_raw_fd(), slot.as_ptr(), 0o700) })?;
         let r = (|| {
@@ -340,11 +348,12 @@ impl Root {
             fsync(d.fd.as_fd())?;
             fsync(parent.fd.as_fd())
         })();
-        if r.is_err() {
+        if let Err(e) = r {
             // SAFETY: valid borrowed descriptor, NUL-terminated C string; rmdir of an empty folder (or harmless failure).
             unsafe { libc::unlinkat(trash.fd.as_raw_fd(), slot.as_ptr(), libc::AT_REMOVEDIR) };
+            return Err(e);
         }
-        r
+        Ok(slot_id)
     }
 
     /// Moves or renames (atomic `rename`, identity kept). Existing destination: refused if
@@ -570,7 +579,7 @@ impl Root {
         let mut rep = CopyReport::default();
         if let Err(e) = self.copy_tree(src, path, m.is_dir, to, &mut rep) {
             if rep.files + rep.dirs > 0
-                && let Err(t) = self.trash(to, "beastbox restore")
+                && let Err(t) = self.trash(to, TRASH_BY_RESTORE)
             {
                 return Err(io::Error::other(format!(
                     "{e}; partial copy left at {}: {t}",

@@ -173,15 +173,17 @@ async fn create(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
     let u = d.u.clone();
     let r = blocking(move || {
         let up = u.root()?.uploads()?;
-        match up.expire_uploads(UPLOAD_MAX_AGE) {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(
-                tenant = u.tenant().name(),
-                user = u.user(),
-                n,
-                "abandoned uploads removed"
-            ),
-            Err(e) => tracing::warn!("upload purge: {e}"),
+        if !u.is_scoped() {
+            match up.expire_uploads(UPLOAD_MAX_AGE) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(
+                    tenant = u.tenant().name(),
+                    user = u.user(),
+                    n,
+                    "abandoned uploads removed"
+                ),
+                Err(e) => tracing::warn!("upload purge: {e}"),
+            }
         }
         up.create_upload(&id, u.scope_key().as_deref())
     })

@@ -20,6 +20,7 @@
   <a class="bouton" href="{{ download }}"><span class="ico ico-download"></span> {{ lang.t("Download (ZIP)") }}</a>
   {% else %}<a class="bouton principal" href="{{ download }}"><span class="ico ico-download"></span> {{ lang.t("Download") }}</a>{% endif %}
   {% if !edit.is_empty() %}<a class="bouton" href="{{ edit }}"><span class="ico ico-edit"></span> {{ lang.t("Edit") }}</a>{% endif %}
+  {% if snapshots_enabled %}<button type="button" popovertarget="fiche-versions">{{ lang.t("Versions") }}{% if !versions.is_empty() %} ({{ versions.len() }}){% endif %}</button>{% endif %}
   <form method="post" action="/web/favorite" class="enligne">
     <input type="hidden" name="csrf" value="{{ nav.csrf }}"><input type="hidden" name="path" value="{{ path }}">
     <input type="hidden" name="on" value="{% if favorite %}0{% else %}1{% endif %}">
@@ -38,6 +39,41 @@
 {% if let Some(u) = audio %}<audio controls src="{{ u }}"></audio>{% endif %}
 {% if let Some(u) = video %}<video class="apercu" controls src="{{ u }}"></video>{% endif %}
 </div>
+
+{% if snapshots_enabled %}
+<div id="fiche-versions" popover class="fenetre fenetre-large fenetre-versions" aria-labelledby="t-versions">
+  <h2 id="t-versions">{{ lang.t("Versions") }}</h2>
+  <p class="note">{{ lang.t("Choose an earlier version to download or restore.") }}</p>
+  {% if is_dir %}<p class="avertissement"><span class="ico ico-warn" aria-hidden="true"></span><span>{{ lang.t("Directory restores can be large: the copy may take time and needs enough free space.") }}</span></p>{% endif %}
+  {% if versions.is_empty() %}<p class="vide-court">{{ lang.t("No earlier version available.") }}</p>{% else %}
+  <form method="post" action="/web/version/restore" class="version-form">
+    <input type="hidden" name="csrf" value="{{ nav.csrf }}"><input type="hidden" name="path" value="{{ path }}">
+    <ul class="versions">
+    {% for v in versions %}
+      <li class="version">
+        <label class="version-choix">
+          <input type="radio" name="snapshot" value="{{ v.snapshot }}" required>
+          <span class="version-date"><time>{{ v.date }}</time></span>
+          <span class="version-taille">{% if is_dir %}{{ lang.t("Folder") }}{% else %}{{ v.size }}{% endif %}</span>
+        </label>
+        <a class="bouton version-telecharger" href="{{ v.download }}"><span class="ico ico-download" aria-hidden="true"></span> {% if is_dir %}{{ lang.t("Download (ZIP)") }}{% else %}{{ lang.t("Download") }}{% endif %}</a>
+      </li>
+    {% endfor %}
+    </ul>
+    {% if is_dir %}
+    <label class="option version-confirm"><input type="checkbox" name="confirm" value="1" required><span>{{ lang.t("I understand the copy may be large and needs enough free space.") }}</span></label>
+    {% else %}
+    <p class="version-aide">{{ lang.t("Restore as copy adds a new file next to the current one; replace moves the current file to the trash.") }}</p>
+    {% endif %}
+    <div class="version-actions">
+      <button type="submit" name="mode" value="copy">{{ lang.t("Restore as copy") }}</button>
+      {% if !is_dir %}<button type="submit" name="mode" value="replace" class="danger">{{ lang.t("Replace current file") }}</button>{% endif %}
+    </div>
+  </form>
+  {% endif %}
+  <p class="choix"><button type="button" popovertarget="fiche-versions" popovertargetaction="hide">{{ lang.t("Close") }}</button></p>
+</div>
+{% endif %}
 
 <div id="fiche-tags" popover class="fenetre" aria-labelledby="t-tags">
   <h2 id="t-tags">{{ lang.t("Tags") }}</h2>

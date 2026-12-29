@@ -510,6 +510,22 @@ html.avecjs .dock .danger { color: var(--dock-alerte); }
 .fenetre:has(input[data-ici]:checked) .dupliquer-ici { display: inline-flex; }
 .fenetre:has(input[data-ici]:checked) .copier-ici, .fenetre:has(input[data-ici]:checked) .deplacer-ici { display: none; }
 .fenetre .arbre { flex: 1; overflow: auto; margin: .5rem 0; padding: .4rem; border: 1px solid var(--bord); border-radius: var(--rayon); min-height: 10rem; }
+/* Version history: compact scrollable list, the latest first; actions stay at the bottom. */
+.fenetre.fenetre-versions:popover-open { overflow: hidden; }
+.version-form { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
+.versions { list-style: none; margin: 0 0 .75rem; padding: 0; overflow: auto; min-height: 0; border: 1px solid var(--bord);
+  border-radius: var(--rayon); background: var(--fond); }
+.version { display: flex; align-items: center; gap: .5rem; padding: .25rem .5rem .25rem .45rem; border-top: 1px solid var(--bord); }
+.version:first-child { border-top: 0; }
+.version:has(input:checked) { background: var(--accent-fond); }
+.version-choix { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .55rem; flex: 1; min-width: 0;
+  padding: .35rem .25rem; cursor: pointer; border-radius: var(--rayon); }
+.version-date { font-weight: 550; font-variant-numeric: tabular-nums; }
+.version-taille { color: var(--doux); font-size: .88em; white-space: nowrap; }
+.version-telecharger { flex: none; }
+.version-aide { margin: 0 0 .65rem; color: var(--doux); font-size: .9em; }
+.version-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-bottom: .5rem; }
+.version-confirm { margin-bottom: .5rem; }
 
 /* Preview panel */
 .panneau { position: fixed; top: 0; right: 0; bottom: 0; width: min(max(40rem, 40vw), 100%); z-index: 20; background: var(--surface);

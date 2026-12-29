@@ -268,6 +268,27 @@ const FR: &[(&str, &str)] = &[
     ("Details of", "Détails de"),
     ("Details, tags and sharing", "Détails, tags et partage"),
     ("Download", "Télécharger"),
+    (
+        "Choose an earlier version to download or restore.",
+        "Choisissez une version antérieure à télécharger ou à restaurer.",
+    ),
+    (
+        "Directory restores can be large: the copy may take time and needs enough free space.",
+        "La restauration d'un répertoire peut être volumineuse : la copie peut être longue et nécessiter beaucoup d'espace libre.",
+    ),
+    (
+        "I understand the copy may be large and needs enough free space.",
+        "Je comprends : la copie peut être volumineuse et nécessite assez d'espace libre.",
+    ),
+    (
+        "Restore as copy adds a new file next to the current one; replace moves the current file to the trash.",
+        "Restaurer en copie ajoute un nouveau fichier à côté de l'actuel ; remplacer envoie le fichier actuel à la corbeille.",
+    ),
+    ("No earlier version available.", "Aucune version antérieure disponible."),
+    ("Restore as copy", "Restaurer en copie"),
+    ("Replace current file", "Remplacer le fichier actuel"),
+    ("Deleted by restoration", "Supprimée par restauration"),
+    ("Versions", "Versions"),
     ("Download all", "Tout télécharger"),
     ("Download all (ZIP)", "Tout télécharger (ZIP)"),
     (

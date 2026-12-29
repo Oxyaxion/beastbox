@@ -69,14 +69,24 @@ always `-timeout=10` (the default of 20 minutes per input hides a hang).
 
 | When | What | Time |
 |---|---|---|
-| Every commit | `scripts/check.sh`: format, lint, `cargo deny` (licenses, advisories, sources, no new duplicate), `cargo machete` (unused dependencies), `cargo vet --locked` (supply chain), `cargo geiger` (crates using `unsafe` ⊆ `unsafe-crates.txt`), every test (32 to 48 property scenarios per model), coverage floors | 3–5 min |
-| Every release | `scripts/vm.sh ci --long` in the throwaway VM (nothing is compiled or measured on the bench host, it hosts the bench): + long property runs (27 proptests × 3,000 cases), fuzz (`http` 10 min on 3 workers, the other 10 targets 60 s each), `litmus` against a server of the code started inside the VM, mutation testing of the **core** changed since the last tag (not page rendering: `web/mod.rs`, `web/render.rs`, held by end to end tests and the audit; `web/guard.rs` IS mutated), and the release binary the bench then runs | a few hours |
+| Draft PR / push | GitHub CI (`hygiene` + `linux-checks`): private-term check, `cargo fmt --check`, `node --test`, `cargo deny check`, `cargo vet --locked`, `cargo machete` (also weekly `schedule` for advisories) | ~20 s |
+| Ready PR / `main` | GitHub CI (`freebsd-tests` via `scripts/check.sh --pr`): FreeBSD 15 VM running `clippy` (normal + `fuzzing`), `cargo geiger`, `cargo test` (including CLI on ZFS), `check-names`, `fuzz_seeds`, `cargo llvm-cov` coverage floors, extended `proptest` (500 cases), and `litmus` WebDAV compliance; followed by `PR Agent` review once all checks pass | ~10–12 min |
+| Local quick check | `scripts/vm.sh ci` (`scripts/check.sh`): all quick gates + coverage floors in the local throwaway VM | 3–5 min |
+| Every release | `scripts/release.sh X.Y.Z` → `scripts/vm.sh ci --long` in the throwaway VM (nothing is compiled or measured on the bench host, it hosts the bench): + long property runs (27 proptests × 3,000 cases), fuzz (`http` 10 min on 3 workers, the other 10 targets 60 s each), `litmus` against a server of the code started inside the VM, mutation testing of the **core** changed since the last tag (not page rendering: `web/mod.rs`, `web/render.rs`, held by end to end tests and the audit; `web/guard.rs` IS mutated), and the release binary the bench then runs | a few hours |
 | Now and then, overnight | long fuzz of every target, mutation testing of whole modules; then `scripts/bench-report.py record-…` | idle machine |
 
 The test report is versioned: at each tag, after `scripts/vm.sh ci --long` (results and run records copied back from the VM):
 `bench-report.py report --reuse`, `bench-report.py snapshot` (→ `docs/bench/vX.Y.Z.json`, committed with the release),
 `bench-report.py site` (one page per version, `index.html` = the latest), and when the owner asks for it,
 `scripts/report-pages.sh` → https://oxyaxion.github.io/beastbox/ (the `pages` branch, one commit, pushed by force). Weights of the "not tested yet" items (`[Before production]`, `[Important]`, `[Minor]`) are the owner's.
+
+## GitHub CI (`.github/workflows/`)
+
+- `ci.yml` runs read-only check jobs (`permissions: contents: read`) and writes results to `$GITHUB_STEP_SUMMARY` (never PR comments):
+  - **Draft PRs**: only `hygiene` (`scripts/check-private.py` against `secrets.PRIVATE_TERMS`) and `linux-checks` (`fmt`, JS tests, `deny`, `vet`, `machete`).
+  - **Ready for review PRs** (and pushes to `main`): adds `freebsd-tests` (`vmactions/freebsd-vm`, FreeBSD 15 + ZFS pool + `scripts/check.sh --pr`) so coverage floors, `geiger`, extended `proptest`, and `litmus` are already proven before merge.
+  - **`pr-review`** (`The-PR-Agent/pr-agent` with `.pr_agent.toml`): runs only after all check jobs pass on a non-draft internal PR (`auto_describe = false`, review + suggestions only).
+- `pr-agent.yml` handles manual `/review` and `/improve` comments by repo maintainers.
 
 ## Local CI: a throwaway FreeBSD VM (`scripts/vm.sh`)
 

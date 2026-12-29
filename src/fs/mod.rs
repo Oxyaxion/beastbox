@@ -9,6 +9,7 @@ mod casper;
 mod dir;
 mod manifest;
 mod safepath;
+mod snapshots;
 mod trash;
 mod write;
 
@@ -36,8 +37,8 @@ pub(crate) fn forked_elsewhere(test_name: &str) -> bool {
 
 pub use dir::{DirReader, Meta, RescanReport, Space, VERIFY_MAX, VerifyReport, load_or_create_key};
 pub use write::{
-    AtomicWriter, CopyReport, Journal, MAX_CHUNKS, MAX_TAG_LEN, MAX_TAGS, Pending, Refused, Written, is as is_refused,
-    normalize_tag, recorded_sha1,
+    AtomicWriter, CopyReport, Journal, MAX_CHUNKS, MAX_TAG_LEN, MAX_TAGS, Pending, Refused, TRASH_BY_RESTORE, Written,
+    is as is_refused, normalize_tag, recorded_sha1,
 };
 
 #[cfg(feature = "fuzzing")]
@@ -46,6 +47,7 @@ pub use manifest::fuzz as fuzz_manifest;
 pub(crate) use manifest::tests::copy_without_xattrs;
 pub use manifest::{MANIFEST, ManifestApplied, ManifestReport, RESCAN_READERS};
 pub use safepath::SafePath;
+pub use snapshots::{SNAPSHOT_MAX, SnapshotVersion, valid_snapshot_name};
 pub use trash::{TRASH_LIST_MAX, Trashed};
 #[cfg(feature = "fuzzing")]
 pub use write::fuzz_restore;
@@ -67,7 +69,7 @@ pub const UPLOADS_DIR: &str = ".beastbox-uploads";
 /// Reserved folders, created by `ensure_layout`.
 const RESERVED_DIRS: [&str; 3] = [TMP_DIR, TRASH_DIR, UPLOADS_DIR];
 /// Reserved names at a user's root: refused by `SafePath`, hidden from listings (clients, index, verify).
-pub const RESERVED: [&str; 4] = [TMP_DIR, TRASH_DIR, UPLOADS_DIR, manifest::MANIFEST];
+pub const RESERVED: [&str; 5] = [TMP_DIR, TRASH_DIR, UPLOADS_DIR, manifest::MANIFEST, ".zfs"];
 
 const XATTR_ID: &CStr = c"beastbox.id";
 /// Prefix of checksum xattrs: never copied over on replacement, they are recomputed (§6).
@@ -231,6 +233,12 @@ fn xattr_set(fd: BorrowedFd<'_>, name: &CStr, val: &[u8]) -> io::Result<()> {
 fn xattr_del(fd: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
     // SAFETY: valid borrowed descriptor, NUL-terminated C string.
     cvt(unsafe { libc::extattr_delete_fd(fd.as_raw_fd(), libc::EXTATTR_NAMESPACE_USER, name.as_ptr()) }).map(drop)
+}
+
+/// Tests elsewhere in the crate: gives a folder the given ETag, as `renew_etags` would on a real write.
+#[cfg(test)]
+pub(crate) fn set_dir_etag(path: &std::path::Path, etag: [u8; 16]) -> io::Result<()> {
+    xattr_set(std::fs::File::open(path)?.as_fd(), dir::XATTR_ETAG, &etag)
 }
 
 /// Tests elsewhere in the crate: every user xattr of a file or folder, by path, sorted (a fingerprint of a tree).
@@ -588,6 +596,27 @@ impl Root {
 pub fn enter_capability_mode() -> io::Result<()> {
     // SAFETY: cap_enter takes no argument and only changes the mode of the process.
     cvt(unsafe { libc::cap_enter() }).map(drop)
+}
+
+/// Local date and time for restored copy names: `YYYY-MM-DD HH-MM` (no colon: Windows and sync clients refuse it).
+pub fn date_stamp(ts: i64) -> String {
+    let t: libc::time_t = ts;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: valid pointer to a buffer of the right size; localtime_r is reentrant.
+    let r = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+    if r.is_null() {
+        return "1970-01-01 00-00".to_owned();
+    }
+    // SAFETY: localtime_r succeeded and filled `tm`.
+    let tm = unsafe { tm.assume_init() };
+    format!(
+        "{:04}-{:02}-{:02} {:02}-{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    )
 }
 
 /// Offset of the server's local time from UTC at instant `ts`, in seconds (DST included); 0 if unknown.

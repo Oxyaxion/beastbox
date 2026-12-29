@@ -3,8 +3,9 @@
 
 use crate::auth;
 use crate::fs::SafePath;
-use crate::http::tests::{A, Env, basic, call, env, send, status, token};
+use crate::http::tests::{A, Env, basic, call, env, env_with_snapshots, send, status, token};
 use axum::http::{HeaderMap, StatusCode};
+use std::io::Read;
 
 const B: (&str, &str) = ("host", "x.beta.example");
 
@@ -32,8 +33,66 @@ pub(super) async fn login(e: &Env, host: (&'static str, &'static str), pw: &str)
     (pair, auth::csrf_token(&t, &secret))
 }
 
-fn disk(e: &Env) -> std::path::PathBuf {
+pub(super) fn disk(e: &Env) -> std::path::PathBuf {
     e.a_root.path().join("alice")
+}
+
+fn stamp(path: &std::path::Path, mtime: u64) {
+    std::fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime))
+        .unwrap();
+}
+
+pub(super) fn put_snapshot(root: &std::path::Path, snapshot: &str, rel: &str, data: &[u8], mtime: u64) {
+    let path = root.join(".zfs/snapshot").join(snapshot).join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, data).unwrap();
+    stamp(&path, mtime);
+}
+
+pub(super) async fn snapshot_env(settings: crate::http::Settings) -> (Env, String, String) {
+    let e = env_with_snapshots(settings);
+    let tenant = e.state.registry.by_name("alpha").unwrap();
+    let root = tenant
+        .data_root()
+        .open_subdir(&SafePath::new("alice").unwrap())
+        .unwrap();
+    let path = SafePath::new("doc.txt").unwrap();
+    root.atomic_write(&path, &mut &b"current"[..]).unwrap();
+    root.set_tags(Some(&path), &["urgent".into()]).unwrap();
+    root.set_favorite(Some(&path), true).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(disk(&e).join("doc.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_798_459_200))
+        .unwrap();
+    put_snapshot(&disk(&e), "daily-1", "doc.txt", b"old", 1_798_372_800);
+    put_snapshot(&disk(&e), "daily-2", "doc.txt", b"old", 1_798_372_800);
+    put_snapshot(&disk(&e), "daily-3", "doc.txt", b"current", 1_798_459_200);
+    root.mkdir(&SafePath::new("Docs").unwrap()).unwrap();
+    root.atomic_write(&SafePath::new("Docs/current.txt").unwrap(), &mut &b"current"[..])
+        .unwrap();
+    stamp(&disk(&e).join("Docs"), 1_798_459_200);
+    for snapshot in ["daily-1", "daily-2"] {
+        put_snapshot(&disk(&e), snapshot, "Docs/old.txt", b"old", 1_798_372_800);
+        stamp(
+            &disk(&e).join(".zfs/snapshot").join(snapshot).join("Docs"),
+            1_798_372_800,
+        );
+    }
+    put_snapshot(&disk(&e), "daily-3", "Docs/current.txt", b"current", 1_798_459_200);
+    stamp(&disk(&e).join(".zfs/snapshot/daily-3/Docs"), 1_798_459_200);
+    // Real ZFS: a folder that did not change keeps the ETag the server gave it, at every snapshot.
+    let docs_etag = root
+        .meta(Some(&SafePath::new("Docs").unwrap()))
+        .unwrap()
+        .dir_etag
+        .unwrap();
+    crate::fs::set_dir_etag(&disk(&e).join(".zfs/snapshot/daily-3/Docs"), docs_etag).unwrap();
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    (e, cookie, csrf)
 }
 
 /// §0.3: separated surfaces. No session: pages → login, browser WebDAV → 401. Session and app
@@ -1847,6 +1906,7 @@ proptest::proptest! {
     /// Hidden files left out: exactly the full listing without the names starting with `.`, same order and counts.
     #[test]
     fn hiding_removes_exactly_the_hidden(names in proptest::collection::btree_set("\\.?[a-z]{1,4}", 0..20)) {
+        let names: Vec<_> = names.into_iter().filter(|n| SafePath::new(n).is_ok()).collect();
         let dir = tempfile::tempdir().unwrap();
         let root = crate::fs::Root::open_dir(dir.path()).unwrap();
         root.ensure_layout().unwrap();
@@ -3222,6 +3282,10 @@ async fn trash_restore_from_web() {
         page.contains("contrat.pdf") && page.contains("<a href=\"/web/files/Docs/\" title=\"Docs\">Docs</a>"),
         "{page}"
     );
+    assert!(
+        !page.contains("Deleted by restoration"),
+        "a normal delete carries no restoration mention"
+    );
     let slot = |page: &str, name: &str| -> String {
         let i = page.find(&format!(">{name}<")).unwrap();
         let rest = &page[i..];
@@ -4463,6 +4527,7 @@ async fn renewed_link_key_ends_old_links() {
         [1; 32],
         [99; 32],
         None,
+        false,
     )])
     .unwrap();
     let add = |share_id: &str, token: &str| {
@@ -6006,4 +6071,316 @@ async fn account_restricted_app_keys_form_and_display() {
         assert!(page.contains(needle), "{needle} not in {page}");
     }
     assert_eq!(e.state.db.token_list(&t, "alice").unwrap().len(), count_before);
+}
+
+#[tokio::test]
+async fn snapshot_versions_disabled() {
+    let e = env();
+    std::fs::write(disk(&e).join("doc.txt"), b"current").unwrap();
+    put_snapshot(&disk(&e), "daily-1", "doc.txt", b"old", 100);
+    let (cookie, csrf) = login(&e, A, "pw-alice").await;
+    let c = [A, ("cookie", cookie.as_str())];
+    let (s, _, body) = call(&e.app, "GET", "/web/view/doc.txt", &c, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(!body.contains("fiche-versions"));
+    assert_eq!(
+        status(&e.app, "GET", "/web/version/daily-1/doc.txt", &c).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &e.app,
+            "POST",
+            "/web/version/restore",
+            &c,
+            &format!("csrf={csrf}&snapshot=daily-1&path=doc.txt&mode=copy"),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn snapshot_versions_list_download_and_access_control() {
+    let (e, cookie, _csrf) = snapshot_env(crate::http::Settings::default()).await;
+    let c = [A, ("cookie", cookie.as_str())];
+    let (s, _, body) = call(&e.app, "GET", "/web/view/doc.txt", &c, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("id=\"fiche-versions\""), "{body}");
+    assert!(body.contains("daily-2"), "{body}");
+    assert!(!body.contains("value=\"daily-1\""), "duplicate not removed: {body}");
+    assert!(!body.contains("value=\"daily-3\""), "current version listed: {body}");
+
+    let (s, h, body) = call(&e.app, "GET", "/web/version/daily-1/doc.txt", &c, "").await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, "old"));
+    assert!(h["content-disposition"].to_str().unwrap().starts_with("attachment"));
+    assert_eq!(h["x-content-type-options"], "nosniff");
+    assert_eq!(h["content-security-policy"], "sandbox");
+    for path in [
+        "/web/version/%2e%2e/doc.txt".to_owned(),
+        "/web/version/.hidden/doc.txt".to_owned(),
+        "/web/version/bad%2Fname/doc.txt".to_owned(),
+        format!("/web/version/{}/doc.txt", "a".repeat(129)),
+    ] {
+        let s = status(&e.app, "GET", &path, &c).await;
+        assert!(
+            s == StatusCode::BAD_REQUEST || s == StatusCode::NOT_FOUND,
+            "{path}: {s}"
+        );
+    }
+    assert_eq!(
+        status(&e.app, "GET", "/web/version/missing/doc.txt", &c).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        status(&e.app, "GET", "/web/version/daily-1/doc.txt", &[A]).await,
+        StatusCode::SEE_OTHER
+    );
+    let app_token = token(&e, "alpha");
+    for authorization in [basic("alice", &app_token), format!("Bearer {app_token}")] {
+        let (s, h, _) = call(
+            &e.app,
+            "GET",
+            "/web/version/daily-1/doc.txt",
+            &[A, ("authorization", authorization.as_str())],
+            "",
+        )
+        .await;
+        assert_eq!((s, h["location"].to_str().unwrap()), (StatusCode::SEE_OTHER, "/login"));
+    }
+
+    // Bob has his own root, but no access to alice's snapshot; beta has the feature enabled too.
+    let alpha = e.state.registry.by_name("alpha").unwrap();
+    let hash = auth::hash_password("pw-de-bob-123").unwrap();
+    e.state.db.user_add(&alpha, "bob", &hash, false).unwrap();
+    e.state.db.user_set_password_hash(&alpha, "bob", &hash, false).unwrap();
+    std::fs::create_dir(e.a_root.path().join("bob")).unwrap();
+    crate::fs::Root::open_dir(&e.a_root.path().join("bob"))
+        .unwrap()
+        .ensure_layout()
+        .unwrap();
+    let (s, h, _) = call(&e.app, "POST", "/login", &[A], "user=bob&password=pw-de-bob-123").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let bob_cookie = h["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let bob_csrf = auth::csrf_token(&alpha, bob_cookie.split_once('=').unwrap().1);
+    let bob = [A, ("cookie", bob_cookie.as_str())];
+    assert_eq!(
+        status(&e.app, "GET", "/web/version/daily-1/doc.txt", &bob).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &e.app,
+            "POST",
+            "/web/version/restore",
+            &bob,
+            &format!("csrf={bob_csrf}&snapshot=daily-1&path=doc.txt&mode=replace"),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (beta_cookie, beta_csrf) = login(&e, B, "pw-alice").await;
+    let beta = [B, ("cookie", beta_cookie.as_str())];
+    assert_eq!(
+        status(&e.app, "GET", "/web/version/daily-1/doc.txt", &beta).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &e.app,
+            "POST",
+            "/web/version/restore",
+            &beta,
+            &format!("csrf={beta_csrf}&snapshot=daily-1&path=doc.txt&mode=replace"),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(std::fs::read(disk(&e).join("doc.txt")).unwrap(), b"current");
+}
+
+#[tokio::test]
+async fn snapshot_versions_restore_copy_replace_csrf_index_and_etags() {
+    let (e, cookie, csrf) = snapshot_env(crate::http::Settings::default()).await;
+    let c = [A, ("cookie", cookie.as_str())];
+    for body in [
+        "snapshot=daily-1&path=doc.txt&mode=copy".to_owned(),
+        "csrf=bad&snapshot=daily-1&path=doc.txt&mode=copy".to_owned(),
+    ] {
+        assert_eq!(
+            call(&e.app, "POST", "/web/version/restore", &c, &body).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        call(
+            &e.app,
+            "POST",
+            "/web/version/restore",
+            &c,
+            &format!("csrf={csrf}&snapshot=daily-1&path=doc.txt&mode=invalid"),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            &e.app,
+            "POST",
+            "/web/version/restore",
+            &c,
+            &format!("csrf={csrf}&snapshot=..&path=doc.txt&mode=copy"),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(
+            &e.app,
+            "POST",
+            "/web/version/restore",
+            &c,
+            &format!("csrf={csrf}&snapshot=daily-1&path=..&mode=copy"),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &e.app,
+            "POST",
+            "/web/version/restore",
+            &c,
+            &format!("csrf={csrf}&snapshot=daily-1&path=&mode=copy"),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let alpha = e.state.registry.by_name("alpha").unwrap();
+    let root = alpha.data_root().open_subdir(&SafePath::new("alice").unwrap()).unwrap();
+    let path = SafePath::new("doc.txt").unwrap();
+    let id = root.file_id(&path).unwrap();
+    let stamp = crate::fs::date_stamp(1_798_372_800);
+    let copy_name = format!("doc ({stamp}) (2).txt");
+    let copy_url = format!("/web/view/{}", crate::dav::href("", Some(&copy_name), false));
+    let day = stamp.split(' ').next().unwrap();
+    std::fs::write(disk(&e).join(format!("doc ({stamp}).txt")), b"keep").unwrap();
+    root.renew_etags(None).unwrap();
+    let etag = root.meta(None).unwrap().dir_etag;
+    assert_eq!(
+        status(&e.app, "GET", &format!("/web/search?q={day}"), &c).await,
+        StatusCode::OK
+    );
+    let (s, h, _) = call(
+        &e.app,
+        "POST",
+        "/web/version/restore",
+        &c,
+        &format!("csrf={csrf}&snapshot=daily-1&path=doc.txt&mode=copy"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(h["location"].to_str().unwrap(), copy_url);
+    assert_eq!(std::fs::read(disk(&e).join("doc.txt")).unwrap(), b"current");
+    assert_eq!(
+        std::fs::read(disk(&e).join(format!("doc ({stamp}).txt"))).unwrap(),
+        b"keep"
+    );
+    assert_eq!(std::fs::read(disk(&e).join(&copy_name)).unwrap(), b"old");
+    assert_ne!(root.meta(None).unwrap().dir_etag, etag);
+    let (_, _, found) = call(&e.app, "GET", &format!("/web/search?q={day}"), &c, "").await;
+    assert!(found.contains(&copy_url), "{found}");
+
+    let etag = root.meta(None).unwrap().dir_etag;
+    let (s, h, _) = call(
+        &e.app,
+        "POST",
+        "/web/version/restore",
+        &c,
+        &format!("csrf={csrf}&snapshot=daily-1&path=doc.txt&mode=replace"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(h["location"].to_str().unwrap(), "/web/view/doc.txt");
+    assert_eq!(std::fs::read(disk(&e).join("doc.txt")).unwrap(), b"old");
+    assert_eq!(root.file_id(&path).unwrap(), id);
+    assert_eq!(root.labels(Some(&path)).unwrap(), (vec!["urgent".to_owned()], true));
+    assert_ne!(root.meta(None).unwrap().dir_etag, etag);
+    let trashed = root.trash_list().unwrap();
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(trashed[0].name, "doc.txt");
+    assert_eq!(trashed[0].origin, Some(path.clone()));
+    let (slot, slot_name) = root.trash_item(&trashed[0].slot).unwrap();
+    let old = SafePath::new(&slot_name).unwrap();
+    let (mut file, _) = slot.open_file(&old).unwrap();
+    let mut body = String::new();
+    file.read_to_string(&mut body).unwrap();
+    assert_eq!(body, "current");
+    assert_ne!(slot.file_id(&old).unwrap(), id);
+    let (_, _, trash) = call(&e.app, "GET", "/web/trash", &c, "").await;
+    assert!(trash.contains("Deleted by restoration"), "{trash}");
+}
+
+#[tokio::test]
+async fn snapshot_versions_restore_read_only_low_space_and_busy() {
+    for settings in [
+        crate::http::Settings {
+            read_only: true,
+            ..crate::http::Settings::default()
+        },
+        crate::http::Settings {
+            min_free_bytes: u64::MAX,
+            ..crate::http::Settings::default()
+        },
+    ] {
+        let (e, cookie, csrf) = snapshot_env(settings).await;
+        let c = [A, ("cookie", cookie.as_str())];
+        assert_eq!(
+            call(
+                &e.app,
+                "POST",
+                "/web/version/restore",
+                &c,
+                &format!("csrf={csrf}&snapshot=daily-1&path=doc.txt&mode=copy"),
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(std::fs::read(disk(&e).join("doc.txt")).unwrap(), b"current");
+        assert!(
+            !disk(&e)
+                .join(format!("doc ({}).txt", crate::fs::date_stamp(1_798_372_800)))
+                .exists()
+        );
+    }
+
+    let (e, cookie, csrf) = snapshot_env(crate::http::Settings::default()).await;
+    let _busy = e
+        .state
+        .heavy_io
+        .acquire_many(e.state.heavy_io.available_permits() as u32)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(
+            &e.app,
+            "POST",
+            "/web/version/restore",
+            &[A, ("cookie", cookie.as_str())],
+            &format!("csrf={csrf}&snapshot=daily-1&path=doc.txt&mode=copy"),
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(std::fs::read(disk(&e).join("doc.txt")).unwrap(), b"current");
 }

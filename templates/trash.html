@@ -27,7 +27,7 @@
   <li>
     <img class="icone" src="/static/icons/{{ it.icon }}.svg" alt="">
     <div class="resultat">
-      <span class="nom-corbeille">{{ it.name }}</span>
+      <span class="nom-ligne"><span class="nom-corbeille">{{ it.name }}</span>{% if it.by_restore %} <span class="tag">{{ lang.t("Deleted by restoration") }}</span>{% endif %}</span>
       <span class="meta">{{ lang.t("from") }} {% call dossier::link(lang, it.folder_url, it.folder) %}{% endcall %}{% if !it.size.is_empty() %}, {{ it.size }}{% endif %}, {{ lang.t("deleted on") }} <time>{{ it.deleted }}</time></span>
     </div>
     <form method="post" action="/web/trash/restore" class="enligne">

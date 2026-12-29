@@ -75,6 +75,8 @@ mod tests {
             ".trash",
             ".trash/x",
             ".beastbox-tmp/x",
+            ".zfs",
+            ".zfs/snapshot/daily-1",
             "a\nb",
             "%2e%2e/x/..",
         ] {

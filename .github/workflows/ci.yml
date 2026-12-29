@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  issues:
+    types: [opened, edited]
+  issue_comment:
+    types: [created, edited]
+  pull_request_review_comment:
+    types: [created, edited]
+  schedule:
+    # Weekly advisory check (Monday 06:00 UTC).
+    - cron: "0 6 * * 1"
+
+# Strictly read-only by default: check jobs can never post comments on PRs or issues.
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.action == 'edited' && 'meta' || 'code' }}-${{ github.event.comment.id || github.event.issue.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene:
+    name: Hygiene (no private terms)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: private
+        name: Check for private terms
+        env:
+          PRIVATE_TERMS: ${{ secrets.PRIVATE_TERMS }}
+          CHECK_PR_TITLE: ${{ github.event.pull_request.title }}
+          CHECK_PR_BODY: ${{ github.event.pull_request.body }}
+          CHECK_ISSUE_TITLE: ${{ github.event.issue.title }}
+          CHECK_ISSUE_BODY: ${{ github.event.issue.body }}
+          CHECK_COMMENT_BODY: ${{ github.event.comment.body }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          python3 scripts/check-private.py --self-test
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 scripts/check-private.py --files --env --commits "origin/${BASE_REF}..HEAD"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+              python3 scripts/check-private.py --files --commits "${PUSH_BEFORE}..${PUSH_AFTER}"
+            else
+              python3 scripts/check-private.py --files --commits "${PUSH_AFTER}~1..${PUSH_AFTER}"
+            fi
+          else
+            python3 scripts/check-private.py --env
+          fi
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Hygiene (\`${GITHUB_SHA::8}\`)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Private terms (${GITHUB_EVENT_NAME}) | ${{ steps.private.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  linux-checks:
+    name: Format, supply chain, JS tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - id: fmt
+        name: Check Rust formatting
+        run: cargo fmt --check
+      - id: js
+        name: Run JavaScript tests
+        run: node --test 'tests/js/*.test.mjs'
+      - name: Install supply-chain tools
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: cargo-deny,cargo-vet,cargo-machete
+      - id: deny
+        name: Check licenses, advisories, sources, duplicates
+        run: cargo deny check
+      - id: vet
+        name: Check supply-chain audits
+        run: cargo vet --locked
+      - id: machete
+        name: Check unused dependencies
+        run: |
+          cargo machete
+          (cd fuzz && cargo machete)
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Linux checks (\`${GITHUB_SHA::8}\`)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| \`cargo fmt --check\` | ${{ steps.fmt.outcome }} |"
+            echo "| \`node --test\` | ${{ steps.js.outcome }} |"
+            echo "| \`cargo deny check\` | ${{ steps.deny.outcome }} |"
+            echo "| \`cargo vet --locked\` | ${{ steps.vet.outcome }} |"
+            echo "| \`cargo machete\` | ${{ steps.machete.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  freebsd-tests:
+    name: FreeBSD clippy and tests
+    if: github.event_name == 'push' || (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.action != 'edited')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            target/.cargo/bin/cargo-llvm-cov
+            target/.cargo/bin/cargo-geiger
+            target/.cargo/registry/index
+            target/.cargo/registry/cache
+          key: freebsd-cargo-llvm0.9.1-geiger0.13.0-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            freebsd-cargo-llvm0.9.1-geiger0.13.0-
+            freebsd-cargo-
+      - id: freebsd
+        name: Clippy, tests, coverage, proptest, litmus in FreeBSD VM
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
+        with:
+          release: "15"
+          mem: 8192
+          usesh: true
+          prepare: |
+            pkg install -y curl python3 doas litmus
+            pw useradd dev -m -G wheel -s /bin/sh
+            printf 'permit nopass dev\n' > /usr/local/etc/doas.conf
+            kldload zfs || true
+            truncate -s 2G /var/tmp/ztest.img
+            md=$(mdconfig -a -t vnode -f /var/tmp/ztest.img)
+            zpool create -O xattr=sa -O compression=lz4 -O atime=off ztest "/dev/$md"
+            zfs create -o mountpoint=/var/tmp/beastbox-ci ztest/beastbox-ci
+            zfs create ztest/beastbox-ci/alpha
+            zfs create ztest/beastbox-ci/beta
+            zfs create ztest/beastbox-ci/alpha/carol
+            zfs create -o mountpoint=/ztest/tmp -o sync=disabled ztest/tmp
+            chown -R dev /var/tmp/beastbox-ci /ztest/tmp
+          run: |
+            set -eu
+            chown -R dev "$PWD"
+            su dev -s /bin/sh <<'EOF'
+            set -eu
+            export CARGO_HOME="$PWD/target/.cargo"
+            export TMPDIR=/ztest/tmp
+            export BEASTBOX_CI_ROOT=/var/tmp/beastbox-ci
+            export BEASTBOX_PROPTEST_CASES=500
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain 1.95.0 --component clippy,llvm-tools
+            . "$CARGO_HOME/env"
+            command -v cargo-llvm-cov >/dev/null || cargo install -q --locked cargo-llvm-cov@0.9.1
+            command -v cargo-geiger >/dev/null || cargo install -q --locked cargo-geiger@0.13.0
+            sh scripts/check.sh --pr
+            EOF
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### FreeBSD 15 CI (\`${GITHUB_SHA::8}\`)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| \`scripts/check.sh --pr\` (clippy, geiger, tests, fuzz_seeds, check-names, llvm-cov, proptest x500, litmus) | ${{ steps.freebsd.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  pr-review:
+    name: PR Agent review
+    needs: [hygiene, linux-checks, freebsd-tests]
+    if: >-
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      (github.event.action == 'opened' || github.event.action == 'ready_for_review') &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.sender.type != 'Bot'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Run PR Agent
+        if: env.HAS_KEY == 'true'
+        uses: The-PR-Agent/pr-agent@e34269a5faca6de7c5ef29b0a8eee417ee3019d0 # v0.51.0
+        env:
+          HAS_KEY: ${{ secrets.OPENROUTER_API_KEY != '' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENAI__API_BASE: "https://openrouter.ai/api/v1"
+          CONFIG__MODEL: ${{ vars.PR_AGENT_MODEL || 'openrouter/mistralai/mistral-5-flash' }}
+          github_action_config.auto_review: "true"
+          github_action_config.auto_improve: "true"
+          github_action_config.auto_describe: "false"
+          github_action_config.pr_actions: '["opened", "reopened", "ready_for_review", "synchronize"]'

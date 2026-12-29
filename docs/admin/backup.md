@@ -31,6 +31,34 @@ zfs rollback zroot/beastbox/alpha/alice@before
 beastbox rescan --tenant alpha --user alice && service beastbox start
 ```
 
+## File versions in the web UI
+Existing read-only snapshots can be browsed, downloaded and restored per file or directory from `/web/view/…` when the tenant opts in:
+```toml
+[[tenant]]
+name = "alpha"
+hosts = ["files.alpha.example"]
+data_root = "/mnt/data/beastbox-alpha"
+snapshots = true       # false by default
+```
+Beastbox never creates, mounts or destroys snapshots: rotation stays in the host's backup scripts. The web UI reads at most 64 snapshots for an existing file or non-root directory and shows only each version's date (no snapshot name). Copy names use that local date (`YYYY-MM-DD HH-MM`, no colon): a file copy is `stem (date).ext` (collisions add `(2)`, `(3)` after the date), a directory copy or ZIP is `folder (date)`. Restoring a trashed item beside a taken name adds `(restored)`, `(restored 2)` without stacking an existing restored suffix. Restoring **as a copy** never overwrites; **replace current file** moves the current file to the trash first (marked `Deleted by restoration` in the trash list), while the live file keeps its identity, tags and favorite. A directory can be downloaded as ZIP or restored **as a copy only**, after a size/free-space warning and explicit confirmation; the UI does not calculate a recursive size and never replaces a whole directory. Deleted files/directories stay out of scope (use `.trash/` or `beastbox restore` for those).
+
+A jail that mounts snapshots on demand needs these permissions (tested on the bench with `securelevel = 2`):
+```sh
+enforce_statfs = 1;
+allow.mount;
+allow.mount.zfs;
+zfs.mount_snapshot = 1;
+```
+In a jail without `allow.mount.zfs`, pre-traverse each new snapshot **from the host** after the backup, so the unprivileged daemon can read it:
+```sh
+S=/mnt/data/beastbox-alpha/alice/.zfs/snapshot/daily-2026-12-28
+ls "$S" >/dev/null                 # host, after creating the snapshot
+# ... later, during rotation, still from the host:
+umount "$S"                        # before destroying it
+zfs destroy zroot/beastbox/alpha/alice@daily-2026-12-28
+```
+Do not skip the `umount`: a snapshot pre-traversed in the jail can otherwise stay busy or become unreadable during rotation. Check the dataset's `refquota` too: every file restore first writes a complete temporary file in the live dataset, even for a replacement, and a directory copy can consume the size of the whole tree. Enough free space must remain before the atomic rename or recursive copy finishes.
+
 ## restic
 From a snapshot, backing up the snapshot folder (not `backup .` from inside it):
 ```sh
