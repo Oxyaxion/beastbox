@@ -73,3 +73,5 @@ src/fs/snapshots.rs: replace match guard e.raw_os_error() == Some(libc::ENOENT) 
 src/fs/snapshots.rs: replace match guard skipped(&e) with true in Root::list_versions  # every provokable snapshot error is already in skipped(&e); only an unprovokable OS fault like EIO escapes it
 src/fs/snapshots.rs: replace match guard collision(&e) with true in Root::restore_snapshot_file  # race-only fallback after the path_exists pre-check (which avoids copying large files before seeing a collision)
 src/fs/snapshots.rs: replace match guard collision(&e) with false in Root::restore_snapshot_file  # same race-only fallback after the path_exists pre-check
+src/fs/snapshots.rs: replace * with +  # COPY_CHUNK buffer size (1280 B vs 256 KiB): copied bytes are identical; `256 / 1024 == 0` is caught
+src/fs/snapshots.rs: replace match guard collision(&e) with true in Root::restore_snapshot_dir  # non-collision errors during copy (ENOSPC/EIO) are unprovokable in unit tests; `false` is caught by collision tests
