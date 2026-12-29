@@ -4,6 +4,29 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## 0.21.0 — 2026-12-29
+
+### Before upgrading
+- No database migration. ZFS snapshot versions are disabled by default per tenant; to enable them, set `snapshots = true` in the tenant's `[tenants.<name>]` section and grant the jail the permissions needed to mount `.zfs/snapshot` on demand (see `docs/admin/installation.md` and `docs/admin/backup.md`).
+
+### Added
+- **Browse and restore past versions from ZFS snapshots** (`config`, `fs`, `web`): per-tenant `snapshots = true` opt-in. Users can browse read-only ZFS snapshots per file or folder directly from the web interface (compact scrollable date picker, without exposing snapshot names), download past file versions or dated folder ZIP archives, restore a file or folder as a collision-safe dated copy (`YYYY-MM-DD HH-MM`, separate `(2)`/`(3)` suffixes), or replace a live file (moving the current file to the trash first with a `Deleted by restoration` label and a fresh identity while the live file keeps its identity, tags and favorite; restoring from trash stays clean with `(restored)`, `(restored 2)`). Directory restores are copy-only with a size/free-space warning and mandatory confirmation.
+- **GitHub Actions CI and PR review workflows** (`.github/workflows/ci.yml`, `.github/workflows/pr-agent.yml`, `scripts/check-private.py`): private-term hygiene check, Rust format/supply-chain/JS checks, FreeBSD 15 VM tests (`scripts/check.sh --pr`: clippy, geiger, tests, fuzz seeds, coverage floors, 500-case proptests, litmus) on Ready PRs, and PR-Agent review on opened/ready PRs or manual `/review`/`/improve` commands.
+
+### Changed
+- **Documentation** (`README.md`, `docs/admin/installation.md`, `docs/admin/backup.md`, `AGENTS.md`): expanded `README.md` (`What it does` and `Strengths`), documented ZFS snapshot jail permissions, and moved working rules to `AGENTS.md`.
+
+### Fixed
+- **MCP `files_grep` per-file truncation flag** (`mcp`): exceeding `maxMatchesPerFile` now sets `truncated: true` (while exact `maxMatchesPerFile` hits remain `truncated: false`).
+- **Cross-scope abandoned upload purge** (`dav::upload`): scoped app keys no longer trigger account-wide `expire_uploads` when starting a chunked upload.
+- **Snapshot version deduplication and storage errors** (`fs`, `web`): deduplicates folder versions on `dir_etag` as well as mtime and file versions on recorded `sha1` as well as size and mtime, scans up to 1,024 snapshot entries to keep the newest 64, and maps quota/full-disk restore errors to `507 Insufficient Storage`.
+
+### Security
+- Reserved `.zfs` in `SafePath`, Capsicum-safe snapshot traversal with `O_RESOLVE_BENEATH` / `O_NOFOLLOW`, session-only snapshot routes with CSRF, write locking, ETag propagation and index refresh, and `persist-credentials: false` with redacted paths in CI hygiene.
+
+### Tests
+- Added unit, property, end-to-end (including cross-user, cross-tenant, read-only, low-space, and busy-disk), and Capsicum capability-mode CLI tests on real ZFS snapshots (`src/fs/snapshots.rs`, `src/web/tests_dirs.rs`, `tests/cli.rs`), plus regression tests for `files_grep` per-file truncation and recorded-SHA-1 snapshot deduplication.
+
 ## 0.20.0 — 2026-12-27
 
 ### Before upgrading

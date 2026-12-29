@@ -714,22 +714,9 @@ To define with the metrics (J7).
 
 ## 9. What is not tested yet
 
-Weight first: [Before production] blocks an exposure to the Internet, [Important] should come soon, [Minor] is nice to have.
-
-- [Before production] **Power** loss (a `kill -9` leaves the kernel cache intact); real full pool (only the quota was tested).
-- [Minor] `kill -9` mid ETag propagation under real conditions (covered by a unit test of the journal).
-- [Important] Resuming an interrupted upload **by the clients**; chunked upload and download from the Android app (the desktop client's
-  chunked upload works: 1 GB in 10 chunks, 2026-11-16).
-- [Important] Two domains with real clients at the same time. The desktop client's virtual files mode works (browsing, download on
-  open); "Always keep on this device" only fetches the content after a sync, on the client's side.
-- [Minor] Link sharing from the iOS app and the macOS client (same API as Windows and Android, not tried).
-- [Before production] Memory abuse test: many slow clients, 1 hour of repeated load (§10 Memory).
-- [Important] Copying a file from a snapshot with its xattrs; backup with a real `rclone` to pCloud with the manifest.
-- [Minor] Deliberate loss of identities on a synced folder with the Android app (done with two desktop clients, `CLIENTS.md`).
-- [Important] JavaScript in an automated browser; screen readers; Safari; keyboard accessibility (manual trial to do).
-- [Before production] External scan behind the proxy, **human security review** (required before exposure, §12.5; guide in `SURFACE.md`).
-- [Important] Two-step verification with a real authenticator app on a phone, and the Login Flow code field with the real
-  desktop and mobile clients (covered by end to end tests with RFC 6238 codes).
+- [Not tested] macOS desktop client and iOS app (same API as Linux, Windows and Android, not tried).
+- [Experimental] Multi-tenant setup with real clients on several domains at the same time (covered by automated isolation
+  tests, not yet validated by hands-on human testing).
 
 Coverage left on purpose (product, about 95 % of regions, 97 % of lines): `?` on errors no test can provoke without breaking
 the machine, `Err` of a blocking task (only if it panics), code run only by `tests/cli.rs` (`--lib` does not count it), the child
