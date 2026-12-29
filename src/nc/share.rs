@@ -170,7 +170,10 @@ fn refused(out: &Out, lang: Lang, e: LinkError) -> Response {
     match e {
         LinkError::Refused(m) => reply(out, StatusCode::BAD_REQUEST, lang.t(m), Data::Empty),
         LinkError::Busy => reply(out, StatusCode::SERVICE_UNAVAILABLE, "", Data::Empty),
-        LinkError::Io(e) => reply(out, StatusCode::NOT_FOUND, &e.to_string(), Data::Empty),
+        LinkError::Io(e) => {
+            tracing::debug!("ocs share io error: {e}");
+            reply(out, StatusCode::NOT_FOUND, lang.t("Item not found"), Data::Empty)
+        }
     }
 }
 

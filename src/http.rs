@@ -29,8 +29,71 @@ const HEAVY_IO_CONCURRENCY: usize = 2;
 const MCP_LARGE_CONCURRENCY: usize = 2;
 /// Concurrent MCP `files_grep` content scans (disk I/O bounded).
 const MCP_GREP_CONCURRENCY: usize = 2;
+/// Concurrent in-flight requests allowed per client IP (IPv6 grouped by /64).
+/// Prevents a single source from exhausting `max_connections` (256) with slow requests.
+pub const MAX_INFLIGHT_PER_IP: usize = 32;
 /// Buffered bodies (PROPFIND, forms): small by construction. File transfers are streamed.
 const BODY_LIMIT: usize = 64 * 1024;
+
+/// Active in-flight requests per client IP (`auth::ip_key`), bounded by `limit`.
+/// Entries are removed on drop, so the map size never exceeds `max_connections`.
+#[derive(Debug)]
+pub struct IpSlots {
+    limit: usize,
+    active: std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>,
+}
+
+/// Guard for one in-flight request; decrements and cleans up its IP slot on drop.
+struct IpSlot<'a> {
+    slots: &'a IpSlots,
+    key: IpAddr,
+}
+
+impl IpSlots {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            active: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<IpAddr, usize>> {
+        self.active.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn try_acquire(&self, ip: IpAddr) -> Option<IpSlot<'_>> {
+        let key = auth::ip_key(ip);
+        let mut m = self.map();
+        let n = m.get(&key).copied().unwrap_or(0);
+        if n >= self.limit {
+            return None;
+        }
+        m.insert(key, n + 1);
+        Some(IpSlot { slots: self, key })
+    }
+}
+
+impl Default for IpSlots {
+    fn default() -> Self {
+        Self::new(MAX_INFLIGHT_PER_IP)
+    }
+}
+
+impl Drop for IpSlot<'_> {
+    fn drop(&mut self) {
+        let mut m = self.slots.map();
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
 
 /// Shared server state.
 pub struct App {
@@ -42,6 +105,7 @@ pub struct App {
     pub mcp_large: Arc<Semaphore>,
     pub mcp_grep: Arc<Semaphore>,
     pub drop_slots: crate::web::share::DropSlots,
+    pub ip_slots: IpSlots,
     pub dummy_hash: String,
     pub settings: Settings,
     /// Outgoing channel of the OIDC back channel: direct in tests, Casper in production (`serve` sets it
@@ -116,6 +180,7 @@ impl App {
             mcp_large: Arc::new(Semaphore::new(MCP_LARGE_CONCURRENCY)),
             mcp_grep: Arc::new(Semaphore::new(MCP_GREP_CONCURRENCY)),
             drop_slots: Default::default(),
+            ip_slots: IpSlots::default(),
             dummy_hash: auth::dummy_hash()?,
             settings,
             net: crate::auth::oidc_net::Net::Direct,
@@ -420,9 +485,22 @@ pub fn form_field(body: &[u8], key: &str) -> Option<String> {
 /// No byte of a request body for this long: the body ends in error, the reader stops (the write in progress is
 /// thrown away, §0.2) and the connection is freed. Against slow uploads that hold connections (`max_connections`).
 pub const BODY_IDLE: Duration = Duration::from_secs(60);
+/// Grace period before enforcing `BODY_MIN_BYTES_PER_SEC` on a request body.
+pub const BODY_RATE_GRACE: Duration = Duration::from_secs(30);
+/// Minimum average request-body transfer rate after `BODY_RATE_GRACE` (bytes per second).
+/// Cuts 1-byte-per-minute trickle attacks while staying far below legitimate slow uploads.
+pub const BODY_MIN_BYTES_PER_SEC: u64 = 4 * 1024;
 
-/// Every non-empty request body goes through `BODY_IDLE`, whatever reads it (uploads, chunks, forms, XML bodies).
-/// Bodyless requests (GET, HEAD, OPTIONS, static assets) bypass stream boxing entirely.
+/// Returns `true` when a request body has been trickling below `BODY_MIN_BYTES_PER_SEC` past `BODY_RATE_GRACE`.
+fn body_too_slow(elapsed: Duration, received: u64) -> bool {
+    if elapsed < BODY_RATE_GRACE {
+        return false;
+    }
+    u128::from(received).saturating_mul(1000) < u128::from(BODY_MIN_BYTES_PER_SEC).saturating_mul(elapsed.as_millis())
+}
+
+/// Every non-empty request body goes through `BODY_IDLE` and `body_too_slow`, whatever reads it (uploads, chunks,
+/// forms, XML bodies). Bodyless requests (GET, HEAD, OPTIONS, static assets) bypass stream boxing entirely.
 async fn body_idle(req: Request, next: Next) -> Response {
     use axum::body::HttpBody;
     use futures_util::StreamExt;
@@ -430,10 +508,21 @@ async fn body_idle(req: Request, next: Next) -> Response {
     if body.is_end_stream() {
         return next.run(Request::from_parts(parts, body)).await;
     }
-    let s = futures_util::stream::unfold(Some(body.into_data_stream()), |s| async move {
-        let mut s = s?;
+    let started = tokio::time::Instant::now();
+    let s = futures_util::stream::unfold(Some((body.into_data_stream(), 0u64)), move |state| async move {
+        let (mut s, received) = state?;
         match tokio::time::timeout(BODY_IDLE, s.next()).await {
-            Ok(Some(chunk)) => Some((chunk, Some(s))),
+            Ok(Some(Ok(bytes))) => {
+                let received = received.saturating_add(bytes.len() as u64);
+                if body_too_slow(started.elapsed(), received) {
+                    return Some((
+                        Err(axum::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut))),
+                        None,
+                    ));
+                }
+                Some((Ok(bytes), Some((s, received))))
+            }
+            Ok(Some(Err(e))) => Some((Err(e), None)),
             Ok(None) => None,
             Err(_) => Some((
                 Err(axum::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut))),
@@ -497,6 +586,15 @@ async fn resolve_tenant(State(app): State<Arc<App>>, mut req: Request, next: Nex
                 Err(_) => return StatusCode::BAD_REQUEST.into_response(),
             };
             let ip = ClientIp(real.or(peer).unwrap_or(IpAddr::from([0, 0, 0, 0])));
+            let Some(_ip_slot) = app.ip_slots.try_acquire(ip.0) else {
+                tracing::warn!(
+                    tenant = t.name(),
+                    ip = %ip.0,
+                    limit = app.ip_slots.limit(),
+                    "too many concurrent requests from IP"
+                );
+                return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "5")]).into_response();
+            };
             req.extensions_mut().insert(base);
             req.extensions_mut().insert(ip);
             req.extensions_mut().insert(t);
@@ -4698,6 +4796,224 @@ pub(crate) mod tests {
                 status(app, "GET", "/index.php/apps/notes/api/v1/settings", &bh).await,
                 StatusCode::FORBIDDEN
             );
+        }
+    }
+
+    #[test]
+    fn body_too_slow_boundaries() {
+        let grace = BODY_RATE_GRACE;
+        // Below grace: never cut, even with 0 bytes.
+        assert!(!body_too_slow(Duration::ZERO, 0));
+        assert!(!body_too_slow(grace - Duration::from_millis(1), 0));
+        // At grace: exact minimum rate passes, 1 byte below is cut, 1 byte above passes.
+        let at_grace = grace.as_secs() * BODY_MIN_BYTES_PER_SEC;
+        assert!(body_too_slow(grace, at_grace - 1));
+        assert!(!body_too_slow(grace, at_grace));
+        assert!(!body_too_slow(grace, at_grace + 1));
+        // Long legitimate slow upload (1 h at exact minimum rate) passes; 1 byte below is cut.
+        let one_hour = Duration::from_secs(3600);
+        let at_hour = 3600 * BODY_MIN_BYTES_PER_SEC;
+        assert!(body_too_slow(one_hour, at_hour - 1));
+        assert!(!body_too_slow(one_hour, at_hour));
+    }
+
+    #[test]
+    fn ip_slots_boundaries_and_ipv6_prefix() {
+        let slots = IpSlots::new(2);
+        let v4_a: IpAddr = "198.51.100.1".parse().unwrap();
+        let v4_b: IpAddr = "198.51.100.2".parse().unwrap();
+        let v6_a1: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let v6_a2: IpAddr = "2001:db8:1:2::ffff".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+
+        let g1 = slots.try_acquire(v4_a);
+        assert!(g1.is_some());
+        let g2 = slots.try_acquire(v4_a);
+        assert!(g2.is_some());
+        // Above limit for v4_a.
+        assert!(slots.try_acquire(v4_a).is_none());
+        // Independent IPv4 still succeeds.
+        let gb = slots.try_acquire(v4_b);
+        assert!(gb.is_some());
+        // Dropping one frees a slot for v4_a.
+        drop(g1);
+        let g3 = slots.try_acquire(v4_a);
+        assert!(g3.is_some());
+        assert!(slots.try_acquire(v4_a).is_none());
+
+        // IPv6 addresses in the same /64 share one budget; another /64 is independent.
+        let g6_1 = slots.try_acquire(v6_a1);
+        let g6_2 = slots.try_acquire(v6_a2);
+        assert!(g6_1.is_some() && g6_2.is_some());
+        assert!(slots.try_acquire(v6_a1).is_none());
+        assert!(slots.try_acquire(v6_a2).is_none());
+        let g6_other = slots.try_acquire(v6_other);
+        assert!(g6_other.is_some());
+
+        drop((g2, g3, gb, g6_1, g6_2, g6_other));
+        assert!(slots.map().is_empty(), "all released slots must be pruned");
+    }
+
+    /// A client trickling 1 byte every 20 s (always inside `BODY_IDLE`) is cut once past `BODY_RATE_GRACE`.
+    #[tokio::test]
+    async fn trickled_upload_is_cut() {
+        let e = env();
+        let auth = basic("alice", &token(&e, "alpha"));
+        let trickle = futures_util::stream::unfold(0u32, |n| async move {
+            if n > 0 {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+            }
+            Some((Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x")), n + 1))
+        });
+        let req = axum::http::Request::put("/remote.php/dav/files/alice/trickle.bin")
+            .header(A.0, A.1)
+            .header("authorization", auth)
+            .body(Body::from_stream(trickle))
+            .unwrap();
+        tokio::time::pause();
+        let r = e.app.clone().oneshot(req).await.unwrap();
+        tokio::time::resume();
+        assert!(r.status().is_client_error(), "{}", r.status());
+        let disk = e.a_root.path().join("alice");
+        assert!(!disk.join("trickle.bin").exists());
+        assert_eq!(std::fs::read_dir(disk.join(".beastbox-tmp")).unwrap().count(), 0);
+    }
+
+    /// One client IP cannot monopolize the server beyond `MAX_INFLIGHT_PER_IP`, while other IPs and other tenants
+    /// keep getting served; releasing the held requests restores access for that IP.
+    #[tokio::test]
+    async fn per_ip_inflight_limit_is_enforced_and_isolated() {
+        let e = env();
+        let auth = basic("alice", &token(&e, "alpha"));
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<()>(1);
+        let mut handles = Vec::with_capacity(MAX_INFLIGHT_PER_IP);
+        for i in 0..MAX_INFLIGHT_PER_IP {
+            let app = e.app.clone();
+            let auth = auth.clone();
+            let mut stop = tx.subscribe();
+            let body_stream = futures_util::stream::once(async move {
+                let _ = stop.recv().await;
+                Err::<axum::body::Bytes, std::io::Error>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+            });
+            let req = axum::http::Request::put(format!("/remote.php/dav/files/alice/hold-{i}.bin"))
+                .header(A.0, A.1)
+                .header("x-real-ip", "198.51.100.10")
+                .header("authorization", auth)
+                .body(Body::from_stream(body_stream))
+                .unwrap();
+            handles.push(tokio::spawn(async move { app.oneshot(req).await.unwrap() }));
+        }
+        // Wait until all MAX_INFLIGHT_PER_IP requests have entered resolve_tenant and are awaiting their body.
+        tokio::task::yield_now().await;
+        for _ in 0..20 {
+            if status(&e.app, "GET", "/status.php", &[A, ("x-real-ip", "198.51.100.10")]).await
+                == StatusCode::TOO_MANY_REQUESTS
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (s, h) = send(&e.app, "GET", "/status.php", &[A, ("x-real-ip", "198.51.100.10")], b"").await;
+        assert_eq!(s, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(h["retry-after"], "5");
+        // Another IP on the same tenant and on the other tenant still succeed.
+        assert_eq!(
+            status(&e.app, "GET", "/status.php", &[A, ("x-real-ip", "198.51.100.11")]).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(
+                &e.app,
+                "GET",
+                "/status.php",
+                &[("host", "cloud.beta.example"), ("x-real-ip", "198.51.100.11")]
+            )
+            .await,
+            StatusCode::OK
+        );
+        // Release all held requests and verify IP 198.51.100.10 is served again.
+        let _ = tx.send(());
+        let _ = rx.try_recv();
+        for h in handles {
+            let _ = h.await;
+        }
+        assert_eq!(
+            status(&e.app, "GET", "/status.php", &[A, ("x-real-ip", "198.51.100.10")]).await,
+            StatusCode::OK
+        );
+    }
+
+    /// OCS share creation on a nonexistent path must not expose raw OS error strings.
+    #[tokio::test]
+    async fn ocs_share_missing_path_does_not_leak_os_error() {
+        let e = env();
+        let auth = basic("alice", &token(&e, "alpha"));
+        let (s, _, body) = call(
+            &e.app,
+            "POST",
+            "/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json",
+            &[A, ("authorization", auth.as_str())],
+            "path=/does-not-exist.txt&shareType=3&permissions=1",
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert!(body.contains("Item not found"), "{body}");
+        assert!(!body.contains("os error") && !body.contains("No such file"), "{body}");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn body_rate_guard_is_monotonic(
+            elapsed_ms in 0u64..=3_600_000,
+            extra_ms in 0u64..=600_000,
+            received in 0u64..=100_000_000,
+            extra_bytes in 0u64..=10_000_000,
+        ) {
+            let d1 = Duration::from_millis(elapsed_ms);
+            let d2 = Duration::from_millis(elapsed_ms.saturating_add(extra_ms));
+            if d1 < BODY_RATE_GRACE {
+                proptest::prop_assert!(!body_too_slow(d1, received));
+            }
+            // More bytes at the same elapsed time never turns an accepted body into too slow.
+            if !body_too_slow(d1, received) {
+                proptest::prop_assert!(!body_too_slow(d1, received.saturating_add(extra_bytes)));
+            }
+            // More elapsed time with the same bytes never turns a too-slow body into accepted.
+            if body_too_slow(d1, received) {
+                proptest::prop_assert!(body_too_slow(d2, received));
+            }
+        }
+
+        #[test]
+        fn ip_slots_never_exceed_limit_and_clean_up(
+            limit in 1usize..=8,
+            ops in proptest::collection::vec((0u8..6, proptest::bool::ANY), 1..80),
+        ) {
+            let addrs: [IpAddr; 6] = [
+                "198.51.100.1".parse().unwrap(),
+                "198.51.100.2".parse().unwrap(),
+                "2001:db8:1:2::1".parse().unwrap(),
+                "2001:db8:1:2::2".parse().unwrap(),
+                "2001:db8:1:3::1".parse().unwrap(),
+                "::ffff:198.51.100.1".parse().unwrap(),
+            ];
+            let slots = IpSlots::new(limit);
+            let mut held: Vec<Vec<IpSlot<'_>>> = (0..addrs.len()).map(|_| Vec::new()).collect();
+            for (idx, acquire) in ops {
+                let i = usize::from(idx);
+                if acquire {
+                    if let Some(g) = slots.try_acquire(addrs[i]) {
+                        held[i].push(g);
+                    }
+                } else {
+                    held[i].pop();
+                }
+                for &count in slots.map().values() {
+                    proptest::prop_assert!(count >= 1 && count <= limit);
+                }
+            }
+            drop(held);
+            proptest::prop_assert!(slots.map().is_empty());
         }
     }
 }

@@ -21,7 +21,7 @@ A security review starts here (§0.3). Update at every milestone; reread the dif
 ## Network
 | Listener | Default | Access |
 |---|---|---|
-| Cleartext HTTP | `127.0.0.1:8080` (config `listen`, `0.0.0.0`/`::` refused) | connections accepted **only** from `trusted_proxies` (closed otherwise, logged as `WARN`); pf must double this check; at most `max_connections` (256) at once, the next one is closed; headers must arrive within 20 s, otherwise the connection is dropped; **every request body** must send a byte at least every 60 s (`BODY_IDLE`), otherwise it ends in error and the write in progress is thrown away |
+| Cleartext HTTP | `127.0.0.1:8080` (config `listen`, `0.0.0.0`/`::` refused) | connections accepted **only** from `trusted_proxies` (closed otherwise, logged as `WARN`); pf must double this check; at most `max_connections` (256) at once, the next one is closed; at most 32 concurrent in-flight requests per client IP (IPv6 grouped by `/64`, `MAX_INFLIGHT_PER_IP`, 429 beyond); headers must arrive within 20 s, otherwise the connection is dropped; **every request body** must send a byte at least every 60 s (`BODY_IDLE`) and maintain at least 4 KiB/s average after 30 s (`BODY_RATE_GRACE` / `BODY_MIN_BYTES_PER_SEC`), otherwise it ends in error and the write in progress is thrown away |
 
 No TLS (terminated by the reverse proxy). No admin listener (the CLI is a local executable).
 
@@ -163,10 +163,13 @@ revoked, deleted with the account. Visible only to the link's owner.
 `/index.php/login/v2/poll`, `/index.php/core/preview`, `/index.php/apps/notes/`, `/remote.php/`, `/ocs/`, `/s/`, `/mcp`. The `/index.php/login/v2/flow/…` page can stay behind the SSO.
 
 **Required proxy settings**: `proxy_request_buffering off; proxy_buffering off;` (measured: `VALIDATION.md` §7);
-`proxy_set_header X-Real-IP $remote_addr;` (overwrites the client's value: it is the IP used by the failure limits; without
-it, every request counts against the proxy's IP); with upstream HTTP/1.1 keep-alive, set the proxy's upstream
-`keepalive_timeout` strictly below Beastbox's 20 s `HEADER_TIMEOUT` (e.g. `10s`) to prevent 502 on non-idempotent requests
-(`POST /login/code`, `PROPFIND`).
+`proxy_set_header X-Real-IP $remote_addr;` (overwrites the client's value: it is the IP used by the failure and
+per-IP concurrency limits; without it, every request counts against the proxy's IP); size `worker_rlimit_nofile` and
+`worker_connections` to at least `2 × max_connections + margin` (two fds per proxied request), cap per-IP connections
+with `limit_conn` (blocks slow-header slowloris at the edge before Beastbox sees `X-Real-IP`), and set
+`client_header_timeout` (e.g. `15s`); with upstream HTTP/1.1 keep-alive, set the proxy's upstream `keepalive_timeout`
+strictly below Beastbox's 20 s `HEADER_TIMEOUT` (e.g. `10s`) to prevent 502 on non-idempotent requests (`POST /login/code`,
+`PROPFIND`).
 
 ## Files read and written
 | Path | Access | Note |
@@ -204,9 +207,11 @@ it, every request counts against the proxy's IP); with upstream HTTP/1.1 keep-al
   without `simd`, no dependency). EXIF orientation read by Beastbox (`orientation`). All fuzzed (`fuzz/fuzz_targets/thumb.rs`).
 
 ## Known limits
-- Header timeout (20 s) and connection count bounded; a request body that stops arriving is cut after 60 s of silence
-  (`http::BODY_IDLE`, test `stalled_upload_is_cut`). **No** limit yet on concurrent requests per user (heavy I/O operations
-  share a 2-permit global semaphore).
+- Header timeout (20 s), global connection count (`max_connections`, 256), and per-IP concurrent in-flight requests
+  (32 per IPv4 or IPv6 `/64`, `http::MAX_INFLIGHT_PER_IP`) are bounded; a request body that stops arriving is cut after
+  60 s of silence (`http::BODY_IDLE`, test `stalled_upload_is_cut`) and a trickled body below 4 KiB/s average after 30 s
+  is cut (`http::BODY_RATE_GRACE` / `http::BODY_MIN_BYTES_PER_SEC`, test `trickled_upload_is_cut`). **No** limit yet on
+  concurrent requests per user (heavy I/O operations share a 2-permit global semaphore).
 - Authentication failures: 10 per address per 5 min (app passwords and form), 10 per existing account per 15 min for the
   form (not on a device known to the account). Beyond that: form gets 429 **before** argon2; a **wrong** app password gets
   429, but a **valid** app password goes through (256 random bits, HMAC in microseconds: nothing to guess; a device with

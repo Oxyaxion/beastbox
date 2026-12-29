@@ -330,12 +330,13 @@ async fn show(
     message: String,
 ) -> Response {
     let base = format!("/s/{token}");
-    let mut page = SharePage::blank(lang, name_of(lang, &o), base.clone());
     if !allowed(app, t, &o, h) {
+        let mut page = SharePage::blank(lang, String::new(), base);
         page.password_form = true;
         page.message = message;
         return public(super::html(StatusCode::OK, &page));
     }
+    let mut page = SharePage::blank(lang, name_of(lang, &o), base.clone());
     // Throttle `last_access_at` to at most one DB write per hour (like `TOKEN_SEEN_EVERY`), so public link traffic
     // does not force a WAL fsync on every GET.
     if o.s.last_access_at.is_none_or(|at| crate::db::now_secs() - at >= 3600) {

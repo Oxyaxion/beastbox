@@ -61,7 +61,16 @@ write into the live dataset (replace moves the current file to the trash first) 
 enough free quota/space.
 
 ## Reverse proxy (nginx)
+Size `worker_rlimit_nofile` and `worker_connections` to at least `2 × max_connections + margin` (each proxied request
+uses two descriptors, client + upstream; for the default `max_connections = 256`, use e.g. `worker_rlimit_nofile 2048;`
+and `worker_connections 1024;`) and cap concurrent connections per client IP with `limit_conn`.
+
 ```nginx
+# In nginx.conf (main / events / http):
+# worker_rlimit_nofile 2048;
+# events { worker_connections 1024; }
+limit_conn_zone $binary_remote_addr zone=bb_conn:10m;
+
 upstream beastbox {
     server 127.0.0.1:8080;
     keepalive 8;
@@ -71,8 +80,11 @@ upstream beastbox {
 server {
     # TLS, server_name, logs, HSTS …
     keepalive_timeout 65s;                        # keep client sessions warm across 2FA & 30 s polls
+    client_header_timeout 15s;                    # cut slowloris before headers complete
     client_body_timeout 60s;                      # aligned with Beastbox's 60 s BODY_IDLE
     send_timeout 60s;
+    limit_conn bb_conn 32;                        # cap concurrent connections per client IP
+    limit_conn_status 429;
 
     # WebDAV GET serves files as application/octet-stream (never compressed);
     # compress UI assets, PROPFIND XML and OCS JSON.

@@ -90,7 +90,8 @@ proptest_step() {
         arbitrary_parser_input_never_panics token_access_rules_hold cookie_bytes_and_tenants_are_bound \
         after_login_is_bounded snapshot_name_property closed_tenant_opens_nothing safepath_invariants_hold \
         markdown_never_emits_dangerous_html drop_name_invariants_hold parse_range_bounds_hold \
-        grep_excerpt_and_matcher_never_panic_and_stay_bounded host_resolution_rejects_hostile_inputs
+        grep_excerpt_and_matcher_never_panic_and_stay_bounded host_resolution_rejects_hostile_inputs \
+        body_rate_guard_is_monotonic ip_slots_never_exceed_limit_and_clean_up
 }
 
 litmus_step() {
