@@ -1192,4 +1192,23 @@ mod tests {
         drop(others);
         assert!(slots.map().is_empty());
     }
+
+    proptest::proptest! {
+        #[test]
+        fn drop_name_invariants_hold(raw in ".{0,128}") {
+            let parsed = SafePath::new(&raw).ok();
+            if let Some(name) = drop_name(parsed.as_ref()) {
+                proptest::prop_assert!(SafePath::new(&name).is_ok(), "invalid SafePath: {name:?}");
+                proptest::prop_assert!(!name.starts_with('.'));
+                proptest::prop_assert!(!name.contains('/') && !name.contains('\\'));
+                proptest::prop_assert!(name.len() <= 255);
+                let clean = !name.chars().any(|c| {
+                    c.is_control()
+                        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                        || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+                });
+                proptest::prop_assert!(clean, "unsafe character in drop name: {name:?}");
+            }
+        }
+    }
 }

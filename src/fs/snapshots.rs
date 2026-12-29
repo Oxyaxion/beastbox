@@ -73,6 +73,8 @@ fn snapshot_root(snapshots: &Root, snapshot: &str) -> io::Result<Root> {
             libc::O_RDONLY | libc::O_DIRECTORY,
             0,
         )?,
+        #[cfg(test)]
+        fault: None,
     })
 }
 
@@ -158,6 +160,8 @@ impl Root {
         let zfs = openat(self.fd.as_fd(), c".zfs", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
         Ok(Root {
             fd: openat(zfs.as_fd(), c"snapshot", libc::O_RDONLY | libc::O_DIRECTORY, 0)?,
+            #[cfg(test)]
+            fault: None,
         })
     }
 
@@ -467,6 +471,7 @@ mod tests {
         let result = root.list_versions(&sp("doc.txt"), &current);
         std::fs::set_permissions(&blocked, PermissionsExt::from_mode(0o700)).unwrap();
         // Root can still read mode 000: the permission case is meaningful as the unprivileged daemon.
+        // SAFETY: `geteuid` has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
             let versions = result.unwrap();
             assert_eq!(versions.len(), 1);

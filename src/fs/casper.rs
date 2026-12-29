@@ -204,6 +204,7 @@ impl CasperNet {
     pub fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
         let h = cstr(host)?;
         let s = cstr(&port.to_string())?;
+        // SAFETY: `libc::addrinfo` is a plain C struct; all-zero bytes are a valid initial value.
         let mut hints: libc::addrinfo = unsafe { std::mem::zeroed() };
         hints.ai_family = libc::AF_UNSPEC;
         hints.ai_socktype = libc::SOCK_STREAM;
@@ -220,8 +221,10 @@ impl CasperNet {
         let mut out = Vec::new();
         let mut p = res;
         while !p.is_null() {
+            // SAFETY: `p` is a non-null node in the linked list returned by `cap_getaddrinfo`, live until `freeaddrinfo`.
             let ai = unsafe { &*p };
             if !ai.ai_addr.is_null() {
+                // SAFETY: `ai_addr` is non-null and points to a valid `sockaddr` of length `ai_addrlen`.
                 let sa = unsafe { &*(ai.ai_addr as *const libc::sockaddr) };
                 if let Some(a) = sockaddr_of(sa, ai.ai_addrlen) {
                     out.push(a);
@@ -229,6 +232,7 @@ impl CasperNet {
             }
             p = ai.ai_next;
         }
+        // SAFETY: `res` was allocated by `cap_getaddrinfo` and is freed once after walking the list.
         unsafe { libc::freeaddrinfo(res) };
         if out.is_empty() {
             return Err(io::Error::other(format!(
@@ -302,6 +306,7 @@ fn sockaddr_bytes(a: &SocketAddr) -> (Vec<u8>, u32) {
                 },
                 sin_zero: [0; 8],
             };
+            // SAFETY: `sa` is fully initialized with no uninitialized padding bytes in `sockaddr_in`.
             let bytes = unsafe {
                 std::slice::from_raw_parts(&sa as *const _ as *const u8, std::mem::size_of::<libc::sockaddr_in>())
             };
@@ -318,6 +323,7 @@ fn sockaddr_bytes(a: &SocketAddr) -> (Vec<u8>, u32) {
                 },
                 sin6_scope_id: v6.scope_id(),
             };
+            // SAFETY: `sa` is fully initialized with no uninitialized padding bytes in `sockaddr_in6`.
             let bytes = unsafe {
                 std::slice::from_raw_parts(&sa as *const _ as *const u8, std::mem::size_of::<libc::sockaddr_in6>())
             };
@@ -330,6 +336,7 @@ fn sockaddr_bytes(a: &SocketAddr) -> (Vec<u8>, u32) {
 fn sockaddr_of(sa: &libc::sockaddr, len: libc::socklen_t) -> Option<SocketAddr> {
     match sa.sa_family as c_int {
         libc::AF_INET if len >= std::mem::size_of::<libc::sockaddr_in>() as u32 => {
+            // SAFETY: `sa_family` is `AF_INET` and `len` covers a full `sockaddr_in`.
             let sin = unsafe { &*(sa as *const _ as *const libc::sockaddr_in) };
             Some(SocketAddr::V4(SocketAddrV4::new(
                 std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)),
@@ -337,6 +344,7 @@ fn sockaddr_of(sa: &libc::sockaddr, len: libc::socklen_t) -> Option<SocketAddr> 
             )))
         }
         libc::AF_INET6 if len >= std::mem::size_of::<libc::sockaddr_in6>() as u32 => {
+            // SAFETY: `sa_family` is `AF_INET6` and `len` covers a full `sockaddr_in6`.
             let sin6 = unsafe { &*(sa as *const _ as *const libc::sockaddr_in6) };
             Some(SocketAddr::V6(SocketAddrV6::new(
                 std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr),
@@ -361,6 +369,7 @@ mod tests {
             "[2001:db8::1]:443".parse().unwrap(),
         ] {
             let (bytes, len) = sockaddr_bytes(&a);
+            // SAFETY: `bytes` holds a full `sockaddr_in` or `sockaddr_in6` with valid `sockaddr` prefix.
             let sa = unsafe { &*(bytes.as_ptr() as *const libc::sockaddr) };
             assert_eq!(sockaddr_of(sa, len), Some(a), "{a}");
         }
@@ -369,6 +378,7 @@ mod tests {
     #[test]
     fn sockaddr_of_refuses_garbage() {
         // Unknown family.
+        // SAFETY: `libc::sockaddr` is a plain C struct; all-zero bytes are valid.
         let mut sa: libc::sockaddr = unsafe { std::mem::zeroed() };
         sa.sa_family = libc::AF_UNIX as _;
         assert_eq!(sockaddr_of(&sa, std::mem::size_of::<libc::sockaddr>() as u32), None);
@@ -378,6 +388,7 @@ mod tests {
             "[2001:db8::1]:443".parse().unwrap(),
         ] {
             let (bytes, len) = sockaddr_bytes(&a);
+            // SAFETY: `bytes` holds a valid `sockaddr` header; `sockaddr_of` checks `len` before casting.
             let sap = unsafe { &*(bytes.as_ptr() as *const libc::sockaddr) };
             assert_eq!(sockaddr_of(sap, len - 1), None, "{a}");
         }

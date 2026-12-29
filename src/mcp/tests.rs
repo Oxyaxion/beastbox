@@ -3223,6 +3223,52 @@ async fn files_grep_content_bounds_and_scopes() {
     );
 }
 
+#[tokio::test]
+async fn tools_list_matches_mcp_schema_contract() {
+    let e = mcp_env();
+    let full = auth(&e, "alpha");
+    let (status, resp) = rpc(
+        &e,
+        A.1,
+        &full,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tools = resp["result"]["tools"].as_array().unwrap();
+    assert!(!tools.is_empty());
+    let mut seen = std::collections::HashSet::new();
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        assert!(!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+        assert!(seen.insert(name.to_owned()), "duplicate tool name: {name}");
+        assert!(!t["description"].as_str().unwrap_or("").is_empty(), "{name}");
+        let schema = t["inputSchema"].as_object().unwrap();
+        assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"), "{name}");
+        assert_eq!(
+            schema.get("additionalProperties").and_then(Value::as_bool),
+            Some(false),
+            "{name} must reject unknown arguments in schema"
+        );
+        let props = schema.get("properties").and_then(Value::as_object).unwrap();
+        if let Some(req) = schema.get("required") {
+            for r in req.as_array().unwrap() {
+                let key = r.as_str().unwrap();
+                assert!(
+                    props.contains_key(key),
+                    "{name}: required field {key} missing from properties"
+                );
+            }
+        }
+        if let Some(ann) = t.get("annotations") {
+            let obj = ann.as_object().unwrap();
+            for (k, v) in obj {
+                assert!(v.is_boolean(), "{name}: annotation {k} must be boolean");
+            }
+        }
+    }
+}
+
 #[test]
 fn arbitrary_parser_input_never_panics() {
     use proptest::prelude::*;

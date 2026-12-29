@@ -98,10 +98,52 @@ impl std::fmt::Display for FileId {
     }
 }
 
+/// Test-only syscall fault injector attached to a [`Root`] (no global state: §4.1).
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct FaultPlan {
+    remaining: std::sync::atomic::AtomicUsize,
+    triggered: std::sync::atomic::AtomicBool,
+    errno: i32,
+}
+
+#[cfg(test)]
+impl FaultPlan {
+    pub(crate) fn fail_at(step: usize, errno: i32) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            remaining: std::sync::atomic::AtomicUsize::new(step),
+            triggered: std::sync::atomic::AtomicBool::new(false),
+            errno,
+        })
+    }
+
+    pub(crate) fn check(&self) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        match self
+            .remaining
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+        {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                if !self.triggered.swap(true, Ordering::SeqCst) {
+                    return Err(io::Error::from_raw_os_error(self.errno));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn triggered(&self) -> bool {
+        self.triggered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Owned folder descriptor: root of a tenant, of a user, or a subfolder.
 #[derive(Debug)]
 pub struct Root {
     fd: OwnedFd,
+    #[cfg(test)]
+    fault: Option<std::sync::Arc<FaultPlan>>,
 }
 
 fn cvt(r: libc::c_int) -> io::Result<libc::c_int> {
@@ -332,9 +374,31 @@ impl Root {
         // SAFETY: valid C string; the returned descriptor belongs to us.
         let fd = cvt(unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) })?;
         // SAFETY: `fd` was just opened and is owned by no one else.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         Ok(Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            fd,
+            #[cfg(test)]
+            fault: None,
         })
+    }
+
+    /// Attaches a test-only fault plan to a cloned handle of this root.
+    #[cfg(test)]
+    pub(crate) fn with_fault(&self, plan: std::sync::Arc<FaultPlan>) -> io::Result<Self> {
+        Ok(Self {
+            fd: self.fd.try_clone()?,
+            fault: Some(plan),
+        })
+    }
+
+    /// Syscall fault-injection point (no-op outside test builds).
+    #[inline(always)]
+    pub(super) fn fault_point(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(plan) = &self.fault {
+            return plan.check();
+        }
+        Ok(())
     }
 
     /// Opens a subfolder, never leaving this root.
@@ -345,6 +409,8 @@ impl Root {
     fn open_dir_raw(&self, name: &CStr) -> io::Result<Self> {
         Ok(Self {
             fd: openat(self.fd.as_fd(), name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?,
+            #[cfg(test)]
+            fault: self.fault.clone(),
         })
     }
 
@@ -840,6 +906,7 @@ mod tests {
         r.atomic_write(&sp("ok.txt"), &mut &b"hello"[..]).unwrap();
         assert_eq!(std::fs::read(d.path().join("ok.txt")).unwrap(), b"hello");
         // Forbidden operation (`symlinkat`) fails with ENOTCAPABLE even before cap_enter().
+        // SAFETY: valid C strings and live directory descriptor `r.fd`.
         let rc = unsafe { libc::symlinkat(c"/etc/passwd".as_ptr(), r.fd.as_raw_fd(), c"bad".as_ptr()) };
         assert_eq!(rc, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOTCAPABLE));

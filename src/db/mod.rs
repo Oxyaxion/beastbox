@@ -2579,4 +2579,133 @@ mod tests {
         let db = Db::open(&d.path().join("app.db")).unwrap();
         assert_eq!(db.user_list(&a, 10).unwrap().len(), 1);
     }
+
+    /// Upgrading a v1 schema database with live rows through every subsequent migration keeps all data,
+    /// creates a backup, and passes SQLite `integrity_check` and `foreign_key_check`.
+    #[test]
+    fn migrations_upgrade_from_v1_and_pass_integrity_checks() {
+        let (reg, _a, _b) = two_tenants();
+        let a = reg.by_name("alpha").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("app.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.execute_batch("PRAGMA user_version = 1;").unwrap();
+            c.execute("INSERT INTO tenant (tenant_id, created_at) VALUES ('alpha', 100)", [])
+                .unwrap();
+            c.execute(
+                "INSERT INTO user (tenant_id, user_id, password_hash, role, active, created_at) \
+                 VALUES ('alpha', 'alice', 'hash', 'user', 1, 100)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO app_token (tenant_id, token_id, user_id, mac, label, created_at) \
+                 VALUES ('alpha', 'tok1', 'alice', x'11223344', 'laptop', 100)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO share (tenant_id, share_id, user_id, mac, fileid, path_hint, perms, created_at) \
+                 VALUES ('alpha', 'sh1', 'alice', x'55667788', x'0102030405060708090a0b0c0d0e0f10', 'doc.txt', 'read', 100)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let c = db.conn().unwrap();
+        let ver: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver as usize, MIGRATIONS.len());
+        let integrity: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).unwrap();
+        assert_eq!(integrity, "ok");
+        let fk_violations: usize = c
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(fk_violations, 0);
+        drop(c);
+        // Existing rows survived every migration intact.
+        assert_eq!(db.user_list(&a, 10).unwrap().len(), 1);
+        assert_eq!(db.share_list(&a, "alice").unwrap().len(), 1);
+        // A pre-migration backup file was written next to app.db.
+        assert!(
+            std::fs::read_dir(d.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .any(|e| e.file_name().to_string_lossy().contains(".bak")),
+            "expected pre-migration backup next to app.db"
+        );
+    }
+
+    /// Single-use database operations (`totp_use`, `activate`, `share_hit` with `max_downloads = 1`)
+    /// must allow at most one winner under concurrent threads.
+    #[test]
+    fn concurrent_single_use_operations_have_one_winner() {
+        use std::sync::{Arc, Barrier};
+        let (reg, _a, _b) = two_tenants();
+        let a = reg.by_name("alpha").unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&d.path().join("app.db")).unwrap());
+        db.sync_tenants(reg.all()).unwrap();
+        db.user_add(&a, "alice", "h", false).unwrap();
+        assert!(db.totp_enable(&a, "alice", b"sealed", 10, &[], None).unwrap());
+        let act_mac = [0xAAu8; 32];
+        assert!(db.activation_add(&a, "alice", &act_mac, 2_000, 1_000).unwrap());
+        let share_mac = [0xBBu8; 32];
+        db.share_add(
+            &a,
+            &NewShare {
+                share_id: "s1",
+                user: "alice",
+                mac: &share_mac,
+                fileid: &[7u8; 16],
+                path_hint: "file.txt",
+                perms: "read",
+                password_hash: None,
+                expires_at: None,
+                max_downloads: Some(1),
+                opts: &LinkOptions::default(),
+            },
+        )
+        .unwrap();
+
+        let threads = 8;
+        let run_race = |f: &(dyn Fn() -> bool + Sync)| -> usize {
+            let barrier = Barrier::new(threads);
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..threads)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            f()
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).filter(|&ok| ok).count()
+            })
+        };
+
+        assert_eq!(run_race(&|| db.totp_use(&a, "alice", 11).unwrap()), 1);
+        assert_eq!(
+            run_race(&|| {
+                db.activate(
+                    &a,
+                    &act_mac,
+                    1_500,
+                    &Activate {
+                        password_hash: Some("new-hash"),
+                        totp: None,
+                    },
+                )
+                .unwrap()
+                .is_some()
+            }),
+            1
+        );
+        assert_eq!(run_race(&|| db.share_hit(&a, "s1").unwrap()), 1);
+    }
 }

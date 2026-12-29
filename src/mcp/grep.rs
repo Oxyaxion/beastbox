@@ -362,4 +362,20 @@ mod tests {
         assert_eq!(above.matches.len(), 3);
         assert!(above.truncated);
     }
+
+    proptest::proptest! {
+        #[test]
+        fn grep_excerpt_and_matcher_never_panic_and_stay_bounded(
+            line in ".{0,400}",
+            needle in ".{1,32}",
+            case_sensitive in proptest::prelude::any::<bool>(),
+        ) {
+            let m = Matcher::new(&needle, case_sensitive);
+            let mut scratch = String::new();
+            if let Some(ch) = m.find_char_index(&line, &mut scratch) {
+                let ex = excerpt(&line, ch, needle.chars().count());
+                proptest::prop_assert!(ex.chars().count() <= EXCERPT_CHARS);
+            }
+        }
+    }
 }

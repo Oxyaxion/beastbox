@@ -1,0 +1,64 @@
+name: FreeBSD Sanitizers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/fs/**"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd-sanitizers:
+    name: FreeBSD ASan test sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: asan
+        name: Run library tests under AddressSanitizer (nightly)
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1
+        with:
+          release: "15"
+          mem: 8192
+          usesh: true
+          prepare: |
+            pkg install -y curl doas
+            pw useradd dev -m -G wheel -s /bin/sh
+            printf 'permit nopass dev\n' > /usr/local/etc/doas.conf
+            kldload zfs || true
+            truncate -s 2G /var/tmp/ztest.img
+            md=$(mdconfig -a -t vnode -f /var/tmp/ztest.img)
+            zpool create -O xattr=sa -O compression=lz4 -O atime=off ztest "/dev/$md"
+            zfs create -o mountpoint=/ztest/tmp -o sync=disabled ztest/tmp
+            chown -R dev /ztest/tmp
+          run: |
+            set -eu
+            chown -R dev "$PWD"
+            su dev -s /bin/sh <<'EOF'
+            set -eu
+            export CARGO_HOME="$PWD/target/.cargo"
+            export TMPDIR=/ztest/tmp
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain nightly
+            . "$CARGO_HOME/env"
+            RUSTFLAGS="-Z sanitizer=address" ASAN_OPTIONS="detect_leaks=0" \
+              cargo +nightly test --locked --target x86_64-unknown-freebsd --lib
+            EOF
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### FreeBSD 15 ASan (\`${GITHUB_SHA::8}\`)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| \`cargo +nightly test --lib\` (AddressSanitizer) | ${{ steps.asan.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -440,4 +440,23 @@ pub(crate) mod tests {
         let reg = Registry::build(&[alpha], state.path()).unwrap();
         assert!(reg.by_name("a").unwrap().snapshots_enabled());
     }
+
+    #[test]
+    fn host_resolution_rejects_hostile_inputs() {
+        let (reg, _a, _b) = two_tenants();
+        proptest::proptest!(|(raw in ".{0,128}")| {
+            if let Ok(ctx) = reg.resolve(&raw) {
+                proptest::prop_assert!(ctx.name() == "alpha" || ctx.name() == "beta");
+                let clean = !raw
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\' | '[' | ']'));
+                proptest::prop_assert!(clean, "hostile host resolved: {raw:?}");
+                let host = raw.split(':').next().unwrap_or("").to_ascii_lowercase();
+                proptest::prop_assert!(
+                    host.ends_with(".alpha.example") || host.ends_with(".beta.example"),
+                    "unexpected resolved host {raw:?}"
+                );
+            }
+        });
+    }
 }

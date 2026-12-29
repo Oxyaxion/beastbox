@@ -87,7 +87,10 @@ proptest_step() {
         unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
         accounts_model hiding_removes_exactly_the_hidden type_order_is_total favorite_order_is_total looks_text_holds \
         move_takes_the_first_free_name other_site_rule notes_sanitizers_never_escape_or_panic \
-        arbitrary_parser_input_never_panics token_access_rules_hold
+        arbitrary_parser_input_never_panics token_access_rules_hold cookie_bytes_and_tenants_are_bound \
+        after_login_is_bounded snapshot_name_property closed_tenant_opens_nothing safepath_invariants_hold \
+        markdown_never_emits_dangerous_html drop_name_invariants_hold parse_range_bounds_hold \
+        grep_excerpt_and_matcher_never_panic_and_stay_bounded host_resolution_rejects_hostile_inputs
 }
 
 litmus_step() {

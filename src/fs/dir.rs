@@ -162,8 +162,9 @@ impl DirReader {
             if ent.is_null() {
                 return None;
             }
-            // SAFETY: `ent` is valid until the next readdir; d_name is NUL-terminated.
+            // SAFETY: `ent` is valid until the next readdir.
             let dtype = unsafe { (*ent).d_type };
+            // SAFETY: `ent` is valid until the next readdir and `d_name` is NUL-terminated.
             let cname = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) }.to_owned();
             let Ok(name) = cname.to_str() else {
                 self.skipped += 1;
@@ -220,6 +221,8 @@ impl Root {
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             fd: self.fd.try_clone()?,
+            #[cfg(test)]
+            fault: self.fault.clone(),
         })
     }
 
@@ -309,6 +312,14 @@ impl Root {
             let fd = self.open_any(p.as_ref())?;
             xattr_set(fd.as_fd(), XATTR_ETAG, &FileId::random()?.0)?;
         }
+        debug_assert!(
+            self.open_any(dir)
+                .and_then(|f| xattr_get(f.as_fd(), XATTR_ETAG))
+                .ok()
+                .flatten()
+                .is_some(),
+            "renew_etags must leave a valid ETag xattr on the target folder"
+        );
         Ok(())
     }
 

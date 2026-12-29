@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC1091,SC2034
 #
 # PROVIDE: beastbox
 # REQUIRE: LOGIN NETWORKING
@@ -14,12 +15,12 @@
 
 name=beastbox
 rcvar=beastbox_enable
-load_rc_config $name
+load_rc_config "$name"
 
-: ${beastbox_enable:=NO}
-: ${beastbox_runas:=beastbox}
-: ${beastbox_config:=/usr/local/etc/beastbox.toml}
-: ${beastbox_logfile:=/var/log/beastbox/beastbox.log}
+: "${beastbox_enable:=NO}"
+: "${beastbox_runas:=beastbox}"
+: "${beastbox_config:=/usr/local/etc/beastbox.toml}"
+: "${beastbox_logfile:=/var/log/beastbox/beastbox.log}"
 
 pidfile=/var/run/beastbox/daemon.pid
 procname=/usr/sbin/daemon
@@ -30,8 +31,8 @@ start_precmd=beastbox_prestart
 
 beastbox_prestart()
 {
-	install -d -o ${beastbox_runas} -g ${beastbox_runas} -m 0700 /var/run/beastbox /var/db/beastbox
-	install -d -o ${beastbox_runas} -g ${beastbox_runas} -m 0750 $(dirname ${beastbox_logfile})
+	install -d -o "${beastbox_runas}" -g "${beastbox_runas}" -m 0700 /var/run/beastbox /var/db/beastbox
+	install -d -o "${beastbox_runas}" -g "${beastbox_runas}" -m 0750 "$(dirname "${beastbox_logfile}")"
 }
 
 run_rc_command "$1"

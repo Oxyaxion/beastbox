@@ -81,10 +81,18 @@ jobs:
       - id: js
         name: Run JavaScript tests
         run: node --test 'tests/js/*.test.mjs'
-      - name: Install supply-chain tools
+      - id: shellcheck
+        name: Lint shell scripts and rc.d service
+        run: shellcheck -S warning scripts/*.sh rc/beastbox
+      - name: Install supply-chain and workflow tools
         uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
-          tool: cargo-deny,cargo-vet,cargo-machete
+          tool: cargo-deny,cargo-vet,cargo-machete,actionlint,zizmor
+      - id: workflows
+        name: Audit GitHub Actions workflows
+        run: |
+          actionlint
+          zizmor .github/workflows/
       - id: deny
         name: Check licenses, advisories, sources, duplicates
         run: cargo deny check
@@ -105,6 +113,8 @@ jobs:
             echo "| --- | --- |"
             echo "| \`cargo fmt --check\` | ${{ steps.fmt.outcome }} |"
             echo "| \`node --test\` | ${{ steps.js.outcome }} |"
+            echo "| \`shellcheck\` | ${{ steps.shellcheck.outcome }} |"
+            echo "| \`actionlint\` + \`zizmor\` | ${{ steps.workflows.outcome }} |"
             echo "| \`cargo deny check\` | ${{ steps.deny.outcome }} |"
             echo "| \`cargo vet --locked\` | ${{ steps.vet.outcome }} |"
             echo "| \`cargo machete\` | ${{ steps.machete.outcome }} |"

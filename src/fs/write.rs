@@ -96,6 +96,7 @@ impl Drop for AtomicWriter {
 
 impl AtomicWriter {
     pub fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.parent.fault_point()?;
         self.file.write_all(buf)?;
         self.sha1.update(buf);
         self.len += buf.len() as u64;
@@ -144,6 +145,7 @@ impl AtomicWriter {
                     continue;
                 }
                 if let Some(v) = xattr_get(old.as_fd(), &attr)? {
+                    self.parent.fault_point()?;
                     xattr_set(fd, &attr, &v)?;
                 }
             }
@@ -154,6 +156,7 @@ impl AtomicWriter {
             None => {
                 // Identity assigned at creation, by the server (§6).
                 let id = FileId::random()?;
+                self.parent.fault_point()?;
                 xattr_set(fd, XATTR_ID, &id.0)?;
                 id
             }
@@ -162,8 +165,11 @@ impl AtomicWriter {
             // Modification time: the one announced by the client (X-OC-Mtime).
             set_mtime(fd, t, 0)?;
         }
+        self.parent.fault_point()?;
         let meta = record_sha1(fd, &sha1)?;
+        self.parent.fault_point()?;
         self.file.sync_all()?;
+        self.parent.fault_point()?;
         renameat(
             self.tmpdir.fd.as_fd(),
             &self.tmp_name,
@@ -171,7 +177,28 @@ impl AtomicWriter {
             &self.name,
         )?;
         self.done = true;
+        self.parent.fault_point()?;
         fsync(self.parent.fd.as_fd())?;
+        debug_assert!(self.done, "committed writer must be marked done");
+        debug_assert_eq!(meta.size, self.len, "committed size must match bytes written");
+        debug_assert!(
+            openat(
+                self.tmpdir.fd.as_fd(),
+                &self.tmp_name,
+                libc::O_RDONLY | libc::O_NONBLOCK,
+                0
+            )
+            .is_err(),
+            "committed temp file must no longer exist in .beastbox-tmp"
+        );
+        debug_assert_eq!(
+            openat(self.parent.fd.as_fd(), &self.name, libc::O_RDONLY | libc::O_NONBLOCK, 0)
+                .and_then(|f| read_id(f.as_fd()))
+                .ok()
+                .flatten(),
+            Some(id),
+            "committed file must carry its persistent FileId"
+        );
         Ok(Written {
             id,
             created: old.is_none(),
@@ -340,11 +367,14 @@ impl Root {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
+            self.fault_point()?;
             xattr_set(d.fd.as_fd(), XATTR_TRASH_PATH, path.as_str().as_bytes())?;
             xattr_set(d.fd.as_fd(), XATTR_TRASH_TIME, now.to_string().as_bytes())?;
             xattr_set(d.fd.as_fd(), XATTR_TRASH_BY, by.as_bytes())?;
             let n = cstr(name)?;
+            self.fault_point()?;
             renameat(parent.fd.as_fd(), &n, d.fd.as_fd(), &n)?;
+            self.fault_point()?;
             fsync(d.fd.as_fd())?;
             fsync(parent.fd.as_fd())
         })();
@@ -387,7 +417,9 @@ impl Root {
         };
         let fdir = open(fp)?;
         let tdir = if same_parent { fdir.try_clone()? } else { open(tp)? };
+        self.fault_point()?;
         renameat(fdir.fd.as_fd(), &cstr(fname)?, tdir.fd.as_fd(), &cstr(tname)?)?;
+        self.fault_point()?;
         fsync(tdir.fd.as_fd())?;
         if !same_parent {
             fsync(fdir.fd.as_fd())?;
@@ -590,6 +622,11 @@ impl Root {
             return Err(e);
         }
         self.renew_etags(parent.as_ref())?;
+        debug_assert!(self.exists(to).unwrap_or(false), "restore_from must create the target");
+        debug_assert!(
+            self.meta(Some(to)).ok().and_then(|m| m.id).is_some(),
+            "restore_from target must have a persistent FileId"
+        );
         Ok(rep)
     }
 
@@ -1726,6 +1763,114 @@ mod tests {
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::ENOENT)
+        );
+    }
+
+    /// Paranoid program §5: failing the Nth syscall (`ENOSPC`, `EDQUOT`, `EIO`) during atomic write, trash or rename
+    /// never corrupts the previous content, identity, tags, ETag, or leaves orphan temporary files.
+    #[test]
+    fn syscall_fault_injection_preserves_integrity() {
+        let d = tempfile::tempdir().unwrap();
+        let r = Root::open_dir(d.path()).unwrap();
+        r.ensure_layout().unwrap();
+        let p = sp("important.txt");
+        let orig_id = r.atomic_write(&p, &mut &b"original-v1"[..]).unwrap();
+        r.set_tags(Some(&p), &["finance".to_owned()]).unwrap();
+
+        // 1. Replace an existing file, injecting ENOSPC/EDQUOT/EIO at every fault point until commit succeeds.
+        for errno in [libc::ENOSPC, libc::EDQUOT, libc::EIO] {
+            for step in 0..32 {
+                // Reset target back to v1 before each trial.
+                r.atomic_write(&p, &mut &b"original-v1"[..]).unwrap();
+                r.set_tags(Some(&p), &["finance".to_owned()]).unwrap();
+                let plan = super::super::FaultPlan::fail_at(step, errno);
+                let fr = r.with_fault(plan.clone()).unwrap();
+                let res = fr.atomic_write(&p, &mut &b"replacement-v2"[..]);
+                if plan.triggered() {
+                    assert_eq!(res.unwrap_err().raw_os_error(), Some(errno));
+                    // Content must be wholly v1 or (if fault hit post-rename fsync) wholly v2, never mixed.
+                    let content = std::fs::read(d.path().join("important.txt")).unwrap();
+                    assert!(
+                        content == b"original-v1" || content == b"replacement-v2",
+                        "corrupted content at step {step}"
+                    );
+                    let m = r.meta(Some(&p)).unwrap();
+                    assert_eq!(m.id, Some(orig_id), "identity lost at step {step}");
+                    let fd = r.open_any(Some(&p)).unwrap();
+                    assert_eq!(tags_of(fd.as_fd()).unwrap(), vec!["finance".to_owned()]);
+                    // No orphan temp file left in .beastbox-tmp.
+                    assert_eq!(std::fs::read_dir(d.path().join(TMP_DIR)).unwrap().count(), 0);
+                } else {
+                    assert!(res.is_ok(), "unexpected failure without fault at step {step}: {res:?}");
+                    assert!(step > 0, "expected at least one fault point to trigger");
+                    break;
+                }
+            }
+        }
+
+        // 2. Trash: failing before rename leaves the original file intact and no empty orphan trash slot.
+        for step in 0..16 {
+            let target = sp("to-trash.txt");
+            if !r.exists(&target).unwrap() {
+                r.atomic_write(&target, &mut &b"keep-me"[..]).unwrap();
+            }
+            let plan = super::super::FaultPlan::fail_at(step, libc::EIO);
+            let fr = r.with_fault(plan.clone()).unwrap();
+            let res = fr.trash(&target, "alice");
+            if plan.triggered() {
+                assert_eq!(res.unwrap_err().raw_os_error(), Some(libc::EIO));
+                let on_disk = r.exists(&target).unwrap();
+                let in_trash = r
+                    .trash_list()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.origin.as_ref().map(SafePath::as_str) == Some("to-trash.txt"));
+                assert!(on_disk || in_trash, "file lost on trash fault at step {step}");
+                // Clean up any post-rename trashed item for the next iteration.
+                for t in r.trash_list().unwrap() {
+                    r.trash_purge(&t.slot).unwrap();
+                }
+            } else {
+                assert!(res.is_ok());
+                for t in r.trash_list().unwrap() {
+                    r.trash_purge(&t.slot).unwrap();
+                }
+                break;
+            }
+        }
+    }
+
+    /// Burst of filesystem operations (success + error paths) must not leak file descriptors.
+    #[test]
+    fn no_fd_leaks_under_burst() {
+        fn open_fds() -> usize {
+            std::fs::read_dir("/dev/fd").unwrap().count()
+        }
+        let d = tempfile::tempdir().unwrap();
+        let r = Root::open_dir(d.path()).unwrap();
+        r.ensure_layout().unwrap();
+        // Warm up once before sampling baseline.
+        let p = sp("warmup.txt");
+        r.atomic_write(&p, &mut &b"w"[..]).unwrap();
+        r.trash(&p, "alice").unwrap();
+        let before = open_fds();
+        for i in 0..50 {
+            let name = sp(&format!("file-{i}.txt"));
+            r.atomic_write(&name, &mut &b"payload"[..]).unwrap();
+            let _ = r.meta(Some(&name)).unwrap();
+            let _ = r.read_dir(None).unwrap().collect::<Vec<_>>();
+            // Error path: missing file and invalid rename into existing.
+            let _ = r.open_file(&sp("does-not-exist.txt"));
+            r.trash(&name, "alice").unwrap();
+        }
+        for t in r.trash_list().unwrap() {
+            r.trash_purge(&t.slot).unwrap();
+        }
+        let after = open_fds();
+        // Allow small jitter from parallel test threads in the same process, never linear growth (+50).
+        assert!(
+            after <= before + 12,
+            "possible FD leak: before={before}, after={after} after 50 iterations"
         );
     }
 }

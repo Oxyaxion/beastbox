@@ -1485,4 +1485,28 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn concurrent_used_flows_first_use_has_one_winner() {
+        use std::sync::Barrier;
+        let (reg, _a, _b) = two_tenants();
+        let a = reg.by_name("alpha").unwrap();
+        let f = flow(&a);
+        let used = UsedFlows::default();
+        let threads = 8;
+        let barrier = Barrier::new(threads);
+        let winners = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        used.first_use(&f, NOW)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).filter(|&ok| ok).count()
+        });
+        assert_eq!(winners, 1);
+        assert!(used.is_used(&f));
+    }
 }

@@ -102,4 +102,28 @@ mod tests {
         let (parent, name) = p.split_parent();
         assert_eq!((parent.unwrap().as_str(), name), ("a/b", "c.txt"));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn safepath_invariants_hold(raw in ".{0,256}") {
+            if let Ok(p) = SafePath::new(&raw) {
+                proptest::prop_assert_eq!(SafePath::new(p.as_str()).ok(), Some(p.clone()));
+                proptest::prop_assert!((1..=super::MAX_DEPTH).contains(&p.depth()));
+                let parts: Vec<&str> = p.as_str().split('/').collect();
+                proptest::prop_assert_eq!(parts.len(), p.depth());
+                proptest::prop_assert!(!crate::fs::RESERVED.contains(&parts[0]));
+                for seg in &parts {
+                    proptest::prop_assert!(!seg.is_empty() && *seg != "." && *seg != "..");
+                    proptest::prop_assert!(seg.len() <= 255);
+                    proptest::prop_assert!(!seg.chars().any(|c| c == '\\' || c == '\0' || c.is_control()));
+                }
+                let (parent, name) = p.split_parent();
+                let rebuilt = match parent {
+                    Some(par) => format!("{}/{name}", par.as_str()),
+                    None => name.to_owned(),
+                };
+                proptest::prop_assert_eq!(rebuilt, p.as_str());
+            }
+        }
+    }
 }

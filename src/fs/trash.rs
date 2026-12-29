@@ -503,12 +503,14 @@ mod tests {
         let mut fd = std::fs::File::open(&cur).unwrap();
         for i in 0..160u32 {
             let name = std::ffi::CString::new(format!("d{i}")).unwrap();
+            // SAFETY: `fd` is a live directory descriptor and `name` is a valid C string.
             let rc = unsafe { libc::mkdirat(fd.as_raw_fd(), name.as_ptr(), 0o700) };
             assert_eq!(rc, 0, "mkdirat {i}");
             let sub = super::super::openat(fd.as_fd(), &name, libc::O_RDONLY | libc::O_DIRECTORY, 0).unwrap();
             if i % 40 == 0 {
                 let f = super::super::openat(sub.as_fd(), c"leaf.txt", libc::O_CREAT | libc::O_WRONLY, 0o600).unwrap();
                 drop(f);
+                // SAFETY: `sub` is a live directory descriptor and both C strings are valid.
                 let _ = unsafe { libc::symlinkat(c"/etc/passwd".as_ptr(), sub.as_raw_fd(), c"l".as_ptr()) };
             }
             fd = std::fs::File::from(sub);

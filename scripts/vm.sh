@@ -251,7 +251,7 @@ binary() {
     dev
     sync
     step "release binary (built in the VM)"
-    vssh "$ENV && ${ver:+BEASTBOX_VERSION='$ver' }cargo build --release --locked" >/dev/null
+    vssh "$ENV && RUSTFLAGS='--remap-path-prefix=/home/dev/beastbox=/beastbox --remap-path-prefix=/home/dev/.cargo=/cargo' ${ver:+BEASTBOX_VERSION='$ver' }cargo build --release --locked" >/dev/null
     mkdir -p "$top/target/ci"
     vscp dev@127.0.0.1:/ram/target/release/beastbox "$top/target/ci/beastbox"
     echo "release binary: target/ci/beastbox"

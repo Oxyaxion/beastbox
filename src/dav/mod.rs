@@ -1094,4 +1094,18 @@ mod tests {
         assert_eq!(href("/b/", None, true), "/b/");
         assert_eq!(xml_attr_escape("\"><x"), "&quot;&gt;&lt;x");
     }
+
+    proptest::proptest! {
+        #[test]
+        fn parse_range_bounds_hold(
+            header in "(bytes=[0-9]{0,20}-[0-9]{0,20}|.{0,40})",
+            size in proptest::prelude::any::<u64>(),
+        ) {
+            if let Some(Ok((start, end))) = parse_range(&header, size) {
+                proptest::prop_assert!(size > 0);
+                proptest::prop_assert!(start <= end);
+                proptest::prop_assert!(end < size);
+            }
+        }
+    }
 }

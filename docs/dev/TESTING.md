@@ -11,6 +11,8 @@ says what is required and how to run it.
 |---|---|---|
 | Unit | the logic, its limits (at, below, above every bound) and its refusals | next to the code (`#[cfg(test)]`) |
 | End to end | through the real router: success, refusal, **other user and other tenant**, read-only mode, hostile input | `src/http.rs`, `src/web/tests.rs` |
+| Robustness & invariants | syscall fault injection (`FaultPlan`), `debug_assert!` post-conditions, FD-leak check, SQLite migration + `integrity_check`/`foreign_key_check`, concurrent single-use races, MCP schema contract | `src/fs/write.rs`, `src/db/mod.rs`, `src/auth/oidc.rs`, `src/mcp/tests.rs` |
+| Heavy / memory budget | streaming RSS budget and CLI tests on ZFS; kept in `tests/` so `cargo mutants -- --lib` does not re-run them on every mutant | `tests/streaming_budget.rs`, `tests/cli.rs` |
 | Property (`proptest`) | the feature's rules as properties; a **model-based test** for anything with state | `dav::model`, `nc::share_model` |
 | Fuzzing | a target for every parser of client input; new routes added to the `http` target | `fuzz/fuzz_targets/` |
 | Regression | every defect: the crashing input kept in the corpus and a unit test | corpus `regress-*`, tests named after the defect |
@@ -50,7 +52,11 @@ PROPTEST_CASES=3000 cargo test --lib -- _the_model alpha_never_touches_beta logi
   second_step_model a_code_is_accepted_once ip_key_is_the_64 constant_time_eq_is_equality \
   unknown_failures_never_lock_unrelated_accounts parse_never_panics_and_round_trips client_values_never_panic \
   accounts_model hiding_removes_exactly_the_hidden type_order_is_total favorite_order_is_total looks_text_holds \
-  move_takes_the_first_free_name other_site_rule token_access_rules_hold   # long property runs, before a release
+  move_takes_the_first_free_name other_site_rule notes_sanitizers_never_escape_or_panic \
+  arbitrary_parser_input_never_panics token_access_rules_hold cookie_bytes_and_tenants_are_bound \
+  after_login_is_bounded snapshot_name_property closed_tenant_opens_nothing safepath_invariants_hold \
+  markdown_never_emits_dangerous_html drop_name_invariants_hold parse_range_bounds_hold \
+  grep_excerpt_and_matcher_never_panic_and_stay_bounded host_resolution_rejects_hostile_inputs   # long property runs, before a release
 cargo +nightly fuzz run http -- -timeout=10 -max_total_time=600 -jobs=3 -workers=3
 cargo +nightly fuzz cmin http                      # then put back the regress-* inputs cmin dropped
 cargo llvm-cov --lib --html                        # coverage, report in target/llvm-cov/html/index.html
@@ -69,10 +75,11 @@ always `-timeout=10` (the default of 20 minutes per input hides a hang).
 
 | When | What | Time |
 |---|---|---|
-| Draft PR / push | GitHub CI (`hygiene` + `linux-checks`): private-term check, `cargo fmt --check`, `node --test`, `cargo deny check`, `cargo vet --locked`, `cargo machete` (also weekly `schedule` for advisories) | ~20 s |
-| Ready PR / `main` | GitHub CI (`freebsd-tests` via `scripts/check.sh --pr`): FreeBSD 15 VM running `clippy` (normal + `fuzzing`), `cargo geiger`, `cargo test` (including CLI on ZFS), `check-names`, `fuzz_seeds`, `cargo llvm-cov` coverage floors, extended `proptest` (500 cases), and `litmus` WebDAV compliance; followed by `PR Agent` review once all checks pass | ~10–12 min |
+| Draft PR / push | GitHub CI (`hygiene` + `linux-checks`): private-term check, `cargo fmt --check`, `node --test`, `shellcheck` (`scripts/*.sh`, `rc/beastbox`), `actionlint` + `zizmor`, `cargo deny check`, `cargo vet --locked`, `cargo machete` (also weekly `schedule` for advisories) | ~25 s |
+| Ready PR / `main` | GitHub CI (`freebsd-tests` via `scripts/check.sh --pr`): FreeBSD 15 VM running `clippy` (normal + `fuzzing`, with `undocumented_unsafe_blocks`, `unreachable`, `todo`, `unimplemented`, `dbg_macro`, `mem_forget` denied), `cargo geiger`, `cargo test` (including CLI on ZFS and `tests/streaming_budget.rs`), `check-names`, `fuzz_seeds`, `cargo llvm-cov` coverage floors, extended `proptest` (500 cases), and `litmus` WebDAV compliance; followed by `PR Agent` review once all checks pass | ~10–12 min |
+| `main` (`src/fs/**` or `Cargo.lock`) / manual | GitHub CI (`sanitizers.yml` / `freebsd-sanitizers`): FreeBSD 15 VM running `cargo +nightly test --lib` under AddressSanitizer (`-Z sanitizer=address`), covering `src/fs/` FFI `unsafe` and bundled SQLite C only when relevant code/dependencies change (never idle on schedule, never slowing down PRs or local releases) | ~10–15 min |
 | Local quick check | `scripts/vm.sh ci` (`scripts/check.sh`): all quick gates + coverage floors in the local throwaway VM | 3–5 min |
-| Every release | `scripts/release.sh X.Y.Z` → `scripts/vm.sh ci --long` in the throwaway VM (nothing is compiled or measured on the bench host, it hosts the bench): + long property runs (27 proptests × 3,000 cases), fuzz (`http` 10 min on 3 workers, the other 10 targets 60 s each), `litmus` against a server of the code started inside the VM, mutation testing of the **core** changed since the last tag (not page rendering: `web/mod.rs`, `web/render.rs`, held by end to end tests and the audit; `web/guard.rs` IS mutated), and the release binary the bench then runs | a few hours |
+| Every release | `scripts/release.sh X.Y.Z` → `scripts/vm.sh ci --long` in the throwaway VM (nothing is compiled or measured on the bench host, it hosts the bench): + long property runs (all proptests × 3,000 cases), fuzz (`http` 10 min on 3 workers, the other 10 targets 60 s each), `litmus` against a server of the code started inside the VM, mutation testing of the **core** changed since the last tag (not page rendering: `web/mod.rs`, `web/render.rs`, held by end to end tests and the audit; `web/guard.rs` IS mutated), and the hardened release binary (`overflow-checks = true`, `--remap-path-prefix`, ELF `PIE`/`GNU_RELRO`/NX check, deterministic `--mtime`, optional `minisign` signature via `BEASTBOX_MINISIGN_KEY`) | a few hours |
 | Now and then, overnight | long fuzz of every target, mutation testing of whole modules; then `scripts/bench-report.py record-…` | idle machine |
 
 The test report is versioned: at each tag, after `scripts/vm.sh ci --long` (results and run records copied back from the VM):
@@ -83,9 +90,10 @@ The test report is versioned: at each tag, after `scripts/vm.sh ci --long` (resu
 ## GitHub CI (`.github/workflows/`)
 
 - `ci.yml` runs read-only check jobs (`permissions: contents: read`) and writes results to `$GITHUB_STEP_SUMMARY` (never PR comments):
-  - **Draft PRs**: only `hygiene` (`scripts/check-private.py` against `secrets.PRIVATE_TERMS`) and `linux-checks` (`fmt`, JS tests, `deny`, `vet`, `machete`).
+  - **Draft PRs**: only `hygiene` (`scripts/check-private.py` against `secrets.PRIVATE_TERMS`) and `linux-checks` (`fmt`, JS tests, `shellcheck`, `actionlint`, `zizmor`, `deny`, `vet`, `machete`).
   - **Ready for review PRs** (and pushes to `main`): adds `freebsd-tests` (`vmactions/freebsd-vm`, FreeBSD 15 + ZFS pool + `scripts/check.sh --pr`) so coverage floors, `geiger`, extended `proptest`, and `litmus` are already proven before merge.
   - **`pr-review`** (`The-PR-Agent/pr-agent` with `.pr_agent.toml`): runs only after all check jobs pass on a non-draft internal PR (`auto_describe = false`, review + suggestions only).
+- `sanitizers.yml` runs `freebsd-sanitizers` (`cargo +nightly test --lib` under AddressSanitizer on FreeBSD 15) on pushes to `main` touching `src/fs/**` or `Cargo.lock`, and on manual `workflow_dispatch`.
 - `pr-agent.yml` handles manual `/review` and `/improve` comments by repo maintainers.
 
 ## Local CI: a throwaway FreeBSD VM (`scripts/vm.sh`)
@@ -172,10 +180,15 @@ Ordered; each completed step's numbers live in `VALIDATION.md` and `docs/bench/`
    query or page): no mutant models it, so "kills nothing" is judged by hand there, never removed on that alone.
 4. Done: model and isolation proptests (`dav::model`, `nc::share_model`, `alpha_never_touches_beta`, `alice_never_touches_bob`,
    `accounts_model`, `second_step_model`, `restore_never_touches_the_current_tree`, etc.).
-5. Remaining: disk fault injection in `fs/` (test builds only): fail the Nth system call of each operation (full disk, I/O error,
-   failed `fsync`) and check the old content, identities, ETags and trash.
-6. Remaining: internal invariants (`debug_assert!`) after a write, an ETag propagation, a restore.
+5. Done: disk fault injection in `fs/` (test builds only, zero global state via `fs::FaultPlan` on `Root`): fails the Nth
+   system call of atomic writes and trash (`ENOSPC`, `EDQUOT`, `EIO`) and checks that the old content, identities, tags,
+   trash, and `.beastbox-tmp/` stay clean (`fs::write::tests::syscall_fault_injection_preserves_integrity`).
+6. Done: internal invariants (`debug_assert!`) after an atomic write commit, an ETag propagation (`renew_etags`), and a
+   restore (`restore_from`); plus FD-leak burst check (`no_fd_leaks_under_burst`), SQLite v1→current migration with
+   `PRAGMA integrity_check` and `foreign_key_check`, concurrent single-use races (`totp_use`, `activate`, `share_hit`,
+   OIDC `UsedFlows`), MCP tool schema contract validation, and streaming RSS budget (`tests/streaming_budget.rs`).
 7. Done: front end audit (`web::audit`, 28 rendered pages checked for well-formed HTML, unique ids, labels, `alt`, button
    types, CSRF on every POST form, no inline script, style or handler, `rel="noopener"`, no class missing from the CSS and
    no CSS class unused, no `innerHTML`/`eval`/`document.write` in the scripts) + `tests/js/*.test.mjs`.
-8. Ongoing: overnight fuzz campaigns; later, differential tests against a reference Nextcloud.
+8. Ongoing: overnight fuzz campaigns, ASan test sweeps on `src/fs/**` or `Cargo.lock` changes (`sanitizers.yml`); later,
+   differential tests against a reference Nextcloud and optional headless CSP smoke checks.

@@ -615,4 +615,27 @@ mod tests {
         assert_eq!(m("abc", &[]), "abc");
         assert_eq!(m("", &["a"]), "");
     }
+
+    proptest::proptest! {
+        #[test]
+        fn markdown_never_emits_dangerous_html(
+            src in ".{0,256}",
+            url in ".{0,128}",
+        ) {
+            if safe_url(&url) {
+                let low = url.trim().to_ascii_lowercase();
+                proptest::prop_assert!(!low.starts_with("javascript:"));
+                proptest::prop_assert!(!low.starts_with("vbscript:"));
+                proptest::prop_assert!(!low.starts_with("data:"));
+            }
+            let combined = format!("{src}\n[link]({url})\n![img]({url})\n<script>alert(1)</script>");
+            let out = markdown(&combined).to_ascii_lowercase();
+            proptest::prop_assert!(!out.contains("<script"));
+            proptest::prop_assert!(!out.contains("<iframe"));
+            proptest::prop_assert!(!out.contains("<img"));
+            proptest::prop_assert!(!out.contains("href=\"javascript:"));
+            proptest::prop_assert!(!out.contains("href=\"vbscript:"));
+            proptest::prop_assert!(!out.contains("href=\"data:"));
+        }
+    }
 }
