@@ -29,7 +29,6 @@ done
 H=${BEASTBOX_HOST:-bench}
 J=${BEASTBOX_JAIL_IP:?set BEASTBOX_JAIL_IP in scripts/local.env}
 TH=${BEASTBOX_TEST_HOST:-files.alpha.test}
-R='~/git/beastbox'
 die() { echo "release: $*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
 
@@ -55,7 +54,6 @@ for lock in ("Cargo.lock", "fuzz/Cargo.lock"):
 EOF
 git diff --stat
 
-c=$(git rev-parse --short HEAD)
 if [ -z "$reuse" ]; then
     step "every gate, long campaign in a throwaway VM (nothing runs on $H)"
     scripts/vm.sh ci --long --jobs "${BEASTBOX_MUTANTS_JOBS:-2}" || die "a gate failed (see above)"
