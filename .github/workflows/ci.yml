@@ -87,7 +87,15 @@ jobs:
       - name: Install supply-chain and workflow tools
         uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
         with:
-          tool: cargo-deny,cargo-vet,cargo-machete,actionlint,zizmor
+          tool: cargo-deny,cargo-vet,cargo-machete,zizmor
+      - name: Install actionlint
+        run: |
+          curl -fsSL -o /tmp/actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          sudo install -m 0755 /tmp/actionlint /usr/local/bin/actionlint
+          rm -f /tmp/actionlint /tmp/actionlint.tar.gz
       - id: workflows
         name: Audit GitHub Actions workflows
         run: |
