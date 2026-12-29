@@ -149,7 +149,7 @@ fn pump(source: &mut File, writer: &mut AtomicWriter) -> io::Result<()> {
 
 fn collision(e: &io::Error) -> bool {
     is_refused(e, Refused::Precondition)
-        || e.kind() == io::ErrorKind::IsADirectory
+        || matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::IsADirectory)
         || matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ELOOP | libc::EMLINK))
 }
 
@@ -325,12 +325,9 @@ impl Root {
         let stamp = super::date_stamp(source.meta(Some(path))?.mtime);
         for attempt in 1..=COPY_ATTEMPTS {
             let target = copy_path(path, &stamp, attempt, true)?;
-            if path_exists(self, &target)? {
-                continue;
-            }
             match self.restore_from(&source, path, &target) {
                 Ok(_) => return Ok(target),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists || collision(&e) => {}
+                Err(e) if collision(&e) => {}
                 Err(e) => return Err(e),
             }
         }

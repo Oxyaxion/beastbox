@@ -453,4 +453,57 @@ mod router_tests {
         );
         assert!(!ro.a_root.path().join("alice/f").exists());
     }
+
+    #[tokio::test]
+    async fn scoped_upload_does_not_purge_other_expired_uploads() {
+        let e = env();
+        let full = basic("alice", &token(&e, "alpha"));
+        let full_h = [A, ("authorization", full.as_str())];
+        let old_up = "/remote.php/dav/uploads/alice/old-unscoped";
+        assert_eq!(send(&e.app, "MKCOL", old_up, &full_h, b"").await.0, StatusCode::CREATED);
+        // Backdate the staging folder past UPLOAD_MAX_AGE (24h).
+        let old_dir = e.a_root.path().join("alice/.beastbox-uploads/old-unscoped");
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        std::fs::File::open(&old_dir).unwrap().set_modified(past).unwrap();
+
+        let t = e.state.registry.by_name("alpha").unwrap();
+        let scoped_tok = crate::auth::new_app_password_with_access(
+            &e.state.db,
+            &t,
+            "alice",
+            "scoped",
+            &crate::auth::TokenAccess {
+                read_only: false,
+                scopes: vec![crate::fs::SafePath::new("sub").unwrap()],
+            },
+        )
+        .unwrap();
+        let scoped = basic("alice", &scoped_tok);
+        let scoped_h = [A, ("authorization", scoped.as_str())];
+        assert_eq!(
+            send(
+                &e.app,
+                "MKCOL",
+                "/remote.php/dav/uploads/alice/scoped-new",
+                &scoped_h,
+                b""
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert!(
+            old_dir.exists(),
+            "scoped key must not purge another scope's expired upload"
+        );
+
+        // An unscoped key still purges expired uploads.
+        assert_eq!(
+            send(&e.app, "MKCOL", "/remote.php/dav/uploads/alice/full-new", &full_h, b"")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert!(!old_dir.exists(), "unscoped key should purge expired uploads");
+    }
 }

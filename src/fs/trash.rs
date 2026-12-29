@@ -521,4 +521,15 @@ mod tests {
         assert!(r.trash_list().unwrap().is_empty());
         assert!(std::path::Path::new("/etc/passwd").exists());
     }
+
+    #[test]
+    fn dotfile_restore_collision_keeps_dot_prefix() {
+        let (_d, r) = setup();
+        r.atomic_write(&sp(".env"), &mut &b"old"[..]).unwrap();
+        r.trash(&sp(".env"), "alice").unwrap();
+        r.atomic_write(&sp(".env"), &mut &b"new"[..]).unwrap();
+        let slot = r.trash_list().unwrap()[0].slot.clone();
+        let restored = r.trash_restore(&slot).unwrap();
+        assert_eq!(restored.as_str(), ".env (restored)");
+    }
 }

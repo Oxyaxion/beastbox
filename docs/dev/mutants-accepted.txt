@@ -63,3 +63,13 @@ src/mcp/tools.rs: delete ! in grep  # async warm-up optimization only: index.sea
 src/mcp/grep.rs: replace & with | in scan_paths  # deadline polling cadence (every 256 lines vs never inside the loop): bounded 1 MiB files finish in milliseconds in tests and outer loop checks deadline per file
 src/mcp/grep.rs: replace == with != in scan_paths  # same deadline polling cadence inside the per-line loop
 src/mcp/grep.rs: replace & with ^ in scan_paths  # same deadline polling cadence inside the per-line loop
+src/fs/snapshots.rs: replace | with ^ in snapshot_root  # O_RDONLY is 0: or and xor give the same flags
+src/fs/snapshots.rs: replace | with & in snapshot_root  # O_RDONLY is 0: opening a non-dir without O_DIRECTORY still fails with ENOTDIR on the immediate child openat/kind_at
+src/fs/snapshots.rs: replace | with ^ in Root::snapshots_root  # O_RDONLY is 0: or and xor give the same flags
+src/fs/snapshots.rs: replace | with & in Root::snapshots_root  # O_RDONLY is 0: opening a non-dir without O_DIRECTORY still fails with ENOTDIR on the immediate child openat/fdopendir
+src/fs/snapshots.rs: replace | with ^ in Root::trashed_file_fd  # O_RDONLY is 0: or and xor give the same flags
+src/fs/snapshots.rs: replace | with & in Root::trashed_file_fd  # O_RDONLY is 0: trashed_file_fd only opens a regular file just moved by trash_to_slot, never a FIFO
+src/fs/snapshots.rs: replace match guard e.raw_os_error() == Some(libc::ENOENT) with true in path_exists  # parent is already an open directory; only ENOENT or an unprovokable I/O fault can occur on kind_at
+src/fs/snapshots.rs: replace match guard skipped(&e) with true in Root::list_versions  # every provokable snapshot error is already in skipped(&e); only an unprovokable OS fault like EIO escapes it
+src/fs/snapshots.rs: replace match guard collision(&e) with true in Root::restore_snapshot_file  # race-only fallback after the path_exists pre-check (which avoids copying large files before seeing a collision)
+src/fs/snapshots.rs: replace match guard collision(&e) with false in Root::restore_snapshot_file  # same race-only fallback after the path_exists pre-check
