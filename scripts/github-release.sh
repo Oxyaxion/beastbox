@@ -28,7 +28,7 @@ gh release view "v$v" >/dev/null 2>&1 && die "a release for v$v already exists"
 name=beastbox-$v-freebsd15-amd64
 out=target/release-assets
 mtime=$(git log -1 --format=@%ct "v$v")
-rm -rf "$out/$name" && mkdir -p "$out/$name/rc.d" "$out/$name/docs"
+rm -rf "${out:?}/${name:?}" && mkdir -p "$out/$name/rc.d" "$out/$name/docs"
 install -m 0555 "$bin" "$out/$name/beastbox"
 install -m 0555 rc/beastbox "$out/$name/rc.d/beastbox"
 install -m 0644 beastbox.example.toml README.md CHANGELOG.md "$out/$name/"

@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}{{ name }} — {{ lang.t("shared link") }}{% endblock %}
+{% block title %}{% if password_form %}{{ lang.t("Protected link") }}{% else %}{{ name }} — {{ lang.t("shared link") }}{% endif %}{% endblock %}
 {% block meta %}{% if drop || upload %}<meta name="drop" content="{{ drop_url }}">{% endif %}{% endblock %}
 {% block body_attr %} class="invite"{% endblock %}
 {% block content %}

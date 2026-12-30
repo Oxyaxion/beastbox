@@ -444,7 +444,11 @@ pub(crate) mod tests {
     #[test]
     fn host_resolution_rejects_hostile_inputs() {
         let (reg, _a, _b) = two_tenants();
-        proptest::proptest!(|(raw in ".{0,128}")| {
+        let strategy = proptest::prop_oneof![
+            3 => ".{0,128}",
+            1 => "[a-z0-9]{1,10}\\.(alpha|beta)\\.example(:[0-9]{1,5})?",
+        ];
+        proptest::proptest!(|(raw in strategy)| {
             if let Ok(ctx) = reg.resolve(&raw) {
                 proptest::prop_assert!(ctx.name() == "alpha" || ctx.name() == "beta");
                 let clean = !raw

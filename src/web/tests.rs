@@ -475,20 +475,36 @@ async fn share_password_limit_revoke_and_tenant() {
     )
     .await;
     let link = format!("/s/{tok}");
-    // Password asked; no access to the download without it.
+    // Password asked; target name must not leak in <title> or body, and no access to the download without it.
     let (s, h, page) = call(app, "GET", &link, &[A], "").await;
     assert!(s == StatusCode::OK && page.contains("type=\"password\""));
+    assert!(page.contains("<title>Protected link</title>"), "{page}");
+    assert!(
+        !page.contains("rapport.pdf"),
+        "protected link leaked target name: {page}"
+    );
     assert_eq!(h["x-robots-tag"], "noindex, nofollow");
+    // French UI also hides the target name.
+    let (s, _, page_fr) = call(app, "GET", &link, &[A, ("accept-language", "fr")], "").await;
+    assert!(s == StatusCode::OK && page_fr.contains("<title>Lien protégé</title>"));
+    assert!(!page_fr.contains("rapport.pdf"));
     assert_eq!(
         status(app, "GET", &format!("{link}/dl"), &[A]).await,
         StatusCode::NOT_FOUND
     );
-    // Wrong password then the right one.
+    // Wrong password then the right one (wrong password must still not leak the target name).
     let (_, h, page) = call(app, "POST", &link, &[A], "password=faux").await;
     assert!(!h.contains_key("set-cookie") && page.contains("Wrong password"));
+    assert!(
+        !page.contains("rapport.pdf"),
+        "wrong password leaked target name: {page}"
+    );
     let (s, h, _) = call(app, "POST", &link, &[A], "password=secret-du-lien").await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     let pass = h["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    // Once authenticated, the landing page shows the real target name.
+    let (s, _, authed) = call(app, "GET", &link, &[A, ("cookie", pass.as_str())], "").await;
+    assert!(s == StatusCode::OK && authed.contains("<title>rapport.pdf — shared link</title>"));
     // On another domain (other tenant), the same link does not exist.
     assert_eq!(status(app, "GET", &link, &[B]).await, StatusCode::NOT_FOUND);
     assert_eq!(
