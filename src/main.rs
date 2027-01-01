@@ -669,6 +669,10 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
     }
     let mut app = http::App::new(registry, db, settings)?;
     app.net = net;
+    app.metrics = cfg
+        .metrics
+        .as_ref()
+        .map(|_| Arc::new(metrics::Metrics::new(std::time::Instant::now())));
     let app = Arc::new(app);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(cfg.worker_threads)
@@ -720,6 +724,7 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
             }
         });
         let stop = shutdown().shared();
+        let measurements = app.metrics.clone();
         let public = http::serve(
             inner,
             cfg.trusted_proxies.clone(),
@@ -728,14 +733,14 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
             http::router(app),
             stop.clone(),
         );
-        if let Some((listener, peers)) = monitoring {
+        if let Some(((listener, peers), measurements)) = monitoring.zip(measurements) {
             tracing::info!("private metrics listener enabled");
             let private = http::serve(
                 listener,
                 peers,
                 4,
                 http::HEADER_TIMEOUT,
-                metrics::router(std::time::Instant::now()),
+                metrics::router(measurements),
                 stop,
             );
             tokio::join!(public, private);
