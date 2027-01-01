@@ -91,7 +91,8 @@ proptest_step() {
         after_login_is_bounded snapshot_name_property version_mtime_property closed_tenant_opens_nothing safepath_invariants_hold \
         markdown_never_emits_dangerous_html drop_name_invariants_hold parse_range_bounds_hold \
         grep_excerpt_and_matcher_never_panic_and_stay_bounded host_resolution_rejects_hostile_inputs \
-        body_rate_guard_is_monotonic ip_slots_never_exceed_limit_and_clean_up
+        body_rate_guard_is_monotonic ip_slots_never_exceed_limit_and_clean_up \
+        metrics_listener_is_distinct
 }
 
 litmus_step() {
@@ -214,7 +215,7 @@ FLOORS = {
     "nc/share.rs": 94, "nc/notes.rs": 93, "nc/thumb.rs": 95, "db/mod.rs": 92, "etag/mod.rs": 100, "config.rs": 99,
     "dav/upload.rs": 89, "dav/trashbin.rs": 93, "dav/search.rs": 94, "admin/mod.rs": 92,
     "web/mod.rs": 95, "web/guard.rs": 92, "web/oidc.rs": 95, "index/mod.rs": 96, "i18n.rs": 93, "lib.rs": 95,
-    "http.rs": 94, "dav/mod.rs": 94, "dav/write.rs": 94, "nc/mod.rs": 94,
+    "http.rs": 94, "metrics.rs": 95, "dav/mod.rs": 94, "dav/write.rs": 94, "nc/mod.rs": 94,
     "mcp/mod.rs": 98, "mcp/tools.rs": 94, "mcp/grep.rs": 95,
 }
 TOTAL = 94.5

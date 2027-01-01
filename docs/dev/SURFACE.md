@@ -22,12 +22,15 @@ A security review starts here (§0.3). Update at every milestone; reread the dif
 | Listener | Default | Access |
 |---|---|---|
 | Cleartext HTTP | `127.0.0.1:8080` (config `listen`, `0.0.0.0`/`::` refused) | connections accepted **only** from `trusted_proxies` (closed otherwise, logged as `WARN`); pf must double this check; at most `max_connections` (256) at once, the next one is closed; at most 32 concurrent in-flight requests per client IP (IPv6 grouped by `/64`, `MAX_INFLIGHT_PER_IP`, 429 beyond); headers must arrive within 20 s, otherwise the connection is dropped; **every request body** must send a byte at least every 60 s (`BODY_IDLE`) and maintain at least 4 KiB/s average after 30 s (`BODY_RATE_GRACE` / `BODY_MIN_BYTES_PER_SEC`), otherwise it ends in error and the write in progress is thrown away |
+| Monitoring HTTP | Disabled; `[metrics]` defaults to `127.0.0.1:9095` | Separate listener and router, at most four connections and a 20 s header timeout. Only configured `allowed_peers` can connect. For off-jail scrapes, restrict the port with pf and keep it outside the public proxy. |
 
-No TLS (terminated by the reverse proxy). No admin listener (the CLI is a local executable).
+No TLS (terminated by the reverse proxy for client traffic). The administration CLI is a local executable.
 
 ## Routes (deny by default)
 Order: trusted peer → security headers → **tenant resolution** (400 invalid/multiple/contradictory header, 421 unknown host,
 before any routing) → explicit route, otherwise 404; unlisted method 405.
+
+The monitoring router accepts `GET` and `HEAD /metrics` after the TCP peer check. It uses no tenant or client headers.
 
 | Group | Method | Route | Auth |
 |---|---|---|---|

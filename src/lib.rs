@@ -12,6 +12,7 @@ pub mod http;
 pub mod i18n;
 pub mod index;
 pub mod mcp;
+pub mod metrics;
 pub mod nc;
 pub mod tenant;
 pub mod web;

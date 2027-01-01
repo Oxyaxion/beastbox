@@ -57,7 +57,8 @@ PROPTEST_CASES=3000 cargo test --lib -- _the_model alpha_never_touches_beta logi
   after_login_is_bounded snapshot_name_property version_mtime_property closed_tenant_opens_nothing safepath_invariants_hold \
   markdown_never_emits_dangerous_html drop_name_invariants_hold parse_range_bounds_hold \
   grep_excerpt_and_matcher_never_panic_and_stay_bounded host_resolution_rejects_hostile_inputs \
-  body_rate_guard_is_monotonic ip_slots_never_exceed_limit_and_clean_up   # long property runs, before a release
+  body_rate_guard_is_monotonic ip_slots_never_exceed_limit_and_clean_up \
+  metrics_listener_is_distinct   # long property runs, before a release
 cargo +nightly fuzz run http -- -timeout=10 -max_total_time=600 -jobs=3 -workers=3
 cargo +nightly fuzz cmin http                      # then put back the regress-* inputs cmin dropped
 cargo llvm-cov --lib --html                        # coverage, report in target/llvm-cov/html/index.html

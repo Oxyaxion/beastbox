@@ -638,7 +638,7 @@ pub async fn serve(
             () = &mut shutdown => break,
         };
         if !trusted.contains(&addr.ip().to_canonical()) {
-            tracing::warn!(peer = %addr.ip(), "connection refused: peer outside trusted_proxies");
+            tracing::warn!(peer = %addr.ip(), "connection refused: peer outside listener allowlist");
             continue;
         }
         let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -704,6 +704,7 @@ pub mod fuzz {
     pub struct Bench {
         rt: tokio::runtime::Runtime,
         app: Router,
+        metrics: Router,
         base: PathBuf,
         top: Vec<std::ffi::OsString>,
         auth: String,
@@ -878,6 +879,7 @@ pub mod fuzz {
             Bench {
                 rt,
                 app,
+                metrics: crate::metrics::router(std::time::Instant::now()),
                 base,
                 top,
                 auth,
@@ -931,6 +933,7 @@ pub mod fuzz {
             "/web/2fa-setup".to_owned(),
             "/login/code".to_owned(),
             "/login".to_owned(),
+            "/metrics".to_owned(),
             "/".to_owned(),
         ];
         let prefix = &prefixes[usize::from(*route) % prefixes.len()];
@@ -995,6 +998,18 @@ pub mod fuzz {
             req = req.header("content-length", body.len().to_string());
         }
         let Ok(req) = req.body(Body::from(body)) else { return };
+        if req.uri().path() == "/metrics" {
+            b.rt.block_on(async {
+                let public = send(&b.app, req_without_body(&req)).await;
+                assert_eq!(public.status(), StatusCode::NOT_FOUND);
+                let expected = match *req.method() {
+                    axum::http::Method::GET | axum::http::Method::HEAD => StatusCode::OK,
+                    _ => StatusCode::METHOD_NOT_ALLOWED,
+                };
+                assert_eq!(send(&b.metrics, req).await.status(), expected);
+            });
+            return;
+        }
         // Oracle "never access without credentials" (TESTING.md): the surface a path needs, and whether this request
         // carries valid credentials for it (the bench's app password and session are alpha's: worthless on beta).
         let path = req.uri().path().to_owned();
@@ -1028,6 +1043,14 @@ pub mod fuzz {
         if let Some((what, false)) = needs {
             assert!(!res.is_success(), "{res} on {path} without a valid {what}");
         }
+    }
+
+    fn req_without_body(req: &Request) -> Request {
+        let mut public = Request::new(Body::empty());
+        *public.method_mut() = req.method().clone();
+        *public.uri_mut() = req.uri().clone();
+        *public.headers_mut() = req.headers().clone();
+        public
     }
 }
 
@@ -1111,6 +1134,41 @@ pub(crate) mod tests {
 
     pub(crate) async fn status(app: &Router, method: &str, path: &str, hs: &[(&str, &str)]) -> StatusCode {
         call(app, method, path, hs, "").await.0
+    }
+
+    #[tokio::test]
+    async fn metrics_route_is_private() {
+        let e = env();
+        let private = crate::metrics::router(std::time::Instant::now());
+        for (tenant, host) in [("alpha", "files.alpha.example"), ("beta", "files.beta.example")] {
+            let auth = basic("alice", &token(&e, tenant));
+            let headers = [("host", host), ("authorization", auth.as_str())];
+            assert_eq!(status(&e.app, "GET", "/metrics", &headers).await, StatusCode::NOT_FOUND);
+        }
+        let (s, headers, body) = call(&private, "GET", "/metrics", &[], "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(headers["content-type"], "text/plain; version=0.0.4; charset=utf-8");
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert!(body.contains("# TYPE beastbox_process_uptime_seconds gauge\n"));
+        let uptime = body
+            .lines()
+            .last()
+            .unwrap()
+            .split_once(' ')
+            .unwrap()
+            .1
+            .parse::<f64>()
+            .unwrap();
+        assert!(uptime.is_finite() && uptime >= 0.0);
+        assert_eq!(
+            status(&private, "POST", "/metrics", &[]).await,
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            status(&private, "GET", "/status.php", &[A]).await,
+            StatusCode::NOT_FOUND
+        );
     }
 
     pub(crate) fn basic(u: &str, p: &str) -> String {
@@ -1805,15 +1863,12 @@ pub(crate) mod tests {
     async fn accept_loop_limits() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let e = env();
-        let start = |trusted: Vec<IpAddr>, max: usize| {
-            let router = e.app.clone();
-            async move {
-                let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = l.local_addr().unwrap();
-                let stop = std::future::pending::<()>();
-                tokio::spawn(serve(l, trusted, max, Duration::from_millis(500), router, stop));
-                addr
-            }
+        let start = |router: Router, trusted: Vec<IpAddr>, max: usize| async move {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let stop = std::future::pending::<()>();
+            tokio::spawn(serve(l, trusted, max, Duration::from_millis(500), router, stop));
+            addr
         };
         let req = b"GET /status.php HTTP/1.1\r\nHost: files.alpha.example\r\nConnection: close\r\n\r\n";
         let read_all = |mut c: tokio::net::TcpStream| async move {
@@ -1823,7 +1878,7 @@ pub(crate) mod tests {
         };
         let local: IpAddr = "127.0.0.1".parse().unwrap();
         // Trusted peer: normal response.
-        let addr = start(vec![local], 4).await;
+        let addr = start(e.app.clone(), vec![local], 4).await;
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
         c.write_all(req).await.unwrap();
         assert!(read_all(c).await.starts_with("HTTP/1.1 200"));
@@ -1836,17 +1891,31 @@ pub(crate) mod tests {
         let got = read_all(slow).await;
         assert!(t.elapsed() < Duration::from_secs(2) && !got.contains("200"), "{got:?}");
         // Unlisted peer: closed without a response.
-        let addr = start(vec!["10.9.9.9".parse().unwrap()], 4).await;
+        let addr = start(e.app.clone(), vec!["192.0.2.2".parse().unwrap()], 4).await;
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _ = c.write_all(req).await;
         assert_eq!(read_all(c).await, "");
         // Connection limit: the second one, while the first is open, is closed without a response.
-        let addr = start(vec![local], 1).await;
+        let addr = start(e.app.clone(), vec![local], 1).await;
         let _first = tokio::net::TcpStream::connect(addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _ = second.write_all(req).await;
         assert_eq!(read_all(second).await, "");
+        let private = crate::metrics::router(std::time::Instant::now());
+        let request = b"GET /metrics HTTP/1.1\r\nHost: files.beta.example\r\nConnection: close\r\n\r\n";
+        for (peers, allowed) in [(vec![local], true), (vec!["192.0.2.2".parse().unwrap()], false)] {
+            let addr = start(private.clone(), peers, 4).await;
+            let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let _ = connection.write_all(request).await;
+            let response = read_all(connection).await;
+            if allowed {
+                assert!(response.starts_with("HTTP/1.1 200"));
+                assert!(response.contains("beastbox_process_uptime_seconds "));
+            } else {
+                assert!(response.is_empty());
+            }
+        }
     }
 
     pub(crate) async fn send(
