@@ -36,7 +36,7 @@ mod zip;
 
 use crate::auth::{self, UserCtx};
 use crate::dav::{self, Serve};
-use crate::fs::{Meta, SafePath, SnapshotVersion, date_stamp, normalize_tag, valid_snapshot_name};
+use crate::fs::{Meta, SafePath, SnapshotVersion, date_stamp, normalize_tag, valid_snapshot_name, version_mtime_secs};
 use crate::http::{App, Base, ClientIp, blocking, form_field, too_many};
 use crate::i18n::Lang;
 use crate::tenant::TenantCtx;
@@ -2835,7 +2835,7 @@ async fn version_download(
         let snapshot_root = root.open_snapshot(&s2)?;
         let (saved_dir, saved_file) = snapshot_root.item_kind(&p2)?;
         let saved_mtime = if saved_dir {
-            snapshot_root.meta(Some(&p2))?.mtime
+            version_mtime_secs(&snapshot_root.meta(Some(&p2))?)
         } else {
             0
         };

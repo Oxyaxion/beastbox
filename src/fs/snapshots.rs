@@ -51,18 +51,41 @@ fn skipped(e: &io::Error) -> bool {
         || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::EMLINK))
 }
 
-fn mtime(m: &Meta) -> SystemTime {
-    let nanos = u32::try_from(m.mtime_nsec).unwrap_or(0).min(999_999_999);
-    if m.mtime >= 0 {
-        UNIX_EPOCH + Duration::new(u64::try_from(m.mtime).unwrap_or(0), nanos)
+fn unix_time(secs: i64, nsec: i64) -> SystemTime {
+    let nanos = u32::try_from(nsec).unwrap_or(0).min(999_999_999);
+    if secs >= 0 {
+        UNIX_EPOCH + Duration::new(u64::try_from(secs).unwrap_or(0), nanos)
     } else {
-        let seconds = m.mtime.unsigned_abs();
+        let seconds = secs.unsigned_abs();
         if nanos == 0 {
             UNIX_EPOCH - Duration::from_secs(seconds)
         } else {
             UNIX_EPOCH - Duration::new(seconds.saturating_sub(1), 1_000_000_000 - nanos)
         }
     }
+}
+
+fn mtime(m: &Meta) -> SystemTime {
+    unix_time(m.mtime, m.mtime_nsec)
+}
+
+/// Effective modification time of a snapshot version in Unix seconds.
+///
+/// For a folder carrying a `beastbox.etag`, `renew_etags` updates `ctime` on every nested write while POSIX
+/// `mtime` only follows direct children. Taking the newer of `mtime` and `ctime` surfaces nested changes
+/// without altering files or folders that have no ETag.
+pub fn version_mtime_secs(m: &Meta) -> i64 {
+    if m.is_dir && m.dir_etag.is_some() {
+        m.mtime.max(m.ctime)
+    } else {
+        m.mtime
+    }
+}
+
+fn version_time(m: &Meta) -> SystemTime {
+    let secs = version_mtime_secs(m);
+    let nsec = if secs == m.mtime { m.mtime_nsec } else { 0 };
+    unix_time(secs, nsec)
 }
 
 fn snapshot_root(snapshots: &Root, snapshot: &str) -> io::Result<Root> {
@@ -202,7 +225,7 @@ impl Root {
                         versions.push(SnapshotVersion {
                             snapshot: name,
                             size: version_size(&m),
-                            mtime: mtime(&m),
+                            mtime: version_time(&m),
                         });
                     }
                 }
@@ -326,7 +349,7 @@ impl Root {
         if !source.item_kind(path)?.0 {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        let stamp = super::date_stamp(source.meta(Some(path))?.mtime);
+        let stamp = super::date_stamp(version_mtime_secs(&source.meta(Some(path))?));
         for attempt in 1..=COPY_ATTEMPTS {
             let target = copy_path(path, &stamp, attempt, true)?;
             match self.restore_from(&source, path, &target) {
@@ -524,6 +547,15 @@ mod tests {
         let versions = root.list_versions(&docs, &current).unwrap();
         let names: Vec<&str> = versions.iter().map(|v| v.snapshot.as_str()).collect();
         assert_eq!(names, ["daily-1"], "the older tree kept, the identical one dropped");
+        let snap_meta = root.open_snapshot("daily-1").unwrap().meta(Some(&docs)).unwrap();
+        assert_eq!(versions[0].mtime, version_time(&snap_meta));
+        assert!(
+            versions[0].mtime > UNIX_EPOCH + Duration::from_secs(400),
+            "nested change uses ctime rather than stale folder mtime"
+        );
+        let restored = root.restore_snapshot_dir("daily-1", &docs).unwrap();
+        let expected_stamp = crate::fs::date_stamp(version_mtime_secs(&snap_meta));
+        assert_eq!(restored, sp(&format!("Docs ({expected_stamp})")));
     }
 
     #[test]
@@ -881,5 +913,73 @@ mod tests {
         let versions = root.list_versions(&path, &current).unwrap();
         let names: Vec<&str> = versions.iter().map(|v| v.snapshot.as_str()).collect();
         assert_eq!(names, ["daily-1"]);
+    }
+
+    #[test]
+    fn version_mtime_uses_ctime_for_etag_folders_only() {
+        let mk = |is_dir: bool, dir_etag: Option<[u8; 16]>, mtime: i64, ctime: i64| Meta {
+            is_dir,
+            is_file: !is_dir,
+            size: 0,
+            mtime,
+            mtime_nsec: 500_000_000,
+            ctime,
+            ino: 1,
+            dev: 1,
+            id: None,
+            dir_etag,
+            sha1: None,
+            favorite: false,
+        };
+        let older_mtime = mk(true, Some([1; 16]), 100, 200);
+        assert_eq!(version_mtime_secs(&older_mtime), 200);
+        assert_eq!(version_time(&older_mtime), UNIX_EPOCH + Duration::from_secs(200));
+
+        let newer_mtime = mk(true, Some([1; 16]), 200, 100);
+        assert_eq!(version_mtime_secs(&newer_mtime), 200);
+        assert_eq!(version_time(&newer_mtime), UNIX_EPOCH + Duration::new(200, 500_000_000));
+
+        let equal = mk(true, Some([1; 16]), 200, 200);
+        assert_eq!(version_mtime_secs(&equal), 200);
+        assert_eq!(version_time(&equal), UNIX_EPOCH + Duration::new(200, 500_000_000));
+
+        let no_etag = mk(true, None, 100, 200);
+        assert_eq!(version_mtime_secs(&no_etag), 100);
+        assert_eq!(version_time(&no_etag), UNIX_EPOCH + Duration::new(100, 500_000_000));
+
+        let file = mk(false, Some([1; 16]), 100, 200);
+        assert_eq!(version_mtime_secs(&file), 100);
+        assert_eq!(version_time(&file), UNIX_EPOCH + Duration::new(100, 500_000_000));
+    }
+
+    #[test]
+    fn version_mtime_property() {
+        use proptest::prelude::*;
+        proptest!(|(
+            is_dir in any::<bool>(),
+            has_etag in any::<bool>(),
+            mtime in -10_000_000i64..=4_000_000_000i64,
+            ctime in -10_000_000i64..=4_000_000_000i64,
+            mtime_nsec in 0i64..=999_999_999i64,
+        )| {
+            let m = Meta {
+                is_dir,
+                is_file: !is_dir,
+                size: 0,
+                mtime,
+                mtime_nsec,
+                ctime,
+                ino: 1,
+                dev: 1,
+                id: None,
+                dir_etag: has_etag.then_some([7; 16]),
+                sha1: None,
+                favorite: false,
+            };
+            let expected_secs = if is_dir && has_etag { mtime.max(ctime) } else { mtime };
+            prop_assert_eq!(version_mtime_secs(&m), expected_secs);
+            let expected_nsec = if expected_secs == mtime { mtime_nsec } else { 0 };
+            prop_assert_eq!(version_time(&m), unix_time(expected_secs, expected_nsec));
+        });
     }
 }

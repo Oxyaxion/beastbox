@@ -208,3 +208,71 @@ async fn snapshot_versions_copy_conflict_after_100_collisions() {
         .unwrap();
     assert_eq!(root.clean_tmp().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn snapshot_versions_directory_with_etag_uses_effective_date() {
+    let (e, cookie, csrf) = snapshot_env(crate::http::Settings::default()).await;
+    let c = [A, ("cookie", cookie.as_str())];
+    // Give daily-1/Docs a distinct ETag (simulating a nested change while direct mtime stayed old).
+    crate::fs::set_dir_etag(&disk(&e).join(".zfs/snapshot/daily-1/Docs"), [9; 16]).unwrap();
+    let tenant = e.state.registry.by_name("alpha").unwrap();
+    let root = tenant
+        .data_root()
+        .open_subdir(&crate::fs::SafePath::new("alice").unwrap())
+        .unwrap();
+    let snap_meta = root
+        .open_snapshot("daily-1")
+        .unwrap()
+        .meta(Some(&crate::fs::SafePath::new("Docs").unwrap()))
+        .unwrap();
+    let effective = crate::fs::version_mtime_secs(&snap_meta);
+    assert!(
+        effective > 1_798_372_800,
+        "ctime ({effective}) should exceed stale mtime"
+    );
+    let effective_date = super::render::date(effective);
+    let effective_stamp = crate::fs::date_stamp(effective);
+
+    let (s, _, body) = call(&e.app, "GET", "/web/view/Docs", &c, "").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("value=\"daily-1\""), "{body}");
+    assert!(body.contains(&effective_date), "expected {effective_date} in {body}");
+
+    use tower::ServiceExt;
+    let mut request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/web/version/daily-1/Docs");
+    for (k, v) in c {
+        request = request.header(k, v);
+    }
+    let response = e
+        .app
+        .clone()
+        .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let zip_name = format!("Docs ({effective_stamp}).zip");
+    assert_eq!(
+        response.headers()["content-disposition"].to_str().unwrap(),
+        format!(
+            "attachment; filename*=UTF-8''{}",
+            crate::dav::href("", Some(&zip_name), false)
+        )
+    );
+
+    let (s, h, _) = call(
+        &e.app,
+        "POST",
+        "/web/version/restore",
+        &c,
+        &format!("csrf={csrf}&snapshot=daily-1&path=Docs&mode=copy&confirm=1"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let copy_name = format!("Docs ({effective_stamp})");
+    assert_eq!(
+        h["location"].to_str().unwrap(),
+        format!("/web/view/{}", crate::dav::href("", Some(&copy_name), false))
+    );
+}

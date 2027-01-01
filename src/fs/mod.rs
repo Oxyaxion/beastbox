@@ -47,7 +47,7 @@ pub use manifest::fuzz as fuzz_manifest;
 pub(crate) use manifest::tests::copy_without_xattrs;
 pub use manifest::{MANIFEST, ManifestApplied, ManifestReport, RESCAN_READERS};
 pub use safepath::SafePath;
-pub use snapshots::{SNAPSHOT_MAX, SnapshotVersion, valid_snapshot_name};
+pub use snapshots::{SNAPSHOT_MAX, SnapshotVersion, valid_snapshot_name, version_mtime_secs};
 pub use trash::{TRASH_LIST_MAX, Trashed};
 #[cfg(feature = "fuzzing")]
 pub use write::fuzz_restore;
