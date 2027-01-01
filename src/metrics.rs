@@ -1,27 +1,257 @@
 //! Private Prometheus text exposition.
 
 use axum::Router;
-use axum::http::header;
+use axum::http::{Method, StatusCode, header};
 use axum::routing::get;
-use std::time::Instant;
+use std::fmt::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
-pub fn router(started: Instant) -> Router {
+const OPERATIONS: [&str; 9] = [
+    "get",
+    "put",
+    "propfind",
+    "search",
+    "dav_other",
+    "ocs",
+    "mcp",
+    "web",
+    "other",
+];
+const STATUSES: [&str; 6] = ["other", "1xx", "2xx", "3xx", "4xx", "5xx"];
+const BUCKET_US: [u64; 11] = [
+    1_000, 5_000, 10_000, 20_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000, 30_000_000,
+];
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Operation {
+    Get,
+    Put,
+    Propfind,
+    Search,
+    DavOther,
+    Ocs,
+    Mcp,
+    Web,
+    Other,
+}
+
+impl Operation {
+    fn classify(method: &Method, path: &str) -> Self {
+        if path.starts_with("/remote.php/") {
+            match method.as_str() {
+                "GET" => Self::Get,
+                "PUT" => Self::Put,
+                "PROPFIND" => Self::Propfind,
+                "SEARCH" => Self::Search,
+                _ => Self::DavOther,
+            }
+        } else if path.starts_with("/ocs/v1.php/") || path.starts_with("/ocs/v2.php/") {
+            Self::Ocs
+        } else if path == "/mcp" {
+            Self::Mcp
+        } else if path.starts_with("/web/") || path.starts_with("/s/") {
+            Self::Web
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Default)]
+struct Requests {
+    statuses: [AtomicU64; STATUSES.len()],
+    // Each observation increments one bucket. The cumulative buckets and count are derived at scrape time.
+    buckets: [AtomicU64; BUCKET_US.len() + 1],
+    duration_us: AtomicU64,
+}
+
+impl Requests {
+    fn record(&self, status: StatusCode, elapsed: Duration) {
+        let class = usize::from(status.as_u16() / 100);
+        if let Some(counter) = self.statuses.get(class).or_else(|| self.statuses.first()) {
+            counter.fetch_add(1, Relaxed);
+        }
+        let elapsed_us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let bucket = BUCKET_US.partition_point(|bound| *bound < elapsed_us);
+        if let Some(counter) = self.buckets.get(bucket) {
+            counter.fetch_add(1, Relaxed);
+        }
+        self.duration_us.fetch_add(elapsed_us, Relaxed);
+    }
+}
+
+pub struct Metrics {
+    started: Instant,
+    requests: [Requests; OPERATIONS.len()],
+    in_flight: AtomicU64,
+    credential_refusals: AtomicU64,
+}
+
+impl Metrics {
+    pub fn new(started: Instant) -> Self {
+        Self {
+            started,
+            requests: Default::default(),
+            in_flight: AtomicU64::new(0),
+            credential_refusals: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn begin(&self, method: &Method, path: &str) -> RequestGuard<'_> {
+        self.in_flight.fetch_add(1, Relaxed);
+        RequestGuard {
+            metrics: self,
+            operation: Operation::classify(method, path),
+            started: Instant::now(),
+        }
+    }
+
+    pub(crate) fn refused_credentials(&self) {
+        self.credential_refusals.fetch_add(1, Relaxed);
+    }
+
+    fn render(&self) -> String {
+        let uptime = self.started.elapsed().as_secs_f64();
+        let in_flight = self.in_flight.load(Relaxed);
+        let credential_refusals = self.credential_refusals.load(Relaxed);
+        let mut out = format!(
+            "# HELP beastbox_process_uptime_seconds Time since the Beastbox listener started.\n\
+             # TYPE beastbox_process_uptime_seconds gauge\n\
+             beastbox_process_uptime_seconds {uptime}\n\
+             # HELP beastbox_http_requests_in_flight Public requests awaiting response headers.\n\
+             # TYPE beastbox_http_requests_in_flight gauge\n\
+             beastbox_http_requests_in_flight {in_flight}\n\
+             # HELP beastbox_app_auth_refusals_total Rejected app credential checks.\n\
+             # TYPE beastbox_app_auth_refusals_total counter\n\
+             beastbox_app_auth_refusals_total {credential_refusals}\n\
+             # HELP beastbox_http_requests_total Public HTTP responses by operation and status class.\n\
+             # TYPE beastbox_http_requests_total counter\n"
+        );
+        for (operation, requests) in OPERATIONS.iter().zip(&self.requests) {
+            for (status, counter) in STATUSES.iter().zip(&requests.statuses) {
+                let value = counter.load(Relaxed);
+                let _ = writeln!(
+                    out,
+                    "beastbox_http_requests_total{{operation=\"{operation}\",status_class=\"{status}\"}} {value}"
+                );
+            }
+        }
+        out.push_str(
+            "# HELP beastbox_http_request_duration_seconds Public HTTP request latency until response headers.\n\
+             # TYPE beastbox_http_request_duration_seconds histogram\n",
+        );
+        for (operation, requests) in OPERATIONS.iter().zip(&self.requests) {
+            let mut count = 0;
+            let mut counts = requests.buckets.iter().map(|counter| counter.load(Relaxed));
+            for (bound, observations) in BUCKET_US.iter().zip(counts.by_ref()) {
+                count += observations;
+                let bound = *bound as f64 / 1_000_000.0;
+                let _ = writeln!(
+                    out,
+                    "beastbox_http_request_duration_seconds_bucket{{operation=\"{operation}\",le=\"{bound}\"}} {count}"
+                );
+            }
+            count += counts.next().unwrap_or_default();
+            let sum = requests.duration_us.load(Relaxed) as f64 / 1_000_000.0;
+            let _ = writeln!(
+                out,
+                "beastbox_http_request_duration_seconds_bucket{{operation=\"{operation}\",le=\"+Inf\"}} {count}\n\
+                                   beastbox_http_request_duration_seconds_count{{operation=\"{operation}\"}} {count}\n\
+                                   beastbox_http_request_duration_seconds_sum{{operation=\"{operation}\"}} {sum}"
+            );
+        }
+        out
+    }
+}
+
+pub(crate) struct RequestGuard<'a> {
+    metrics: &'a Metrics,
+    operation: Operation,
+    started: Instant,
+}
+
+impl RequestGuard<'_> {
+    pub(crate) fn finish(self, status: StatusCode) {
+        if let Some(requests) = self.metrics.requests.get(self.operation as usize) {
+            requests.record(status, self.started.elapsed());
+        }
+    }
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        self.metrics.in_flight.fetch_sub(1, Relaxed);
+    }
+}
+
+pub fn router(metrics: Arc<Metrics>) -> Router {
     Router::new().route(
         "/metrics",
-        get(move || async move {
-            let uptime = started.elapsed().as_secs_f64();
-            (
-                [
-                    (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
-                    (header::CACHE_CONTROL, "no-store"),
-                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-                ],
-                format!(
-                    "# HELP beastbox_process_uptime_seconds Time since the Beastbox listener started.\n\
-                     # TYPE beastbox_process_uptime_seconds gauge\n\
-                     beastbox_process_uptime_seconds {uptime}\n"
-                ),
-            )
+        get(move || {
+            let metrics = metrics.clone();
+            async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
+                        (header::CACHE_CONTROL, "no-store"),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    ],
+                    metrics.render(),
+                )
+            }
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn histogram_includes_observations_at_a_boundary() {
+        let metrics = Metrics::new(Instant::now());
+        let samples = &metrics.requests[Operation::Put as usize];
+        for elapsed_us in [999, 1000, 1001, 31_000_000] {
+            samples.record(StatusCode::MULTI_STATUS, Duration::from_micros(elapsed_us));
+        }
+        let out = metrics.render();
+        assert!(out.contains("beastbox_http_requests_total{operation=\"put\",status_class=\"2xx\"} 4\n"));
+        for (bound, count) in [("0.001", 2), ("0.005", 3), ("30", 3), ("+Inf", 4)] {
+            assert!(out.contains(&format!(
+                "beastbox_http_request_duration_seconds_bucket{{operation=\"put\",le=\"{bound}\"}} {count}\n"
+            )));
+        }
+        assert!(out.contains("beastbox_http_request_duration_seconds_count{operation=\"put\"} 4\n"));
+        assert!(out.contains("beastbox_http_request_duration_seconds_sum{operation=\"put\"} 31.003\n"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn histogram_and_in_flight_match_requests(events in proptest::collection::vec((0u64..60_000_000, proptest::bool::ANY), 0..64)) {
+            let metrics = Metrics::new(Instant::now());
+            let requests = &metrics.requests[Operation::Propfind as usize];
+            for &(elapsed, complete) in &events {
+                let guard = metrics.begin(&Method::from_bytes(b"PROPFIND").unwrap(), "/remote.php/dav/files/alice/path");
+                proptest::prop_assert_eq!(guard.operation as usize, Operation::Propfind as usize);
+                proptest::prop_assert_eq!(metrics.in_flight.load(Relaxed), 1);
+                if complete {
+                    requests.record(StatusCode::MULTI_STATUS, Duration::from_micros(elapsed));
+                }
+                drop(guard);
+                proptest::prop_assert_eq!(metrics.in_flight.load(Relaxed), 0);
+            }
+            let model = events.iter().filter_map(|(elapsed, complete)| complete.then_some(*elapsed)).collect::<Vec<_>>();
+            let mut count = 0;
+            for (bound, counter) in BUCKET_US.iter().zip(&requests.buckets) {
+                count += counter.load(Relaxed);
+                proptest::prop_assert_eq!(count as usize, model.iter().filter(|elapsed| *elapsed <= bound).count());
+            }
+            count += requests.buckets.last().unwrap().load(Relaxed);
+            proptest::prop_assert_eq!(count as usize, model.len());
+            proptest::prop_assert_eq!(requests.duration_us.load(Relaxed), model.into_iter().sum::<u64>());
+        }
+    }
 }

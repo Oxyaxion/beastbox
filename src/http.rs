@@ -5,6 +5,7 @@
 
 use crate::auth::{self, UserCtx};
 use crate::db::Db;
+use crate::metrics::Metrics;
 use crate::tenant::{HostError, Registry, TenantCtx};
 use crate::{dav, nc};
 use axum::Router;
@@ -108,6 +109,7 @@ pub struct App {
     pub ip_slots: IpSlots,
     pub dummy_hash: String,
     pub settings: Settings,
+    pub metrics: Option<Arc<Metrics>>,
     /// Outgoing channel of the OIDC back channel: direct in tests, Casper in production (`serve` sets it
     /// from the registry before Capsicum).
     pub net: crate::auth::oidc_net::Net,
@@ -183,6 +185,7 @@ impl App {
             ip_slots: IpSlots::default(),
             dummy_hash: auth::dummy_hash()?,
             settings,
+            metrics: None,
             net: crate::auth::oidc_net::Net::Direct,
         })
     }
@@ -309,7 +312,8 @@ pub const ROUTES: &[(&str, &str)] = &[
 ];
 
 pub fn router(app: Arc<App>) -> Router {
-    Router::new()
+    let metrics = app.metrics.clone();
+    let router = Router::new()
         .route("/mcp", post(crate::mcp::endpoint))
         .route("/status.php", get(nc::status))
         .route("/index.php/204", get(nc::no_content))
@@ -374,7 +378,19 @@ pub fn router(app: Arc<App>) -> Router {
         .layer(middleware::from_fn(body_idle))
         .layer(middleware::from_fn_with_state(app.clone(), resolve_tenant))
         .layer(middleware::from_fn(security_headers))
-        .with_state(app)
+        .with_state(app);
+    if let Some(metrics) = metrics {
+        router.layer(middleware::from_fn_with_state(metrics, observe_request))
+    } else {
+        router
+    }
+}
+
+async fn observe_request(State(metrics): State<Arc<Metrics>>, req: Request, next: Next) -> Response {
+    let observation = metrics.begin(req.method(), req.uri().path());
+    let response = next.run(req).await;
+    observation.finish(response.status());
+    response
 }
 
 /// Runs a blocking call (disk, SQLite, argon2) off the async executor (§0.4).
@@ -416,8 +432,14 @@ where
     // an old device with a revoked token, or typos, would cut off every device behind the same IP.
     // Safe: an app password is a 256-bit random secret (HMAC checked in microseconds,
     // never argon2), which no number of attempts can guess.
-    let (app, t2, v) = (app.clone(), t.clone(), v.to_owned());
-    match blocking(move || verify(&app.db, &t2, &v)).await? {
+    let (state, t2, v) = (app.clone(), t.clone(), v.to_owned());
+    let result = blocking(move || verify(&state.db, &t2, &v)).await?;
+    if matches!(result, Ok(None))
+        && let Some(metrics) = &app.metrics
+    {
+        metrics.refused_credentials();
+    }
+    match result {
         Ok(Some(u)) => Ok(u),
         Ok(None) if t.failures().ip_blocked(ip.0) => Err(too_many()),
         Ok(None) => {
@@ -832,18 +854,18 @@ pub mod fuzz {
                 base64ct::Base64::encode_string(format!("alice:{app_key}").as_bytes())
             );
             let bearer = format!("Bearer {app_key}");
-            let state = Arc::new(
-                App::new(
-                    reg,
-                    db,
-                    Settings {
-                        mcp: vec![("alpha".into(), true), ("beta".into(), true)],
-                        ..Settings::default()
-                    },
-                )
-                .unwrap(),
-            );
-            let app = router(state);
+            let mut state = App::new(
+                reg,
+                db,
+                Settings {
+                    mcp: vec![("alpha".into(), true), ("beta".into(), true)],
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+            let metrics = Arc::new(Metrics::new(std::time::Instant::now()));
+            state.metrics = Some(metrics.clone());
+            let app = router(Arc::new(state));
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -879,7 +901,7 @@ pub mod fuzz {
             Bench {
                 rt,
                 app,
-                metrics: crate::metrics::router(std::time::Instant::now()),
+                metrics: crate::metrics::router(metrics),
                 base,
                 top,
                 auth,
@@ -1077,14 +1099,24 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn env_with(settings: Settings) -> Env {
-        env_from(two_tenants(), settings)
+        env_from(two_tenants(), settings, None)
     }
 
     pub(crate) fn env_with_snapshots(settings: Settings) -> Env {
-        env_from(two_tenants_with_snapshots(true, true), settings)
+        env_from(two_tenants_with_snapshots(true, true), settings, None)
     }
 
-    fn env_from((reg, a, b): (Registry, tempfile::TempDir, tempfile::TempDir), settings: Settings) -> Env {
+    pub(crate) fn env_with_metrics(settings: Settings) -> (Env, Router) {
+        let metrics = Arc::new(Metrics::new(std::time::Instant::now()));
+        let e = env_from(two_tenants(), settings, Some(metrics.clone()));
+        (e, crate::metrics::router(metrics))
+    }
+
+    fn env_from(
+        (reg, a, b): (Registry, tempfile::TempDir, tempfile::TempDir),
+        settings: Settings,
+        metrics: Option<Arc<Metrics>>,
+    ) -> Env {
         for d in [a.path(), b.path()] {
             std::fs::create_dir(d.join("alice")).unwrap();
             crate::fs::Root::open_dir(&d.join("alice"))
@@ -1097,7 +1129,9 @@ pub(crate) mod tests {
         for t in reg.all() {
             t.journal().open(&dbd.path().join(format!("{}.log", t.name()))).unwrap();
         }
-        let state = Arc::new(App::new(reg, db, settings).unwrap());
+        let mut state = App::new(reg, db, settings).unwrap();
+        state.metrics = metrics;
+        let state = Arc::new(state);
         Env {
             app: router(state.clone()),
             state,
@@ -1139,7 +1173,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn metrics_route_is_private() {
         let e = env();
-        let private = crate::metrics::router(std::time::Instant::now());
+        let private = crate::metrics::router(Arc::new(Metrics::new(std::time::Instant::now())));
         for (tenant, host) in [("alpha", "files.alpha.example"), ("beta", "files.beta.example")] {
             let auth = basic("alice", &token(&e, tenant));
             let headers = [("host", host), ("authorization", auth.as_str())];
@@ -1153,7 +1187,7 @@ pub(crate) mod tests {
         assert!(body.contains("# TYPE beastbox_process_uptime_seconds gauge\n"));
         let uptime = body
             .lines()
-            .last()
+            .find(|line| line.starts_with("beastbox_process_uptime_seconds "))
             .unwrap()
             .split_once(' ')
             .unwrap()
@@ -1169,6 +1203,39 @@ pub(crate) mod tests {
             status(&private, "GET", "/status.php", &[A]).await,
             StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn private_metrics_aggregate_public_requests_and_refused_credentials() {
+        let (e, private) = env_with_metrics(Settings::default());
+        let alpha = basic("alice", &token(&e, "alpha"));
+        let other_user = basic("bob", &token(&e, "alpha"));
+        let b = ("host", "files.beta.example");
+        let path = "/remote.php/dav/files/alice/metrics-fixture.txt";
+        assert_eq!(
+            status(&e.app, "PUT", path, &[A, ("authorization", alpha.as_str())]).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(status(&e.app, "GET", path, &[A]).await, StatusCode::UNAUTHORIZED);
+        for headers in [
+            [A, ("authorization", other_user.as_str())],
+            [b, ("authorization", alpha.as_str())],
+        ] {
+            assert_eq!(status(&e.app, "GET", path, &headers).await, StatusCode::UNAUTHORIZED);
+        }
+        let (_, _, body) = call(&private, "GET", "/metrics", &[], "").await;
+        for sample in [
+            "beastbox_app_auth_refusals_total 2",
+            "beastbox_http_requests_in_flight 0",
+            "beastbox_http_requests_total{operation=\"put\",status_class=\"2xx\"} 1",
+            "beastbox_http_requests_total{operation=\"get\",status_class=\"4xx\"} 3",
+            "beastbox_http_request_duration_seconds_count{operation=\"get\"} 3",
+        ] {
+            assert!(body.lines().any(|line| line == sample), "{sample}");
+        }
+        for private_data in ["alice", "bob", "alpha", "beta", "metrics-fixture.txt", &alpha] {
+            assert!(!body.contains(private_data));
+        }
     }
 
     pub(crate) fn basic(u: &str, p: &str) -> String {
@@ -1902,7 +1969,7 @@ pub(crate) mod tests {
         let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _ = second.write_all(req).await;
         assert_eq!(read_all(second).await, "");
-        let private = crate::metrics::router(std::time::Instant::now());
+        let private = crate::metrics::router(Arc::new(Metrics::new(std::time::Instant::now())));
         let request = b"GET /metrics HTTP/1.1\r\nHost: files.beta.example\r\nConnection: close\r\n\r\n";
         for (peers, allowed) in [(vec![local], true), (vec!["192.0.2.2".parse().unwrap()], false)] {
             let addr = start(private.clone(), peers, 4).await;

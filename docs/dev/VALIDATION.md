@@ -674,6 +674,8 @@ To define with the metrics (J7).
 
 - FreeBSD VM: 548 tests passed. Configuration, public router isolation across two tenants, Prometheus text exposition,
   and real TCP acceptance/refusal were covered.
+- HTTP instrumentation: 551 tests passed in the FreeBSD VM. The suite checks histogram bucket boundaries, request
+  completion and cancellation, and aggregate credential refusals across users and tenants.
 
 ## 8. Defects found by the tests and fixed
 
