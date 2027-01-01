@@ -92,7 +92,7 @@ proptest_step() {
         markdown_never_emits_dangerous_html drop_name_invariants_hold parse_range_bounds_hold \
         grep_excerpt_and_matcher_never_panic_and_stay_bounded host_resolution_rejects_hostile_inputs \
         body_rate_guard_is_monotonic ip_slots_never_exceed_limit_and_clean_up \
-        metrics_listener_is_distinct
+        metrics_listener_is_distinct histogram_and_in_flight_match_requests
 }
 
 litmus_step() {

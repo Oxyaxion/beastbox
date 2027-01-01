@@ -211,6 +211,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn operation_classification_and_status_classes() {
+        let cases = [
+            ("GET", "/remote.php/dav/files/alice/a.txt", Operation::Get, "get"),
+            ("PUT", "/remote.php/webdav/a.txt", Operation::Put, "put"),
+            (
+                "PROPFIND",
+                "/remote.php/dav/files/alice/",
+                Operation::Propfind,
+                "propfind",
+            ),
+            ("SEARCH", "/remote.php/dav", Operation::Search, "search"),
+            (
+                "MKCOL",
+                "/remote.php/dav/files/alice/dir",
+                Operation::DavOther,
+                "dav_other",
+            ),
+            ("GET", "/ocs/v1.php/cloud/user", Operation::Ocs, "ocs"),
+            (
+                "POST",
+                "/ocs/v2.php/apps/files_sharing/api/v1/shares",
+                Operation::Ocs,
+                "ocs",
+            ),
+            ("POST", "/mcp", Operation::Mcp, "mcp"),
+            ("GET", "/web/files/", Operation::Web, "web"),
+            ("GET", "/s/token", Operation::Web, "web"),
+            ("GET", "/status.php", Operation::Other, "other"),
+            ("POST", "/mcp/extra", Operation::Other, "other"),
+            ("GET", "/login", Operation::Other, "other"),
+        ];
+        let metrics = Metrics::new(Instant::now());
+        for (method, path, expected, _) in cases {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let guard = metrics.begin(&method, path);
+            assert_eq!(guard.operation as usize, expected as usize, "{method} {path}");
+            guard.finish(StatusCode::OK);
+        }
+        let samples = &metrics.requests[Operation::Other as usize];
+        for status in [
+            StatusCode::CONTINUE,
+            StatusCode::OK,
+            StatusCode::SEE_OTHER,
+            StatusCode::NOT_FOUND,
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::from_u16(600).unwrap(),
+        ] {
+            samples.record(status, Duration::from_micros(500));
+        }
+        let out = metrics.render();
+        for (_, _, _, label) in cases {
+            assert!(
+                out.contains(&format!(
+                    "beastbox_http_requests_total{{operation=\"{label}\",status_class=\"2xx\"}}"
+                )),
+                "{label}"
+            );
+        }
+        for (class, want) in [("other", 1), ("1xx", 1), ("2xx", 4), ("3xx", 1), ("4xx", 1), ("5xx", 1)] {
+            assert!(
+                out.contains(&format!(
+                    "beastbox_http_requests_total{{operation=\"other\",status_class=\"{class}\"}} {want}\n"
+                )),
+                "{class}"
+            );
+        }
+    }
+
+    #[test]
     fn histogram_includes_observations_at_a_boundary() {
         let metrics = Metrics::new(Instant::now());
         let samples = &metrics.requests[Operation::Put as usize];
@@ -233,16 +302,20 @@ mod tests {
         fn histogram_and_in_flight_match_requests(events in proptest::collection::vec((0u64..60_000_000, proptest::bool::ANY), 0..64)) {
             let metrics = Metrics::new(Instant::now());
             let requests = &metrics.requests[Operation::Propfind as usize];
+            let mut active = Vec::new();
             for &(elapsed, complete) in &events {
                 let guard = metrics.begin(&Method::from_bytes(b"PROPFIND").unwrap(), "/remote.php/dav/files/alice/path");
                 proptest::prop_assert_eq!(guard.operation as usize, Operation::Propfind as usize);
-                proptest::prop_assert_eq!(metrics.in_flight.load(Relaxed), 1);
+                active.push(guard);
+                proptest::prop_assert_eq!(metrics.in_flight.load(Relaxed) as usize, active.len());
                 if complete {
                     requests.record(StatusCode::MULTI_STATUS, Duration::from_micros(elapsed));
+                    active.pop();
+                    proptest::prop_assert_eq!(metrics.in_flight.load(Relaxed) as usize, active.len());
                 }
-                drop(guard);
-                proptest::prop_assert_eq!(metrics.in_flight.load(Relaxed), 0);
             }
+            drop(active);
+            proptest::prop_assert_eq!(metrics.in_flight.load(Relaxed), 0);
             let model = events.iter().filter_map(|(elapsed, complete)| complete.then_some(*elapsed)).collect::<Vec<_>>();
             let mut count = 0;
             for (bound, counter) in BUCKET_US.iter().zip(&requests.buckets) {
