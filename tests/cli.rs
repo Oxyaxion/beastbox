@@ -287,13 +287,17 @@ fn usage_and_version() {
 fn serve_answers() {
     use std::io::Read;
     let b = Bench::new();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let text = std::fs::read_to_string(&b.config).unwrap();
+    let public = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let private = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = public.local_addr().unwrap().port();
+    let metrics_port = private.local_addr().unwrap().port();
+    let text = std::fs::read_to_string(&b.config).unwrap().replacen(
+        "[[tenant]]",
+        &format!("[metrics]\nlisten = \"127.0.0.1:{metrics_port}\"\n\n[[tenant]]"),
+        1,
+    );
     std::fs::write(&b.config, format!("listen = \"127.0.0.1:{port}\"\n{text}")).unwrap();
+    drop((public, private));
     let mut server = Command::new(env!("CARGO_BIN_EXE_beastbox"))
         .arg("-c")
         .arg(&b.config)
@@ -302,16 +306,25 @@ fn serve_answers() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let mut answer = String::new();
-    for _ in 0..100 {
-        if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-            c.write_all(b"GET /status.php HTTP/1.1\r\nHost: files.alpha.example\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            c.read_to_string(&mut answer).unwrap();
-            break;
+    let request = |port, path| {
+        let mut answer = String::new();
+        for _ in 0..100 {
+            if let Ok(mut c) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                let _ = c.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = write!(
+                    c,
+                    "GET {path} HTTP/1.1\r\nHost: files.alpha.example\r\nConnection: close\r\n\r\n"
+                );
+                let _ = c.read_to_string(&mut answer);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+        answer
+    };
+    let answer = request(port, "/status.php");
+    let public_metrics = request(port, "/metrics");
+    let scrape = request(metrics_port, "/metrics");
     let still_up = server.try_wait().unwrap().is_none();
     // SIGTERM (service stop): the server finishes by itself, with success.
     let term = Command::new("kill")
@@ -334,6 +347,25 @@ fn serve_answers() {
         still_up && answer.contains("200 OK") && answer.contains("\"installed\":true"),
         "{answer}"
     );
+    assert!(public_metrics.starts_with("HTTP/1.1 404"), "{public_metrics}");
+    assert!(scrape.starts_with("HTTP/1.1 200"), "{scrape}");
+    for (name, positive) in [
+        ("beastbox_process_peak_resident_memory_bytes", true),
+        ("beastbox_process_cpu_seconds_total", false),
+        ("beastbox_storage_used_bytes", false),
+        ("beastbox_storage_min_available_bytes", true),
+        ("beastbox_index_entries", false),
+        ("beastbox_index_users_loaded", false),
+    ] {
+        let prefix = format!("{name} ");
+        let sample = scrape.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap();
+        let value = sample.parse::<f64>().unwrap();
+        assert!(
+            value.is_finite() && value >= 0.0 && (!positive || value > 0.0),
+            "{name} {sample}"
+        );
+    }
+    assert!(scrape.contains("beastbox_connection_refusals_total{reason=\"peer_not_allowed\"} 0\n"));
     assert!(term.success() && code.is_some_and(|c| c.success()), "{code:?}");
 }
 

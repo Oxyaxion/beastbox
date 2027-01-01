@@ -1981,7 +1981,7 @@ async fn bulk(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>, h
     let _permit = if copy {
         match tokio::time::timeout(Duration::from_secs(5), app.heavy_io.acquire()).await {
             Ok(Ok(p)) => Some(p),
-            _ => return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response(),
+            _ => return app.heavy_io_busy(),
         }
     } else {
         None
@@ -2931,7 +2931,7 @@ async fn version_restore(
     }
     let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(5), app.heavy_io.clone().acquire_owned()).await
     else {
-        return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response();
+        return app.heavy_io_busy();
     };
     let restored = blocking(move || {
         let root = u.root()?;
@@ -3022,7 +3022,7 @@ pub(crate) async fn zip_response(
 ) -> Response {
     let Ok(Ok(permit)) = tokio::time::timeout(Duration::from_secs(5), app.heavy_io.clone().acquire_owned()).await
     else {
-        return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response();
+        return app.heavy_io_busy();
     };
     let t2 = top.clone();
     let prepared = blocking(move || -> io::Result<zip::Zip> {
@@ -4291,6 +4291,7 @@ async fn account_notes(
     };
     let lang = lang(&app, &h);
     if app.settings.read_only {
+        app.refuse_operation(crate::metrics::Refusal::ReadOnly);
         return account(
             &app,
             &w,

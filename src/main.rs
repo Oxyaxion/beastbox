@@ -730,8 +730,9 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
             cfg.trusted_proxies.clone(),
             cfg.max_connections,
             http::HEADER_TIMEOUT,
-            http::router(app),
+            http::router(app.clone()),
             stop.clone(),
+            measurements.clone(),
         );
         if let Some(((listener, peers), measurements)) = monitoring.zip(measurements) {
             tracing::info!("private metrics listener enabled");
@@ -740,8 +741,9 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
                 peers,
                 4,
                 http::HEADER_TIMEOUT,
-                metrics::router(measurements),
+                metrics::router(measurements.clone(), Some(app)),
                 stop,
+                Some(measurements),
             );
             tokio::join!(public, private);
         } else {

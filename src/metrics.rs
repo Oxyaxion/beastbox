@@ -1,11 +1,14 @@
 //! Private Prometheus text exposition.
 
+use crate::fs::SafePath;
+use crate::http::{App, blocking};
 use axum::Router;
 use axum::http::{Method, StatusCode, header};
 use axum::routing::get;
+use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const OPERATIONS: [&str; 9] = [
@@ -20,6 +23,17 @@ const OPERATIONS: [&str; 9] = [
     "other",
 ];
 const STATUSES: [&str; 6] = ["other", "1xx", "2xx", "3xx", "4xx", "5xx"];
+const REFUSALS: [&str; 6] = [
+    "read_only",
+    "space_reserve",
+    "space_check_failed",
+    "insufficient_storage",
+    "heavy_io_busy",
+    "ip_request_limit",
+];
+const CONNECTION_REFUSALS: [&str; 3] = ["peer_not_allowed", "connection_limit", "header_timeout"];
+const MAX_STORAGE_USERS: usize = 1024;
+const STORAGE_CACHE_TTL: Duration = Duration::from_secs(10);
 const BUCKET_US: [u64; 11] = [
     1_000, 5_000, 10_000, 20_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000, 30_000_000,
 ];
@@ -36,6 +50,87 @@ enum Operation {
     Mcp,
     Web,
     Other,
+}
+
+#[repr(usize)]
+pub(crate) enum Refusal {
+    ReadOnly,
+    SpaceReserve,
+    SpaceCheckFailed,
+    InsufficientStorage,
+    HeavyIoBusy,
+    IpRequestLimit,
+}
+
+#[repr(usize)]
+pub(crate) enum ConnectionRefusal {
+    PeerNotAllowed,
+    ConnectionLimit,
+    HeaderTimeout,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StorageSnapshot {
+    pub(crate) used_bytes: u64,
+    pub(crate) min_available_bytes: u64,
+}
+
+struct StorageCache {
+    updated: Instant,
+    snapshot: Option<StorageSnapshot>,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    index_entries: u64,
+    index_users_loaded: u64,
+    storage: Option<StorageSnapshot>,
+}
+
+fn collect_index(app: &App) -> (u64, u64) {
+    let (mut users, mut entries) = (0u64, 0u64);
+    for tenant in app.registry.all() {
+        let (u, e) = tenant.index().stats();
+        users = users.saturating_add(u as u64);
+        entries = entries.saturating_add(e as u64);
+    }
+    (users, entries)
+}
+
+/// Fail-closed aggregate storage totals across all tenants and users, bounded by `max_users` globally.
+/// Returns `None` if any dataset/DB read fails or if the global user cap is exceeded.
+pub(crate) fn collect_storage(app: &App, max_users: usize) -> Option<StorageSnapshot> {
+    let mut remaining = max_users;
+    let mut seen_devs = BTreeSet::new();
+    let mut used_total: u64 = 0;
+    let mut min_available: Option<u64> = None;
+    for tenant in app.registry.all() {
+        let space = tenant.data_root().space().ok()?;
+        let dev = tenant.data_root().dev().ok()?;
+        min_available = Some(min_available.map_or(space.available, |cur| cur.min(space.available)));
+        if seen_devs.insert(dev) {
+            used_total = used_total.saturating_add(space.used);
+        }
+        let limit = u32::try_from(remaining.saturating_add(1)).unwrap_or(u32::MAX);
+        let users = app.db.user_list(tenant, limit).ok()?;
+        if users.len() > remaining {
+            return None;
+        }
+        remaining = remaining.saturating_sub(users.len());
+        for row in users {
+            let path = SafePath::new(&row.user_id).ok()?;
+            let root = tenant.data_root().open_subdir(&path).ok()?;
+            let dev = root.dev().ok()?;
+            if seen_devs.insert(dev) {
+                let space = root.space().ok()?;
+                used_total = used_total.saturating_add(space.used);
+            }
+        }
+    }
+    Some(StorageSnapshot {
+        used_bytes: used_total,
+        min_available_bytes: min_available?,
+    })
 }
 
 impl Operation {
@@ -88,6 +183,9 @@ pub struct Metrics {
     requests: [Requests; OPERATIONS.len()],
     in_flight: AtomicU64,
     credential_refusals: AtomicU64,
+    refusals: [AtomicU64; REFUSALS.len()],
+    connection_refusals: [AtomicU64; CONNECTION_REFUSALS.len()],
+    storage_cache: Mutex<Option<StorageCache>>,
 }
 
 impl Metrics {
@@ -97,6 +195,24 @@ impl Metrics {
             requests: Default::default(),
             in_flight: AtomicU64::new(0),
             credential_refusals: AtomicU64::new(0),
+            refusals: Default::default(),
+            connection_refusals: Default::default(),
+            storage_cache: Mutex::new(None),
+        }
+    }
+
+    fn cached_storage(&self) -> Option<Option<StorageSnapshot>> {
+        let guard = self.storage_cache.lock().ok()?;
+        let entry = guard.as_ref()?;
+        (entry.updated.elapsed() < STORAGE_CACHE_TTL).then_some(entry.snapshot)
+    }
+
+    fn store_storage(&self, snapshot: Option<StorageSnapshot>) {
+        if let Ok(mut guard) = self.storage_cache.lock() {
+            *guard = Some(StorageCache {
+                updated: Instant::now(),
+                snapshot,
+            });
         }
     }
 
@@ -113,7 +229,19 @@ impl Metrics {
         self.credential_refusals.fetch_add(1, Relaxed);
     }
 
-    fn render(&self) -> String {
+    pub(crate) fn refused_operation(&self, reason: Refusal) {
+        if let Some(counter) = self.refusals.get(reason as usize) {
+            counter.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn refused_connection(&self, reason: ConnectionRefusal) {
+        if let Some(counter) = self.connection_refusals.get(reason as usize) {
+            counter.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn render(&self, snapshot: Option<&Snapshot>) -> String {
         let uptime = self.started.elapsed().as_secs_f64();
         let in_flight = self.in_flight.load(Relaxed);
         let credential_refusals = self.credential_refusals.load(Relaxed);
@@ -163,6 +291,57 @@ impl Metrics {
                                    beastbox_http_request_duration_seconds_sum{{operation=\"{operation}\"}} {sum}"
             );
         }
+        out.push_str(
+            "# HELP beastbox_operation_refusals_total Refusals at storage and concurrency limits.\n\
+             # TYPE beastbox_operation_refusals_total counter\n",
+        );
+        for (reason, counter) in REFUSALS.iter().zip(&self.refusals) {
+            let value = counter.load(Relaxed);
+            let _ = writeln!(out, "beastbox_operation_refusals_total{{reason=\"{reason}\"}} {value}");
+        }
+        out.push_str(
+            "# HELP beastbox_connection_refusals_total TCP connection refusals and header timeouts.\n\
+             # TYPE beastbox_connection_refusals_total counter\n",
+        );
+        for (reason, counter) in CONNECTION_REFUSALS.iter().zip(&self.connection_refusals) {
+            let value = counter.load(Relaxed);
+            let _ = writeln!(out, "beastbox_connection_refusals_total{{reason=\"{reason}\"}} {value}");
+        }
+        if let Some(snap) = snapshot {
+            let _ = writeln!(
+                out,
+                "# HELP beastbox_index_entries Entries currently loaded in in-memory search indexes.\n\
+                 # TYPE beastbox_index_entries gauge\n\
+                 beastbox_index_entries {}\n\
+                 # HELP beastbox_index_users_loaded Users with a search index currently loaded in memory.\n\
+                 # TYPE beastbox_index_users_loaded gauge\n\
+                 beastbox_index_users_loaded {}",
+                snap.index_entries, snap.index_users_loaded
+            );
+            if let Some(storage) = snap.storage {
+                let _ = writeln!(
+                    out,
+                    "# HELP beastbox_storage_used_bytes Total bytes used across Beastbox datasets.\n\
+                     # TYPE beastbox_storage_used_bytes gauge\n\
+                     beastbox_storage_used_bytes {}\n\
+                     # HELP beastbox_storage_min_available_bytes Minimum available bytes across tenant data roots.\n\
+                     # TYPE beastbox_storage_min_available_bytes gauge\n\
+                     beastbox_storage_min_available_bytes {}",
+                    storage.used_bytes, storage.min_available_bytes
+                );
+            }
+        }
+        if let Ok((rss, cpu)) = crate::fs::process_usage() {
+            let _ = writeln!(
+                out,
+                "# HELP beastbox_process_peak_resident_memory_bytes Peak resident memory of the Beastbox process.\n\
+                 # TYPE beastbox_process_peak_resident_memory_bytes gauge\n\
+                 beastbox_process_peak_resident_memory_bytes {rss}\n\
+                 # HELP beastbox_process_cpu_seconds_total Total user and system CPU time of the Beastbox process.\n\
+                 # TYPE beastbox_process_cpu_seconds_total counter\n\
+                 beastbox_process_cpu_seconds_total {cpu}"
+            );
+        }
         out
     }
 }
@@ -175,6 +354,9 @@ pub(crate) struct RequestGuard<'a> {
 
 impl RequestGuard<'_> {
     pub(crate) fn finish(self, status: StatusCode) {
+        if status == StatusCode::INSUFFICIENT_STORAGE {
+            self.metrics.refused_operation(Refusal::InsufficientStorage);
+        }
         if let Some(requests) = self.metrics.requests.get(self.operation as usize) {
             requests.record(status, self.started.elapsed());
         }
@@ -187,19 +369,42 @@ impl Drop for RequestGuard<'_> {
     }
 }
 
-pub fn router(metrics: Arc<Metrics>) -> Router {
+pub fn router(metrics: Arc<Metrics>, app: Option<Arc<App>>) -> Router {
     Router::new().route(
         "/metrics",
         get(move || {
             let metrics = metrics.clone();
+            let app = app.clone();
             async move {
+                let snapshot = match app {
+                    Some(app) => {
+                        let (index_users_loaded, index_entries) = collect_index(&app);
+                        let storage = match metrics.cached_storage() {
+                            Some(cached) => cached,
+                            None => {
+                                let fresh = blocking(move || collect_storage(&app, MAX_STORAGE_USERS))
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                metrics.store_storage(fresh);
+                                fresh
+                            }
+                        };
+                        Some(Snapshot {
+                            index_entries,
+                            index_users_loaded,
+                            storage,
+                        })
+                    }
+                    None => None,
+                };
                 (
                     [
                         (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
                         (header::CACHE_CONTROL, "no-store"),
                         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                     ],
-                    metrics.render(),
+                    metrics.render(snapshot.as_ref()),
                 )
             }
         }),
@@ -260,7 +465,7 @@ mod tests {
         ] {
             samples.record(status, Duration::from_micros(500));
         }
-        let out = metrics.render();
+        let out = metrics.render(None);
         for (_, _, _, label) in cases {
             assert!(
                 out.contains(&format!(
@@ -286,7 +491,7 @@ mod tests {
         for elapsed_us in [999, 1000, 1001, 31_000_000] {
             samples.record(StatusCode::MULTI_STATUS, Duration::from_micros(elapsed_us));
         }
-        let out = metrics.render();
+        let out = metrics.render(None);
         assert!(out.contains("beastbox_http_requests_total{operation=\"put\",status_class=\"2xx\"} 4\n"));
         for (bound, count) in [("0.001", 2), ("0.005", 3), ("30", 3), ("+Inf", 4)] {
             assert!(out.contains(&format!(
@@ -295,6 +500,64 @@ mod tests {
         }
         assert!(out.contains("beastbox_http_request_duration_seconds_count{operation=\"put\"} 4\n"));
         assert!(out.contains("beastbox_http_request_duration_seconds_sum{operation=\"put\"} 31.003\n"));
+    }
+
+    #[test]
+    fn refusal_reasons_are_exposed_individually() {
+        let metrics = Metrics::new(Instant::now());
+        for (reason, label) in [
+            (Refusal::ReadOnly, "read_only"),
+            (Refusal::SpaceReserve, "space_reserve"),
+            (Refusal::SpaceCheckFailed, "space_check_failed"),
+            (Refusal::InsufficientStorage, "insufficient_storage"),
+            (Refusal::HeavyIoBusy, "heavy_io_busy"),
+            (Refusal::IpRequestLimit, "ip_request_limit"),
+        ] {
+            metrics.refused_operation(reason);
+            let out = metrics.render(None);
+            assert!(
+                out.contains(&format!("beastbox_operation_refusals_total{{reason=\"{label}\"}} 1\n")),
+                "{label}"
+            );
+        }
+        for (reason, label) in [
+            (ConnectionRefusal::PeerNotAllowed, "peer_not_allowed"),
+            (ConnectionRefusal::ConnectionLimit, "connection_limit"),
+            (ConnectionRefusal::HeaderTimeout, "header_timeout"),
+        ] {
+            metrics.refused_connection(reason);
+            let out = metrics.render(None);
+            assert!(
+                out.contains(&format!("beastbox_connection_refusals_total{{reason=\"{label}\"}} 1\n")),
+                "{label}"
+            );
+        }
+        let snap = Snapshot {
+            index_entries: 42,
+            index_users_loaded: 2,
+            storage: Some(StorageSnapshot {
+                used_bytes: 123_456,
+                min_available_bytes: 987_654,
+            }),
+        };
+        let out = metrics.render(Some(&snap));
+        for sample in [
+            "beastbox_index_entries 42",
+            "beastbox_index_users_loaded 2",
+            "beastbox_storage_used_bytes 123456",
+            "beastbox_storage_min_available_bytes 987654",
+        ] {
+            assert!(out.lines().any(|line| line == sample), "{sample}");
+        }
+        // Fail-closed: incomplete storage collection omits storage gauges.
+        let partial = Snapshot {
+            index_entries: 1,
+            index_users_loaded: 1,
+            storage: None,
+        };
+        let out = metrics.render(Some(&partial));
+        assert!(!out.contains("beastbox_storage_used_bytes"));
+        assert!(!out.contains("beastbox_storage_min_available_bytes"));
     }
 
     proptest::proptest! {

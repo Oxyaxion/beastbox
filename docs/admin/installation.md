@@ -36,6 +36,25 @@ Add `[metrics]` before the first `[[tenant]]` in the configuration, then restart
 `http://127.0.0.1:9095/metrics`. For an off-jail collector, set `listen` to the jail's private address and port, set
 `allowed_peers` to the collector IPs, and restrict that port to those IPs with pf. Keep it outside the public reverse proxy.
 
+Add a scrape job to Prometheus or to VictoriaMetrics' Prometheus scrape configuration:
+
+```yaml
+scrape_configs:
+  - job_name: beastbox
+    static_configs:
+      - targets: ["127.0.0.1:9095"]
+```
+
+- `beastbox_http_requests_total` and `beastbox_http_request_duration_seconds` count public responses and measure time
+  until the handler returns the headers. Use the histogram for latency percentiles.
+- `beastbox_http_requests_in_flight` counts public requests awaiting response headers.
+- `beastbox_app_auth_refusals_total` counts rejected app credentials presented over HTTP.
+- `beastbox_connection_refusals_total` counts TCP peer allowlist refusals, `max_connections` limits and header read timeouts.
+- `beastbox_operation_refusals_total` counts write policy refusals, HTTP 507 responses and selected concurrency limits.
+- `beastbox_index_entries` and `beastbox_index_users_loaded` report entries and users currently loaded in in-memory search indexes.
+- `beastbox_storage_used_bytes` and `beastbox_storage_min_available_bytes` report aggregate dataset usage and minimum free space across tenant roots (`fstatfs`).
+- `beastbox_process_*` reports uptime, CPU time and peak resident memory for the Beastbox process.
+
 ## ZFS snapshot versions
 Beastbox never creates, mounts or destroys snapshots: schedule them on the host (for example with `zfs snapshot` from
 cron), then enable the feature per tenant in `/usr/local/etc/beastbox.toml`:

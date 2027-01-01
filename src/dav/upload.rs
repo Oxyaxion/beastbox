@@ -254,7 +254,7 @@ async fn assemble(d: &Dav, id: SafePath, h: &HeaderMap) -> Response {
     }
     let Ok(Ok(_permit)) = tokio::time::timeout(std::time::Duration::from_secs(5), d.app.heavy_io.acquire()).await
     else {
-        return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response();
+        return d.app.heavy_io_busy();
     };
     let total = h
         .get("oc-total-length")
