@@ -2,10 +2,12 @@
 
 # Beastbox
 
-Self-hosted file server for **FreeBSD**, compatible with the official **Nextcloud** clients, with a web interface and share
-links. Built for a family or a small association that wants its files at home, on ZFS, without running a PHP stack.
+A fast, minimal self-hosted file server for **FreeBSD** — a single Rust binary on ZFS. Compatible with the official
+**Nextcloud** clients, with a lightweight web interface and share links, built for a family or a small association that
+wants its files at home.
 
-Security and testing are at the heart of the project, but Beastbox is still relatively new: it has not been audited by
+Security and paranoid testing are built into every release (Capsicum sandboxing, property and model testing, continuous
+fuzzing, mutation testing, and AddressSanitizer), though Beastbox is still relatively new: it has not been audited by
 an independent security firm, and breaking changes may still occur before 1.0 (check the [release notes](CHANGELOG.md)
 before upgrading).
 
@@ -51,8 +53,25 @@ release notes.
   no external database, no cache).
 - **FreeBSD native** — jails, `rc.d`, `pf`, no portability layer; `unsafe` forbidden outside the filesystem module;
   dependencies justified one by one.
-- **Tested paranoidly** — unit, end-to-end, property, fuzz and mutation testing on every release, published in the
-  [test report](https://oxyaxion.github.io/beastbox/).
+- **Tested paranoidly** — built around automated proof rather than test count alone (see [below](#how-it-is-tested) and
+  the [test report](https://oxyaxion.github.io/beastbox/)).
+
+## How it is tested
+- **Unit, end-to-end, WebDAV and ZFS CLI suites** — 530+ automated tests through the real router (cross-user,
+  cross-tenant, read-only, hostile input), `litmus` WebDAV compliance, and Capsicum capability-mode CLI tests on real
+  ZFS datasets, with per-module coverage floors (~95 % regions / ~97 % lines) enforced in CI.
+- **Property- and model-based testing (`proptest`)** — 30+ properties and stateful models (WebDAV, shares, accounts,
+  TOTP, tenant and user isolation), run at 500 scenarios on every PR and 3,000 scenarios before every release (~100,000
+  generated scenarios).
+- **Fuzzing (`cargo-fuzz`)** — 11 targets covering parsers and routes, including an HTTP security oracle checking that
+  no protected route ever returns `2xx` without valid credentials or with another tenant's `Host`.
+- **Mutation testing (`cargo-mutants`)** — run on the core diff before every release to prove tests catch injected
+  defects rather than merely executing lines.
+- **Low-level and runtime hardening** — syscall fault injection (`ENOSPC`/`EDQUOT`/`EIO` mid-write and mid-trash),
+  FreeBSD AddressSanitizer (ASan) on filesystem FFI and SQLite, FD-leak and streaming RSS budget checks, strict
+  supply-chain gates (`cargo-deny`, `cargo-vet`, `cargo-geiger`, `cargo-machete`), `clippy` forbidding
+  `unwrap`/`expect`/`panic`/indexing, zero global state audited by test, and automated HTML/CSP/CSRF/CSS front-end
+  audits on every rendered page.
 
 ## Documentation
 - **Use**: [install](docs/admin/installation.md) · [MCP](docs/admin/mcp.md) · [upgrade](docs/admin/upgrade.md) ·

@@ -4,11 +4,23 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
-## Unreleased
+## 0.22.0 — 2027-01-02
 
 ### Added
-- Optional Prometheus and VictoriaMetrics scraping on a dedicated private listener with a TCP peer allowlist.
-  Exports HTTP request and latency metrics, app credential and write refusals, and process resource usage.
+- **Optional Prometheus and VictoriaMetrics metrics listener** (`config`, `metrics`, `http`, `dav`, `index`, `fs`, `main`): disabled by default; add a `[metrics]` section with a private `listen` address and explicit TCP `allowed_peers` allowlist (`X-Content-Type-Options: nosniff`; see `docs/admin/installation.md` and `beastbox.example.toml`). Exports HTTP request counts and latency histograms by operation/status class, app credential, connection and storage/write refusals, loaded search index stats, bounded and cached aggregate dataset usage (failing closed on incomplete totals), and process resource usage.
+
+### Changed
+- **CI and documentation** (`.github/workflows/`, `.pr_agent.toml`, `README.md`, `docs/admin/installation.md`, `docs/dev/`): pinned `actionlint`, resolved `zizmor` and `shellcheck` findings, enforced English PR Agent reviews, documented `[metrics]` configuration and surface, and noted possible breaking changes before 1.0 in `README.md`.
+
+### Fixed
+- **Folder snapshot version timestamps** (`fs`, `web`): for folders carrying `beastbox.etag`, `Root::list_versions`, `Root::restore_snapshot_dir`, and directory ZIP version downloads now use `max(mtime, ctime)` so distinct snapshots with nested changes show distinct dates instead of repeating the folder's stale `mtime` (files and folders without an ETag keep raw `mtime`, and `dedup_key` is unchanged).
+- **Release script version matching** (`scripts/github-release.sh`): fixed separated version string matching.
+
+### Security
+- **Slow-body DoS mitigation, protected share title hiding, and OCS IO error sanitization** (`http`, `web`, `nc`, `templates`): added a body-rate guard and per-IP connection slot caps, hid the title on password-protected share pages until unlocked, and sanitized OCS IO error responses.
+
+### Tests
+- Added unit, property (`version_mtime_property`, metrics histogram/render properties, deterministic `host_resolution`, body-rate guard and IP-slot properties), router-level end-to-end, and CLI tests, plus coverage floors and fuzz prefix checks for `metrics`.
 
 ## 0.21.0 — 2026-12-29
 
