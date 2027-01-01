@@ -28,6 +28,11 @@ min_password = 12
 # Cleartext HTTP test bench only: cookies without Secure/__Host- (browsers refuse them outside HTTPS).
 # insecure_cookies = false
 
+# Optional private Prometheus/VictoriaMetrics listener. Omit the table to disable it.
+# [metrics]
+# listen = "127.0.0.1:9095"
+# allowed_peers = ["127.0.0.1"]
+
 # A tenant = one or more host names (ASCII/punycode, lowercase) and a ZFS dataset mounted on data_root.
 # Each user = a child dataset <data_root>/<user> created by the administrator (ZFS quota).
 [[tenant]]

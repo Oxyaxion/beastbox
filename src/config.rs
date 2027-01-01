@@ -13,6 +13,8 @@ pub struct Config {
     pub listen: SocketAddr,
     /// The only addresses whose connections are accepted (the reverse proxy).
     pub trusted_proxies: Vec<IpAddr>,
+    /// Dedicated monitoring listener. Absent by default.
+    pub metrics: Option<MetricsConfig>,
     /// SQLite database, keys and state journals.
     #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
@@ -61,6 +63,26 @@ pub struct Config {
     pub min_password: usize,
     #[serde(rename = "tenant")]
     pub tenants: Vec<TenantConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    #[serde(default = "default_metrics_listen")]
+    pub listen: SocketAddr,
+    #[serde(default = "default_metrics_peers")]
+    pub allowed_peers: Vec<IpAddr>,
+}
+
+fn default_metrics_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 9095))
+}
+
+fn default_metrics_peers() -> Vec<IpAddr> {
+    vec![
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        std::net::Ipv6Addr::LOCALHOST.into(),
+    ]
 }
 
 #[derive(Debug, Deserialize)]
@@ -344,6 +366,26 @@ impl Config {
         if self.trusted_proxies.is_empty() {
             return bad("trusted_proxies empty: no connection would be accepted");
         }
+        if let Some(metrics) = &self.metrics {
+            let ip = metrics.listen.ip().to_canonical();
+            if ip.is_unspecified() || ip.is_multicast() || metrics.listen.port() == 0 {
+                return bad("metrics.listen: specify a unicast address and nonzero port");
+            }
+            if ip == self.listen.ip().to_canonical() && metrics.listen.port() == self.listen.port() {
+                return bad("metrics.listen: must be distinct from listen");
+            }
+            if metrics.allowed_peers.is_empty()
+                || metrics.allowed_peers.iter().any(|ip| {
+                    let ip = ip.to_canonical();
+                    ip.is_unspecified() || ip.is_multicast()
+                })
+            {
+                return bad("metrics.allowed_peers: specify at least one unicast collector address");
+            }
+            if !ip.is_loopback() && metrics.allowed_peers.iter().all(|ip| ip.to_canonical().is_loopback()) {
+                return bad("metrics.allowed_peers: specify the collector address for a non-loopback listener");
+            }
+        }
         if !(1..=16).contains(&self.worker_threads) || !(1..=64).contains(&self.blocking_threads) {
             return bad("worker_threads (1-16) or blocking_threads (1-64) out of range");
         }
@@ -506,7 +548,7 @@ fn validate_oidc(tenant: &str, o: &OidcConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, IpAddr};
 
     fn parse(s: &str) -> crate::Result<Config> {
         let c: Config = toml::from_str(s).map_err(|e| crate::Error::Config(e.to_string()))?;
@@ -514,6 +556,45 @@ mod tests {
     }
 
     const T: &str = "[[tenant]]\nname=\"a\"\nhosts=[\"a.example.org\"]\ndata_root=\"/tmp/a\"\n";
+
+    #[test]
+    fn metrics_configuration() {
+        let parse_metrics = |extra: &str| {
+            parse(&format!(
+                "listen=\"127.0.0.1:8080\"\ntrusted_proxies=[\"127.0.0.1\"]\n{extra}\n{T}"
+            ))
+        };
+        assert!(parse_metrics("").unwrap().metrics.is_none());
+        let local = parse_metrics("[metrics]").unwrap().metrics.unwrap();
+        assert_eq!(local.listen.to_string(), "127.0.0.1:9095");
+        assert!(local.allowed_peers.iter().all(IpAddr::is_loopback));
+        assert!(parse_metrics("[metrics]\nlisten=\"192.0.2.1:9095\"\nallowed_peers=[\"192.0.2.2\"]").is_ok());
+        for invalid in [
+            "listen=\"0.0.0.0:9095\"",
+            "listen=\"[::]:9095\"",
+            "listen=\"[::ffff:0.0.0.0]:9095\"",
+            "listen=\"127.0.0.1:0\"",
+            "listen=\"127.0.0.1:8080\"",
+            "listen=\"[::ffff:127.0.0.1]:8080\"",
+            "listen=\"192.0.2.1:9095\"",
+            "allowed_peers=[]",
+            "allowed_peers=[\"::\"]",
+            "allowed_peers=[\"224.0.0.1\"]",
+        ] {
+            assert!(parse_metrics(&format!("[metrics]\n{invalid}")).is_err(), "{invalid}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn metrics_listener_is_distinct(port in 1u16..=u16::MAX, same_port in proptest::bool::ANY) {
+            let metrics_port = if same_port { port } else { port % u16::MAX + 1 };
+            let config = format!(
+                "listen=\"127.0.0.1:{port}\"\ntrusted_proxies=[\"127.0.0.1\"]\n[metrics]\nlisten=\"127.0.0.1:{metrics_port}\"\n{T}"
+            );
+            proptest::prop_assert_eq!(parse(&config).is_err(), same_port);
+        }
+    }
 
     #[test]
     fn defaults_and_refusals() {

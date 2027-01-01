@@ -2,7 +2,8 @@ use beastbox::config::Config;
 use beastbox::db::Db;
 use beastbox::fs::SafePath;
 use beastbox::tenant::Registry;
-use beastbox::{admin, fs, http};
+use beastbox::{admin, fs, http, metrics};
+use futures_util::FutureExt;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -680,6 +681,14 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
         let inner = tokio::net::TcpListener::bind(cfg.listen).await?;
         // Limit descriptor rights before entering capability mode (Capsicum, J5).
         fs::limit_listener(inner.as_fd())?;
+        let monitoring = if let Some(config) = &cfg.metrics {
+            let listener = tokio::net::TcpListener::bind(config.listen).await?;
+            fs::limit_listener(listener.as_fd())?;
+            let peers = config.allowed_peers.iter().map(|ip| ip.to_canonical()).collect();
+            Some((listener, peers))
+        } else {
+            None
+        };
         for t in app.registry.all() {
             t.data_root().limit_rights()?;
             t.journal().limit_rights()?;
@@ -710,15 +719,29 @@ fn serve(cfg: &Config, registry: Registry, net: beastbox::auth::oidc_net::Net) -
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             }
         });
-        http::serve(
+        let stop = shutdown().shared();
+        let public = http::serve(
             inner,
             cfg.trusted_proxies.clone(),
             cfg.max_connections,
             http::HEADER_TIMEOUT,
             http::router(app),
-            shutdown(),
-        )
-        .await;
+            stop.clone(),
+        );
+        if let Some((listener, peers)) = monitoring {
+            tracing::info!("private metrics listener enabled");
+            let private = http::serve(
+                listener,
+                peers,
+                4,
+                http::HEADER_TIMEOUT,
+                metrics::router(std::time::Instant::now()),
+                stop,
+            );
+            tokio::join!(public, private);
+        } else {
+            public.await;
+        }
         Ok(())
     })
 }

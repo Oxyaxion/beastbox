@@ -30,6 +30,12 @@ su -m beastbox -c 'beastbox rescan --tenant alpha --user alice'                 
 sysrc beastbox_enable=YES && service beastbox start                              # log: /var/log/beastbox/
 ```
 
+## Metrics
+
+Add `[metrics]` before the first `[[tenant]]` in the configuration, then restart Beastbox. The default scrape URL is
+`http://127.0.0.1:9095/metrics`. For an off-jail collector, set `listen` to the jail's private address and port, set
+`allowed_peers` to the collector IPs, and restrict that port to those IPs with pf. Keep it outside the public reverse proxy.
+
 ## ZFS snapshot versions
 Beastbox never creates, mounts or destroys snapshots: schedule them on the host (for example with `zfs snapshot` from
 cron), then enable the feature per tenant in `/usr/local/etc/beastbox.toml`:

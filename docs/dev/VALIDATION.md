@@ -670,6 +670,11 @@ generated files in 101 folders (~1 MB each); dataset destroyed after the runs.
 ### Alert thresholds
 To define with the metrics (J7).
 
+### Private metrics listener
+
+- FreeBSD VM: 548 tests passed. Configuration, public router isolation across two tenants, Prometheus text exposition,
+  and real TCP acceptance/refusal were covered.
+
 ## 8. Defects found by the tests and fixed
 
 | Found by | Defect | Fix |
