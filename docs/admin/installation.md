@@ -49,7 +49,10 @@ scrape_configs:
   until the handler returns the headers. Use the histogram for latency percentiles.
 - `beastbox_http_requests_in_flight` counts public requests awaiting response headers.
 - `beastbox_app_auth_refusals_total` counts rejected app credentials presented over HTTP.
+- `beastbox_connection_refusals_total` counts TCP peer allowlist refusals, `max_connections` limits and header read timeouts.
 - `beastbox_operation_refusals_total` counts write policy refusals, HTTP 507 responses and selected concurrency limits.
+- `beastbox_index_entries` and `beastbox_index_users_loaded` report entries and users currently loaded in in-memory search indexes.
+- `beastbox_storage_used_bytes` and `beastbox_storage_min_available_bytes` report aggregate dataset usage and minimum free space across tenant roots (`fstatfs`).
 - `beastbox_process_*` reports uptime, CPU time and peak resident memory for the Beastbox process.
 
 ## ZFS snapshot versions

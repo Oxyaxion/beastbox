@@ -1061,6 +1061,13 @@ impl Indexes {
     pub fn entries(&self) -> usize {
         self.users().values().map(|s| s.entries.load(Ordering::Relaxed)).sum()
     }
+
+    /// `(loaded_users, total_entries)` currently held in memory, for metrics.
+    pub fn stats(&self) -> (usize, usize) {
+        let users = self.users();
+        let total = users.values().map(|s| s.entries.load(Ordering::Relaxed)).sum();
+        (users.len(), total)
+    }
 }
 
 /// Fuzzing (`fuzz/fuzz_targets/query.rs`): arbitrary web search text. No crash, words folded and non-empty, and the

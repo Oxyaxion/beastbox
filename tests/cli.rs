@@ -352,6 +352,10 @@ fn serve_answers() {
     for (name, positive) in [
         ("beastbox_process_peak_resident_memory_bytes", true),
         ("beastbox_process_cpu_seconds_total", false),
+        ("beastbox_storage_used_bytes", false),
+        ("beastbox_storage_min_available_bytes", true),
+        ("beastbox_index_entries", false),
+        ("beastbox_index_users_loaded", false),
     ] {
         let prefix = format!("{name} ");
         let sample = scrape.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap();
@@ -361,6 +365,7 @@ fn serve_answers() {
             "{name} {sample}"
         );
     }
+    assert!(scrape.contains("beastbox_connection_refusals_total{reason=\"peer_not_allowed\"} 0\n"));
     assert!(term.success() && code.is_some_and(|c| c.success()), "{code:?}");
 }
 

@@ -31,7 +31,7 @@ Order: trusted peer → security headers → **tenant resolution** (400 invalid/
 before any routing) → explicit route, otherwise 404; unlisted method 405.
 
 The monitoring router accepts `GET` and `HEAD /metrics` after the TCP peer check. It uses no tenant or client headers.
-It reads bounded in-memory counters and the current process's `getrusage(RUSAGE_SELF)` data.
+It reads bounded in-memory counters, loaded index sizes, aggregate dataset `fstatfs` totals, and `getrusage(RUSAGE_SELF)`.
 
 | Group | Method | Route | Auth |
 |---|---|---|---|

@@ -5,7 +5,7 @@
 
 use crate::auth::{self, UserCtx};
 use crate::db::Db;
-use crate::metrics::{Metrics, Refusal};
+use crate::metrics::{ConnectionRefusal, Metrics, Refusal};
 use crate::tenant::{HostError, Registry, TenantCtx};
 use crate::{dav, nc};
 use axum::Router;
@@ -654,6 +654,7 @@ pub async fn serve(
     header_timeout: Duration,
     router: Router,
     shutdown: impl std::future::Future<Output = ()>,
+    metrics: Option<Arc<Metrics>>,
 ) {
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let slots = Arc::new(Semaphore::new(max_connections));
@@ -672,10 +673,16 @@ pub async fn serve(
             () = &mut shutdown => break,
         };
         if !trusted.contains(&addr.ip().to_canonical()) {
+            if let Some(m) = &metrics {
+                m.refused_connection(ConnectionRefusal::PeerNotAllowed);
+            }
             tracing::warn!(peer = %addr.ip(), "connection refused: peer outside listener allowlist");
             continue;
         }
         let Ok(slot) = slots.clone().try_acquire_owned() else {
+            if let Some(m) = &metrics {
+                m.refused_connection(ConnectionRefusal::ConnectionLimit);
+            }
             tracing::warn!(max_connections, "connection refused: limit reached");
             continue;
         };
@@ -694,8 +701,14 @@ pub async fn serve(
             .header_read_timeout(header_timeout)
             .serve_connection(hyper_util::rt::TokioIo::new(io), svc);
         let conn = graceful.watch(conn);
+        let conn_metrics = metrics.clone();
         tokio::spawn(async move {
             if let Err(e) = conn.await {
+                if e.is_timeout()
+                    && let Some(m) = &conn_metrics
+                {
+                    m.refused_connection(ConnectionRefusal::HeaderTimeout);
+                }
                 tracing::debug!("connection: {e}");
             }
             drop(slot);
@@ -877,7 +890,8 @@ pub mod fuzz {
             .unwrap();
             let metrics = Arc::new(Metrics::new(std::time::Instant::now()));
             state.metrics = Some(metrics.clone());
-            let app = router(Arc::new(state));
+            let state = Arc::new(state);
+            let app = router(state.clone());
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -913,7 +927,7 @@ pub mod fuzz {
             Bench {
                 rt,
                 app,
-                metrics: crate::metrics::router(metrics),
+                metrics: crate::metrics::router(metrics, Some(state)),
                 base,
                 top,
                 auth,
@@ -1121,7 +1135,8 @@ pub(crate) mod tests {
     pub(crate) fn env_with_metrics(settings: Settings) -> (Env, Router) {
         let metrics = Arc::new(Metrics::new(std::time::Instant::now()));
         let e = env_from(two_tenants(), settings, Some(metrics.clone()));
-        (e, crate::metrics::router(metrics))
+        let private = crate::metrics::router(metrics, Some(e.state.clone()));
+        (e, private)
     }
 
     fn env_from(
@@ -1185,7 +1200,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn metrics_route_is_private() {
         let e = env();
-        let private = crate::metrics::router(Arc::new(Metrics::new(std::time::Instant::now())));
+        let private = crate::metrics::router(Arc::new(Metrics::new(std::time::Instant::now())), None);
         for (tenant, host) in [("alpha", "files.alpha.example"), ("beta", "files.beta.example")] {
             let auth = basic("alice", &token(&e, tenant));
             let headers = [("host", host), ("authorization", auth.as_str())];
@@ -1248,6 +1263,25 @@ pub(crate) mod tests {
         for private_data in ["alice", "bob", "alpha", "beta", "metrics-fixture.txt", &alpha] {
             assert!(!body.contains(private_data));
         }
+        // Snapshot exposes aggregate storage and in-memory index stats without leaking user/tenant names.
+        assert!(body.contains("beastbox_index_entries 0\n"));
+        assert!(body.contains("beastbox_index_users_loaded 0\n"));
+        assert!(body.contains("beastbox_storage_used_bytes "));
+        assert!(body.contains("beastbox_storage_min_available_bytes "));
+        // Trigger an index load via WebDAV SEARCH and confirm the in-memory index gauges reflect it.
+        let search_body = r#"<?xml version="1.0"?><d:searchrequest xmlns:d="DAV:"><d:basicsearch><d:select><d:prop><d:displayname/></d:prop></d:select><d:from><d:scope><d:href>/files/alice</d:href></d:scope></d:from><d:where><d:like><d:prop><d:displayname/></d:prop><d:literal>%metrics%</d:literal></d:like></d:where></d:basicsearch></d:searchrequest>"#;
+        let (s, _, _) = call(
+            &e.app,
+            "SEARCH",
+            "/remote.php/dav",
+            &[A, ("authorization", alpha.as_str())],
+            search_body,
+        )
+        .await;
+        assert_eq!(s, StatusCode::MULTI_STATUS);
+        let (_, _, body) = call(&private, "GET", "/metrics", &[], "").await;
+        assert!(body.contains("beastbox_index_users_loaded 1\n"), "{body}");
+        assert!(body.contains("beastbox_index_entries 1\n"), "{body}");
     }
 
     #[tokio::test]
@@ -2019,12 +2053,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn accept_loop_limits() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let e = env();
-        let start = |router: Router, trusted: Vec<IpAddr>, max: usize| async move {
+        let (e, private_with_app) = env_with_metrics(Settings::default());
+        let metrics = e.state.metrics.clone();
+        let start = |router: Router, trusted: Vec<IpAddr>, max: usize, m: Option<Arc<Metrics>>| async move {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = l.local_addr().unwrap();
             let stop = std::future::pending::<()>();
-            tokio::spawn(serve(l, trusted, max, Duration::from_millis(500), router, stop));
+            tokio::spawn(serve(l, trusted, max, Duration::from_millis(500), router, stop, m));
             addr
         };
         let req = b"GET /status.php HTTP/1.1\r\nHost: files.alpha.example\r\nConnection: close\r\n\r\n";
@@ -2035,7 +2070,7 @@ pub(crate) mod tests {
         };
         let local: IpAddr = "127.0.0.1".parse().unwrap();
         // Trusted peer: normal response.
-        let addr = start(e.app.clone(), vec![local], 4).await;
+        let addr = start(e.app.clone(), vec![local], 4, metrics.clone()).await;
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
         c.write_all(req).await.unwrap();
         assert!(read_all(c).await.starts_with("HTTP/1.1 200"));
@@ -2048,21 +2083,29 @@ pub(crate) mod tests {
         let got = read_all(slow).await;
         assert!(t.elapsed() < Duration::from_secs(2) && !got.contains("200"), "{got:?}");
         // Unlisted peer: closed without a response.
-        let addr = start(e.app.clone(), vec!["192.0.2.2".parse().unwrap()], 4).await;
+        let addr = start(e.app.clone(), vec!["192.0.2.2".parse().unwrap()], 4, metrics.clone()).await;
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _ = c.write_all(req).await;
         assert_eq!(read_all(c).await, "");
         // Connection limit: the second one, while the first is open, is closed without a response.
-        let addr = start(e.app.clone(), vec![local], 1).await;
+        let addr = start(e.app.clone(), vec![local], 1, metrics.clone()).await;
         let _first = tokio::net::TcpStream::connect(addr).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _ = second.write_all(req).await;
         assert_eq!(read_all(second).await, "");
-        let private = crate::metrics::router(Arc::new(Metrics::new(std::time::Instant::now())));
+        let (_, _, body) = call(&private_with_app, "GET", "/metrics", &[], "").await;
+        for sample in [
+            "beastbox_connection_refusals_total{reason=\"peer_not_allowed\"} 1",
+            "beastbox_connection_refusals_total{reason=\"connection_limit\"} 1",
+            "beastbox_connection_refusals_total{reason=\"header_timeout\"} 1",
+        ] {
+            assert!(body.lines().any(|line| line == sample), "{sample}\n{body}");
+        }
+        let private = crate::metrics::router(Arc::new(Metrics::new(std::time::Instant::now())), None);
         let request = b"GET /metrics HTTP/1.1\r\nHost: files.beta.example\r\nConnection: close\r\n\r\n";
         for (peers, allowed) in [(vec![local], true), (vec!["192.0.2.2".parse().unwrap()], false)] {
-            let addr = start(private.clone(), peers, 4).await;
+            let addr = start(private.clone(), peers, 4, None).await;
             let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
             let _ = connection.write_all(request).await;
             let response = read_all(connection).await;

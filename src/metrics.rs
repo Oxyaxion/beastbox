@@ -1,8 +1,11 @@
 //! Private Prometheus text exposition.
 
+use crate::fs::SafePath;
+use crate::http::{App, blocking};
 use axum::Router;
 use axum::http::{Method, StatusCode, header};
 use axum::routing::get;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -28,6 +31,8 @@ const REFUSALS: [&str; 6] = [
     "heavy_io_busy",
     "ip_request_limit",
 ];
+const CONNECTION_REFUSALS: [&str; 3] = ["peer_not_allowed", "connection_limit", "header_timeout"];
+const MAX_STORAGE_USERS: u32 = 1024;
 const BUCKET_US: [u64; 11] = [
     1_000, 5_000, 10_000, 20_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000, 30_000_000,
 ];
@@ -54,6 +59,62 @@ pub(crate) enum Refusal {
     InsufficientStorage,
     HeavyIoBusy,
     IpRequestLimit,
+}
+
+#[repr(usize)]
+pub(crate) enum ConnectionRefusal {
+    PeerNotAllowed,
+    ConnectionLimit,
+    HeaderTimeout,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    index_entries: u64,
+    index_users_loaded: u64,
+    storage_used_bytes: Option<u64>,
+    storage_min_available_bytes: Option<u64>,
+}
+
+fn collect_snapshot(app: &App) -> Snapshot {
+    let mut snap = Snapshot::default();
+    let mut seen_devs = BTreeSet::new();
+    let mut used_total: u64 = 0;
+    let mut have_used = false;
+    for tenant in app.registry.all() {
+        let (users, entries) = tenant.index().stats();
+        snap.index_users_loaded = snap.index_users_loaded.saturating_add(users as u64);
+        snap.index_entries = snap.index_entries.saturating_add(entries as u64);
+        if let Ok(space) = tenant.data_root().space() {
+            snap.storage_min_available_bytes = Some(
+                snap.storage_min_available_bytes
+                    .map_or(space.available, |cur| cur.min(space.available)),
+            );
+            if let Ok(dev) = tenant.data_root().dev()
+                && seen_devs.insert(dev)
+            {
+                used_total = used_total.saturating_add(space.used);
+                have_used = true;
+            }
+        }
+        if let Ok(users) = app.db.user_list(tenant, MAX_STORAGE_USERS) {
+            for row in users {
+                if let Ok(path) = SafePath::new(&row.user_id)
+                    && let Ok(root) = tenant.data_root().open_subdir(&path)
+                    && let Ok(dev) = root.dev()
+                    && seen_devs.insert(dev)
+                    && let Ok(space) = root.space()
+                {
+                    used_total = used_total.saturating_add(space.used);
+                    have_used = true;
+                }
+            }
+        }
+    }
+    if have_used {
+        snap.storage_used_bytes = Some(used_total);
+    }
+    snap
 }
 
 impl Operation {
@@ -107,6 +168,7 @@ pub struct Metrics {
     in_flight: AtomicU64,
     credential_refusals: AtomicU64,
     refusals: [AtomicU64; REFUSALS.len()],
+    connection_refusals: [AtomicU64; CONNECTION_REFUSALS.len()],
 }
 
 impl Metrics {
@@ -117,6 +179,7 @@ impl Metrics {
             in_flight: AtomicU64::new(0),
             credential_refusals: AtomicU64::new(0),
             refusals: Default::default(),
+            connection_refusals: Default::default(),
         }
     }
 
@@ -139,7 +202,13 @@ impl Metrics {
         }
     }
 
-    fn render(&self) -> String {
+    pub(crate) fn refused_connection(&self, reason: ConnectionRefusal) {
+        if let Some(counter) = self.connection_refusals.get(reason as usize) {
+            counter.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn render(&self, snapshot: Option<&Snapshot>) -> String {
         let uptime = self.started.elapsed().as_secs_f64();
         let in_flight = self.in_flight.load(Relaxed);
         let credential_refusals = self.credential_refusals.load(Relaxed);
@@ -197,6 +266,42 @@ impl Metrics {
             let value = counter.load(Relaxed);
             let _ = writeln!(out, "beastbox_operation_refusals_total{{reason=\"{reason}\"}} {value}");
         }
+        out.push_str(
+            "# HELP beastbox_connection_refusals_total TCP connection refusals and header timeouts.\n\
+             # TYPE beastbox_connection_refusals_total counter\n",
+        );
+        for (reason, counter) in CONNECTION_REFUSALS.iter().zip(&self.connection_refusals) {
+            let value = counter.load(Relaxed);
+            let _ = writeln!(out, "beastbox_connection_refusals_total{{reason=\"{reason}\"}} {value}");
+        }
+        if let Some(snap) = snapshot {
+            let _ = writeln!(
+                out,
+                "# HELP beastbox_index_entries Entries currently loaded in in-memory search indexes.\n\
+                 # TYPE beastbox_index_entries gauge\n\
+                 beastbox_index_entries {}\n\
+                 # HELP beastbox_index_users_loaded Users with a search index currently loaded in memory.\n\
+                 # TYPE beastbox_index_users_loaded gauge\n\
+                 beastbox_index_users_loaded {}",
+                snap.index_entries, snap.index_users_loaded
+            );
+            if let Some(used) = snap.storage_used_bytes {
+                let _ = writeln!(
+                    out,
+                    "# HELP beastbox_storage_used_bytes Total bytes used across Beastbox datasets.\n\
+                     # TYPE beastbox_storage_used_bytes gauge\n\
+                     beastbox_storage_used_bytes {used}"
+                );
+            }
+            if let Some(avail) = snap.storage_min_available_bytes {
+                let _ = writeln!(
+                    out,
+                    "# HELP beastbox_storage_min_available_bytes Minimum available bytes across tenant data roots.\n\
+                     # TYPE beastbox_storage_min_available_bytes gauge\n\
+                     beastbox_storage_min_available_bytes {avail}"
+                );
+            }
+        }
         if let Ok((rss, cpu)) = crate::fs::process_usage() {
             let _ = writeln!(
                 out,
@@ -235,19 +340,24 @@ impl Drop for RequestGuard<'_> {
     }
 }
 
-pub fn router(metrics: Arc<Metrics>) -> Router {
+pub fn router(metrics: Arc<Metrics>, app: Option<Arc<App>>) -> Router {
     Router::new().route(
         "/metrics",
         get(move || {
             let metrics = metrics.clone();
+            let app = app.clone();
             async move {
+                let snapshot = match app {
+                    Some(app) => blocking(move || collect_snapshot(&app)).await.ok(),
+                    None => None,
+                };
                 (
                     [
                         (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
                         (header::CACHE_CONTROL, "no-store"),
                         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                     ],
-                    metrics.render(),
+                    metrics.render(snapshot.as_ref()),
                 )
             }
         }),
@@ -308,7 +418,7 @@ mod tests {
         ] {
             samples.record(status, Duration::from_micros(500));
         }
-        let out = metrics.render();
+        let out = metrics.render(None);
         for (_, _, _, label) in cases {
             assert!(
                 out.contains(&format!(
@@ -334,7 +444,7 @@ mod tests {
         for elapsed_us in [999, 1000, 1001, 31_000_000] {
             samples.record(StatusCode::MULTI_STATUS, Duration::from_micros(elapsed_us));
         }
-        let out = metrics.render();
+        let out = metrics.render(None);
         assert!(out.contains("beastbox_http_requests_total{operation=\"put\",status_class=\"2xx\"} 4\n"));
         for (bound, count) in [("0.001", 2), ("0.005", 3), ("30", 3), ("+Inf", 4)] {
             assert!(out.contains(&format!(
@@ -357,11 +467,38 @@ mod tests {
             (Refusal::IpRequestLimit, "ip_request_limit"),
         ] {
             metrics.refused_operation(reason);
-            let out = metrics.render();
+            let out = metrics.render(None);
             assert!(
                 out.contains(&format!("beastbox_operation_refusals_total{{reason=\"{label}\"}} 1\n")),
                 "{label}"
             );
+        }
+        for (reason, label) in [
+            (ConnectionRefusal::PeerNotAllowed, "peer_not_allowed"),
+            (ConnectionRefusal::ConnectionLimit, "connection_limit"),
+            (ConnectionRefusal::HeaderTimeout, "header_timeout"),
+        ] {
+            metrics.refused_connection(reason);
+            let out = metrics.render(None);
+            assert!(
+                out.contains(&format!("beastbox_connection_refusals_total{{reason=\"{label}\"}} 1\n")),
+                "{label}"
+            );
+        }
+        let snap = Snapshot {
+            index_entries: 42,
+            index_users_loaded: 2,
+            storage_used_bytes: Some(123_456),
+            storage_min_available_bytes: Some(987_654),
+        };
+        let out = metrics.render(Some(&snap));
+        for sample in [
+            "beastbox_index_entries 42",
+            "beastbox_index_users_loaded 2",
+            "beastbox_storage_used_bytes 123456",
+            "beastbox_storage_min_available_bytes 987654",
+        ] {
+            assert!(out.lines().any(|line| line == sample), "{sample}");
         }
     }
 
