@@ -1235,6 +1235,7 @@ pub async fn put_settings(
         return status_err(StatusCode::FORBIDDEN);
     }
     if app.settings.read_only {
+        app.refuse_operation(crate::metrics::Refusal::ReadOnly);
         return status_err(StatusCode::SERVICE_UNAVAILABLE);
     }
     let req: SettingsBody = match serde_json::from_slice(&body) {

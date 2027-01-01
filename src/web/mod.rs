@@ -4291,6 +4291,7 @@ async fn account_notes(
     };
     let lang = lang(&app, &h);
     if app.settings.read_only {
+        app.refuse_operation(crate::metrics::Refusal::ReadOnly);
         return account(
             &app,
             &w,

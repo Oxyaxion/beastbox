@@ -1315,6 +1315,17 @@ pub(crate) mod tests {
         );
         let (_, _, body) = call(&private, "GET", "/metrics", &[], "").await;
         assert!(body.contains("beastbox_operation_refusals_total{reason=\"heavy_io_busy\"} 1\n"));
+
+        let limited_ip: IpAddr = "192.0.2.9".parse().unwrap();
+        let _slots: Vec<_> = (0..e.state.ip_slots.limit())
+            .map(|_| e.state.ip_slots.try_acquire(limited_ip).unwrap())
+            .collect();
+        assert_eq!(
+            status(&e.app, "GET", "/status.php", &[A, ("x-real-ip", "192.0.2.9")]).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let (_, _, body) = call(&private, "GET", "/metrics", &[], "").await;
+        assert!(body.contains("beastbox_operation_refusals_total{reason=\"ip_request_limit\"} 1\n"));
     }
 
     pub(crate) fn basic(u: &str, p: &str) -> String {

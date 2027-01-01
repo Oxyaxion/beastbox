@@ -345,6 +345,26 @@ mod tests {
         assert!(out.contains("beastbox_http_request_duration_seconds_sum{operation=\"put\"} 31.003\n"));
     }
 
+    #[test]
+    fn refusal_reasons_are_exposed_individually() {
+        let metrics = Metrics::new(Instant::now());
+        for (reason, label) in [
+            (Refusal::ReadOnly, "read_only"),
+            (Refusal::SpaceReserve, "space_reserve"),
+            (Refusal::SpaceCheckFailed, "space_check_failed"),
+            (Refusal::InsufficientStorage, "insufficient_storage"),
+            (Refusal::HeavyIoBusy, "heavy_io_busy"),
+            (Refusal::IpRequestLimit, "ip_request_limit"),
+        ] {
+            metrics.refused_operation(reason);
+            let out = metrics.render();
+            assert!(
+                out.contains(&format!("beastbox_operation_refusals_total{{reason=\"{label}\"}} 1\n")),
+                "{label}"
+            );
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn histogram_and_in_flight_match_requests(events in proptest::collection::vec((0u64..60_000_000, proptest::bool::ANY), 0..64)) {
