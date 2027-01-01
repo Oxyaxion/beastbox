@@ -676,6 +676,9 @@ To define with the metrics (J7).
   and real TCP acceptance/refusal were covered.
 - HTTP instrumentation: 551 tests passed in the FreeBSD VM. The suite checks histogram bucket boundaries, request
   completion and cancellation, and aggregate credential refusals across users and tenants.
+- Storage and process metrics: 552 tests passed in the FreeBSD VM. The CLI test scraped process resource metrics from
+  the running daemon in capability mode. Router tests covered the write reserve, configured read-only mode,
+  insufficient storage, and the heavy I/O limit.
 
 ## 8. Defects found by the tests and fixed
 

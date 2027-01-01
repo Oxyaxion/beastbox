@@ -5,7 +5,7 @@
 
 use crate::auth::{self, UserCtx};
 use crate::db::Db;
-use crate::metrics::Metrics;
+use crate::metrics::{Metrics, Refusal};
 use crate::tenant::{HostError, Registry, TenantCtx};
 use crate::{dav, nc};
 use axum::Router;
@@ -188,6 +188,17 @@ impl App {
             metrics: None,
             net: crate::auth::oidc_net::Net::Direct,
         })
+    }
+
+    pub(crate) fn refuse_operation(&self, reason: Refusal) {
+        if let Some(metrics) = &self.metrics {
+            metrics.refused_operation(reason);
+        }
+    }
+
+    pub(crate) fn heavy_io_busy(&self) -> Response {
+        self.refuse_operation(Refusal::HeavyIoBusy);
+        (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response()
     }
 }
 
@@ -609,6 +620,7 @@ async fn resolve_tenant(State(app): State<Arc<App>>, mut req: Request, next: Nex
             };
             let ip = ClientIp(real.or(peer).unwrap_or(IpAddr::from([0, 0, 0, 0])));
             let Some(_ip_slot) = app.ip_slots.try_acquire(ip.0) else {
+                app.refuse_operation(Refusal::IpRequestLimit);
                 tracing::warn!(
                     tenant = t.name(),
                     ip = %ip.0,
@@ -1236,6 +1248,73 @@ pub(crate) mod tests {
         for private_data in ["alice", "bob", "alpha", "beta", "metrics-fixture.txt", &alpha] {
             assert!(!body.contains(private_data));
         }
+    }
+
+    #[tokio::test]
+    async fn private_metrics_distinguish_storage_and_busy_refusals() {
+        for (settings, reason, expected) in [
+            (
+                Settings {
+                    read_only: true,
+                    ..Settings::default()
+                },
+                "read_only",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Settings {
+                    min_free_bytes: u64::MAX,
+                    ..Settings::default()
+                },
+                "space_reserve",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                Settings::default(),
+                "insufficient_storage",
+                StatusCode::INSUFFICIENT_STORAGE,
+            ),
+        ] {
+            let (e, private) = env_with_metrics(settings);
+            let alpha = basic("alice", &token(&e, "alpha"));
+            let beta = basic("alice", &token(&e, "beta"));
+            let file = "/remote.php/dav/files/alice/probe.txt";
+            let announced = ("oc-total-length", "18446744073709551615");
+            let denied = [
+                ("host", "files.beta.example"),
+                ("authorization", alpha.as_str()),
+                announced,
+            ];
+            assert_eq!(status(&e.app, "PUT", file, &denied).await, StatusCode::UNAUTHORIZED);
+            let valid = [
+                ("host", "files.beta.example"),
+                ("authorization", beta.as_str()),
+                announced,
+            ];
+            assert_eq!(status(&e.app, "PUT", file, &valid).await, expected);
+            let (_, _, body) = call(&private, "GET", "/metrics", &[], "").await;
+            assert!(body.contains(&format!("beastbox_operation_refusals_total{{reason=\"{reason}\"}} 1\n")));
+        }
+
+        let (e, private) = env_with_metrics(Settings::default());
+        e.state.heavy_io.close();
+        let alpha = basic("alice", &token(&e, "alpha"));
+        let headers = [
+            A,
+            ("authorization", alpha.as_str()),
+            (
+                "destination",
+                "https://files.alpha.example/remote.php/dav/files/alice/copy.txt",
+            ),
+        ];
+        let path = "/remote.php/dav/files/alice/probe.txt";
+        assert_eq!(status(&e.app, "PUT", path, &headers).await, StatusCode::CREATED);
+        assert_eq!(
+            status(&e.app, "COPY", path, &headers).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (_, _, body) = call(&private, "GET", "/metrics", &[], "").await;
+        assert!(body.contains("beastbox_operation_refusals_total{reason=\"heavy_io_busy\"} 1\n"));
     }
 
     pub(crate) fn basic(u: &str, p: &str) -> String {

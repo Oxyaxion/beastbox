@@ -571,6 +571,20 @@ pub fn init_timezone() {
     unsafe { tzset() };
 }
 
+/// Peak resident memory in bytes and total CPU time in seconds for the current process.
+pub(crate) fn process_usage() -> io::Result<(u64, f64)> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage writes to a valid, properly aligned buffer for one rusage.
+    cvt(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) })?;
+    // SAFETY: getrusage succeeded and initialized the rusage.
+    let usage = unsafe { usage.assume_init() };
+    let rss = u64::try_from(usage.ru_maxrss)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        .saturating_mul(1024);
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1_000_000.0;
+    Ok((rss, seconds(usage.ru_utime) + seconds(usage.ru_stime)))
+}
+
 /// Restricts `fd` to the listed Capsicum rights (`cap_rights_limit(2)`).
 fn limit_rights(fd: BorrowedFd<'_>, rights: &[u64]) -> io::Result<()> {
     let mut r = std::mem::MaybeUninit::<libc::cap_rights_t>::uninit();

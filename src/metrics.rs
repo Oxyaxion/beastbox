@@ -20,6 +20,14 @@ const OPERATIONS: [&str; 9] = [
     "other",
 ];
 const STATUSES: [&str; 6] = ["other", "1xx", "2xx", "3xx", "4xx", "5xx"];
+const REFUSALS: [&str; 6] = [
+    "read_only",
+    "space_reserve",
+    "space_check_failed",
+    "insufficient_storage",
+    "heavy_io_busy",
+    "ip_request_limit",
+];
 const BUCKET_US: [u64; 11] = [
     1_000, 5_000, 10_000, 20_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000, 30_000_000,
 ];
@@ -36,6 +44,16 @@ enum Operation {
     Mcp,
     Web,
     Other,
+}
+
+#[repr(usize)]
+pub(crate) enum Refusal {
+    ReadOnly,
+    SpaceReserve,
+    SpaceCheckFailed,
+    InsufficientStorage,
+    HeavyIoBusy,
+    IpRequestLimit,
 }
 
 impl Operation {
@@ -88,6 +106,7 @@ pub struct Metrics {
     requests: [Requests; OPERATIONS.len()],
     in_flight: AtomicU64,
     credential_refusals: AtomicU64,
+    refusals: [AtomicU64; REFUSALS.len()],
 }
 
 impl Metrics {
@@ -97,6 +116,7 @@ impl Metrics {
             requests: Default::default(),
             in_flight: AtomicU64::new(0),
             credential_refusals: AtomicU64::new(0),
+            refusals: Default::default(),
         }
     }
 
@@ -111,6 +131,12 @@ impl Metrics {
 
     pub(crate) fn refused_credentials(&self) {
         self.credential_refusals.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn refused_operation(&self, reason: Refusal) {
+        if let Some(counter) = self.refusals.get(reason as usize) {
+            counter.fetch_add(1, Relaxed);
+        }
     }
 
     fn render(&self) -> String {
@@ -163,6 +189,25 @@ impl Metrics {
                                    beastbox_http_request_duration_seconds_sum{{operation=\"{operation}\"}} {sum}"
             );
         }
+        out.push_str(
+            "# HELP beastbox_operation_refusals_total Refusals at storage and concurrency limits.\n\
+             # TYPE beastbox_operation_refusals_total counter\n",
+        );
+        for (reason, counter) in REFUSALS.iter().zip(&self.refusals) {
+            let value = counter.load(Relaxed);
+            let _ = writeln!(out, "beastbox_operation_refusals_total{{reason=\"{reason}\"}} {value}");
+        }
+        if let Ok((rss, cpu)) = crate::fs::process_usage() {
+            let _ = writeln!(
+                out,
+                "# HELP beastbox_process_peak_resident_memory_bytes Peak resident memory of the Beastbox process.\n\
+                 # TYPE beastbox_process_peak_resident_memory_bytes gauge\n\
+                 beastbox_process_peak_resident_memory_bytes {rss}\n\
+                 # HELP beastbox_process_cpu_seconds_total Total user and system CPU time of the Beastbox process.\n\
+                 # TYPE beastbox_process_cpu_seconds_total counter\n\
+                 beastbox_process_cpu_seconds_total {cpu}"
+            );
+        }
         out
     }
 }
@@ -175,6 +220,9 @@ pub(crate) struct RequestGuard<'a> {
 
 impl RequestGuard<'_> {
     pub(crate) fn finish(self, status: StatusCode) {
+        if status == StatusCode::INSUFFICIENT_STORAGE {
+            self.metrics.refused_operation(Refusal::InsufficientStorage);
+        }
         if let Some(requests) = self.metrics.requests.get(self.operation as usize) {
             requests.record(status, self.started.elapsed());
         }

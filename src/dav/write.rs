@@ -7,6 +7,7 @@ use crate::auth::UserCtx;
 use crate::etag;
 use crate::fs::{AtomicWriter, Meta, Refused, Root, SafePath, Written, is_refused};
 use crate::http::{App, blocking};
+use crate::metrics::Refusal;
 use crate::tenant::TenantCtx;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -24,7 +25,8 @@ pub(super) async fn writable(d: &Dav) -> Result<(), Response> {
 
 /// The same rule for what writes without a signed-in user (drop links).
 pub(crate) async fn writable_tenant(app: &App, tenant: &TenantCtx) -> Result<(), Response> {
-    let unavailable = || {
+    let unavailable = |reason| {
+        app.refuse_operation(reason);
         (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "300")],
@@ -33,7 +35,7 @@ pub(crate) async fn writable_tenant(app: &App, tenant: &TenantCtx) -> Result<(),
             .into_response()
     };
     if app.settings.read_only {
-        return Err(unavailable());
+        return Err(unavailable(Refusal::ReadOnly));
     }
     let min = app.settings.min_free_bytes;
     if min > 0 {
@@ -47,11 +49,11 @@ pub(crate) async fn writable_tenant(app: &App, tenant: &TenantCtx) -> Result<(),
                     available = s.available,
                     "space reserve reached: read-only"
                 );
-                return Err(unavailable());
+                return Err(unavailable(Refusal::SpaceReserve));
             }
             Err(e) => {
                 tracing::error!("disk space read failed: {e}");
-                return Err(unavailable());
+                return Err(unavailable(Refusal::SpaceCheckFailed));
             }
         }
     }
@@ -567,7 +569,7 @@ pub(super) async fn move_copy(d: &Dav, from: Option<SafePath>, h: &HeaderMap, is
     let _permit = if !is_move {
         match tokio::time::timeout(std::time::Duration::from_secs(5), d.app.heavy_io.acquire()).await {
             Ok(Ok(p)) => Some(p),
-            _ => return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "5")]).into_response(),
+            _ => return d.app.heavy_io_busy(),
         }
     } else {
         None

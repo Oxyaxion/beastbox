@@ -4,6 +4,12 @@ One entry per release, newest first. Each release is a `vX.Y.Z` tag; the tag ann
 **Before upgrading** (anything that needs action or that clients will notice), then Changed, Added, Fixed, Security. Details are
 in `git log vX.Y.Z-1..vX.Y.Z`.
 
+## Unreleased
+
+### Added
+- Optional Prometheus and VictoriaMetrics scraping on a dedicated private listener with a TCP peer allowlist.
+  Exports HTTP request and latency metrics, app credential and write refusals, and process resource usage.
+
 ## 0.21.0 — 2026-12-29
 
 ### Before upgrading
