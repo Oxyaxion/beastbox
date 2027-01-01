@@ -1282,6 +1282,9 @@ pub(crate) mod tests {
         let (_, _, body) = call(&private, "GET", "/metrics", &[], "").await;
         assert!(body.contains("beastbox_index_users_loaded 1\n"), "{body}");
         assert!(body.contains("beastbox_index_entries 1\n"), "{body}");
+        // Global storage user cap fails closed instead of emitting partial totals.
+        assert!(crate::metrics::collect_storage(&e.state, 1).is_none());
+        assert!(crate::metrics::collect_storage(&e.state, 2).is_some());
     }
 
     #[tokio::test]

@@ -7,8 +7,8 @@ use axum::http::{Method, StatusCode, header};
 use axum::routing::get;
 use std::collections::BTreeSet;
 use std::fmt::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const OPERATIONS: [&str; 9] = [
@@ -32,7 +32,8 @@ const REFUSALS: [&str; 6] = [
     "ip_request_limit",
 ];
 const CONNECTION_REFUSALS: [&str; 3] = ["peer_not_allowed", "connection_limit", "header_timeout"];
-const MAX_STORAGE_USERS: u32 = 1024;
+const MAX_STORAGE_USERS: usize = 1024;
+const STORAGE_CACHE_TTL: Duration = Duration::from_secs(10);
 const BUCKET_US: [u64; 11] = [
     1_000, 5_000, 10_000, 20_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 5_000_000, 30_000_000,
 ];
@@ -68,53 +69,68 @@ pub(crate) enum ConnectionRefusal {
     HeaderTimeout,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct StorageSnapshot {
+    pub(crate) used_bytes: u64,
+    pub(crate) min_available_bytes: u64,
+}
+
+struct StorageCache {
+    updated: Instant,
+    snapshot: Option<StorageSnapshot>,
+}
+
 #[derive(Default)]
 struct Snapshot {
     index_entries: u64,
     index_users_loaded: u64,
-    storage_used_bytes: Option<u64>,
-    storage_min_available_bytes: Option<u64>,
+    storage: Option<StorageSnapshot>,
 }
 
-fn collect_snapshot(app: &App) -> Snapshot {
-    let mut snap = Snapshot::default();
+fn collect_index(app: &App) -> (u64, u64) {
+    let (mut users, mut entries) = (0u64, 0u64);
+    for tenant in app.registry.all() {
+        let (u, e) = tenant.index().stats();
+        users = users.saturating_add(u as u64);
+        entries = entries.saturating_add(e as u64);
+    }
+    (users, entries)
+}
+
+/// Fail-closed aggregate storage totals across all tenants and users, bounded by `max_users` globally.
+/// Returns `None` if any dataset/DB read fails or if the global user cap is exceeded.
+pub(crate) fn collect_storage(app: &App, max_users: usize) -> Option<StorageSnapshot> {
+    let mut remaining = max_users;
     let mut seen_devs = BTreeSet::new();
     let mut used_total: u64 = 0;
-    let mut have_used = false;
+    let mut min_available: Option<u64> = None;
     for tenant in app.registry.all() {
-        let (users, entries) = tenant.index().stats();
-        snap.index_users_loaded = snap.index_users_loaded.saturating_add(users as u64);
-        snap.index_entries = snap.index_entries.saturating_add(entries as u64);
-        if let Ok(space) = tenant.data_root().space() {
-            snap.storage_min_available_bytes = Some(
-                snap.storage_min_available_bytes
-                    .map_or(space.available, |cur| cur.min(space.available)),
-            );
-            if let Ok(dev) = tenant.data_root().dev()
-                && seen_devs.insert(dev)
-            {
+        let space = tenant.data_root().space().ok()?;
+        let dev = tenant.data_root().dev().ok()?;
+        min_available = Some(min_available.map_or(space.available, |cur| cur.min(space.available)));
+        if seen_devs.insert(dev) {
+            used_total = used_total.saturating_add(space.used);
+        }
+        let limit = u32::try_from(remaining.saturating_add(1)).unwrap_or(u32::MAX);
+        let users = app.db.user_list(tenant, limit).ok()?;
+        if users.len() > remaining {
+            return None;
+        }
+        remaining = remaining.saturating_sub(users.len());
+        for row in users {
+            let path = SafePath::new(&row.user_id).ok()?;
+            let root = tenant.data_root().open_subdir(&path).ok()?;
+            let dev = root.dev().ok()?;
+            if seen_devs.insert(dev) {
+                let space = root.space().ok()?;
                 used_total = used_total.saturating_add(space.used);
-                have_used = true;
-            }
-        }
-        if let Ok(users) = app.db.user_list(tenant, MAX_STORAGE_USERS) {
-            for row in users {
-                if let Ok(path) = SafePath::new(&row.user_id)
-                    && let Ok(root) = tenant.data_root().open_subdir(&path)
-                    && let Ok(dev) = root.dev()
-                    && seen_devs.insert(dev)
-                    && let Ok(space) = root.space()
-                {
-                    used_total = used_total.saturating_add(space.used);
-                    have_used = true;
-                }
             }
         }
     }
-    if have_used {
-        snap.storage_used_bytes = Some(used_total);
-    }
-    snap
+    Some(StorageSnapshot {
+        used_bytes: used_total,
+        min_available_bytes: min_available?,
+    })
 }
 
 impl Operation {
@@ -169,6 +185,7 @@ pub struct Metrics {
     credential_refusals: AtomicU64,
     refusals: [AtomicU64; REFUSALS.len()],
     connection_refusals: [AtomicU64; CONNECTION_REFUSALS.len()],
+    storage_cache: Mutex<Option<StorageCache>>,
 }
 
 impl Metrics {
@@ -180,6 +197,22 @@ impl Metrics {
             credential_refusals: AtomicU64::new(0),
             refusals: Default::default(),
             connection_refusals: Default::default(),
+            storage_cache: Mutex::new(None),
+        }
+    }
+
+    fn cached_storage(&self) -> Option<Option<StorageSnapshot>> {
+        let guard = self.storage_cache.lock().ok()?;
+        let entry = guard.as_ref()?;
+        (entry.updated.elapsed() < STORAGE_CACHE_TTL).then_some(entry.snapshot)
+    }
+
+    fn store_storage(&self, snapshot: Option<StorageSnapshot>) {
+        if let Ok(mut guard) = self.storage_cache.lock() {
+            *guard = Some(StorageCache {
+                updated: Instant::now(),
+                snapshot,
+            });
         }
     }
 
@@ -285,20 +318,16 @@ impl Metrics {
                  beastbox_index_users_loaded {}",
                 snap.index_entries, snap.index_users_loaded
             );
-            if let Some(used) = snap.storage_used_bytes {
+            if let Some(storage) = snap.storage {
                 let _ = writeln!(
                     out,
                     "# HELP beastbox_storage_used_bytes Total bytes used across Beastbox datasets.\n\
                      # TYPE beastbox_storage_used_bytes gauge\n\
-                     beastbox_storage_used_bytes {used}"
-                );
-            }
-            if let Some(avail) = snap.storage_min_available_bytes {
-                let _ = writeln!(
-                    out,
-                    "# HELP beastbox_storage_min_available_bytes Minimum available bytes across tenant data roots.\n\
+                     beastbox_storage_used_bytes {}\n\
+                     # HELP beastbox_storage_min_available_bytes Minimum available bytes across tenant data roots.\n\
                      # TYPE beastbox_storage_min_available_bytes gauge\n\
-                     beastbox_storage_min_available_bytes {avail}"
+                     beastbox_storage_min_available_bytes {}",
+                    storage.used_bytes, storage.min_available_bytes
                 );
             }
         }
@@ -348,7 +377,25 @@ pub fn router(metrics: Arc<Metrics>, app: Option<Arc<App>>) -> Router {
             let app = app.clone();
             async move {
                 let snapshot = match app {
-                    Some(app) => blocking(move || collect_snapshot(&app)).await.ok(),
+                    Some(app) => {
+                        let (index_users_loaded, index_entries) = collect_index(&app);
+                        let storage = match metrics.cached_storage() {
+                            Some(cached) => cached,
+                            None => {
+                                let fresh = blocking(move || collect_storage(&app, MAX_STORAGE_USERS))
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                metrics.store_storage(fresh);
+                                fresh
+                            }
+                        };
+                        Some(Snapshot {
+                            index_entries,
+                            index_users_loaded,
+                            storage,
+                        })
+                    }
                     None => None,
                 };
                 (
@@ -488,8 +535,10 @@ mod tests {
         let snap = Snapshot {
             index_entries: 42,
             index_users_loaded: 2,
-            storage_used_bytes: Some(123_456),
-            storage_min_available_bytes: Some(987_654),
+            storage: Some(StorageSnapshot {
+                used_bytes: 123_456,
+                min_available_bytes: 987_654,
+            }),
         };
         let out = metrics.render(Some(&snap));
         for sample in [
@@ -500,6 +549,15 @@ mod tests {
         ] {
             assert!(out.lines().any(|line| line == sample), "{sample}");
         }
+        // Fail-closed: incomplete storage collection omits storage gauges.
+        let partial = Snapshot {
+            index_entries: 1,
+            index_users_loaded: 1,
+            storage: None,
+        };
+        let out = metrics.render(Some(&partial));
+        assert!(!out.contains("beastbox_storage_used_bytes"));
+        assert!(!out.contains("beastbox_storage_min_available_bytes"));
     }
 
     proptest::proptest! {
