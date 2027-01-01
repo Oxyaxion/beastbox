@@ -14,6 +14,7 @@ pub fn router(started: Instant) -> Router {
                 [
                     (header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8"),
                     (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
                 ],
                 format!(
                     "# HELP beastbox_process_uptime_seconds Time since the Beastbox listener started.\n\

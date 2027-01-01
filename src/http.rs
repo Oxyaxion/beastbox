@@ -933,6 +933,7 @@ pub mod fuzz {
             "/web/2fa-setup".to_owned(),
             "/login/code".to_owned(),
             "/login".to_owned(),
+            "/metrics".to_owned(),
             "/".to_owned(),
         ];
         let prefix = &prefixes[usize::from(*route) % prefixes.len()];
@@ -1148,6 +1149,7 @@ pub(crate) mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(headers["content-type"], "text/plain; version=0.0.4; charset=utf-8");
         assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
         assert!(body.contains("# TYPE beastbox_process_uptime_seconds gauge\n"));
         let uptime = body
             .lines()
