@@ -2155,7 +2155,7 @@ async fn gallery_grid_and_icons() {
     assert!(
         back.contains("<table class=\"liste\"") && h["set-cookie"].to_str().unwrap().starts_with("__Host-bbview=list;")
     );
-    assert!(grid.contains("loading=\"lazy\" decoding=\"async\" src=\"/web/raw/Photos/a.jpg?inline=1\""));
+    assert!(grid.contains("loading=\"lazy\" decoding=\"async\" src=\"/web/thumb/Photos/a.jpg\""));
     assert!(
         grid.contains("src=\"/static/icons/g-text.svg\""),
         "grid uses the illustration set"
@@ -5445,6 +5445,165 @@ async fn theme_script_runs_before_the_first_paint() {
     assert!(
         head.contains("<script src=\"/static/theme.js\"></script>"),
         "not deferred"
+    );
+}
+
+/// Web grid thumbnails (`/web/thumb/…`) reuse `nc::thumb` for JPEG/PNG/WebP/GIF, fall back to `/web/raw/…` for AVIF,
+/// honor `If-None-Match` (304), reject traversal/corrupt/non-images, and enforce user and tenant isolation.
+#[tokio::test]
+async fn web_grid_thumbnails_use_nc_thumb_and_are_isolated() {
+    let e = env();
+    let app = &e.app;
+    let (cookie, _) = login(&e, A, "pw-alice").await;
+    let c = [A, ("cookie", cookie.as_str())];
+    let d = disk(&e);
+    std::fs::create_dir_all(d.join("Photos")).unwrap();
+    // 800x400 JPEG: thumbnail scales shortest side to WEB_THUMB_SIDE (320 -> 640x320).
+    let big = crate::nc::thumb::tests::photo(800, 400, 1);
+    std::fs::write(d.join("Photos/big.jpg"), &big).unwrap();
+    std::fs::write(d.join("Photos/bad.jpg"), b"not a jpeg").unwrap();
+    std::fs::write(d.join("Photos/modern.avif"), b"avif-bytes").unwrap();
+    std::fs::write(d.join("Photos/notes.txt"), b"hello").unwrap();
+
+    // Grid uses `/web/thumb/…` for supported formats and falls back to `/web/raw/…` for AVIF.
+    let (_, _, grid) = call(app, "GET", "/web/files/Photos/?view=grid", &c, "").await;
+    assert!(grid.contains("src=\"/web/thumb/Photos/big.jpg\""), "{grid}");
+    assert!(grid.contains("src=\"/web/raw/Photos/modern.avif?inline=1\""), "{grid}");
+
+    async fn get_bytes(
+        app: &axum::Router,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        use tower::ServiceExt;
+        let mut b = axum::http::Request::builder().method("GET").uri(path);
+        for &(k, v) in headers {
+            b = b.header(k, v);
+        }
+        let res = app
+            .clone()
+            .oneshot(b.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (p, body) = res.into_parts();
+        (
+            p.status,
+            p.headers,
+            axum::body::to_bytes(body, usize::MAX).await.unwrap(),
+        )
+    }
+
+    // Valid JPEG thumbnail: 200 OK, image/jpeg, ETag, private cache, scaled down.
+    let (s, h, body) = get_bytes(app, "/web/thumb/Photos/big.jpg", &c).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h["content-type"], "image/jpeg");
+    assert_eq!(h["cache-control"], "private, max-age=3600");
+    assert!(body.starts_with(&[0xff, 0xd8]), "valid JPEG SOI");
+    let mut dec = jpeg_decoder::Decoder::new(&body[..]);
+    dec.read_info().unwrap();
+    let info = dec.info().unwrap();
+    assert!(
+        info.height <= 320 && info.width < 800,
+        "thumbnail scaled down: {}x{}",
+        info.width,
+        info.height
+    );
+    let etag = h["etag"].to_str().unwrap().to_owned();
+
+    // If-None-Match returns 304 Not Modified with empty body.
+    let (s304, _, b304) = get_bytes(
+        app,
+        "/web/thumb/Photos/big.jpg",
+        &[A, ("cookie", cookie.as_str()), ("if-none-match", etag.as_str())],
+    )
+    .await;
+    assert_eq!(s304, StatusCode::NOT_MODIFIED);
+    assert!(b304.is_empty());
+
+    // Refusals: unauthenticated, traversal, reserved dirs, non-image, corrupt image, missing file.
+    assert_eq!(
+        status(app, "GET", "/web/thumb/Photos/big.jpg", &[A]).await,
+        StatusCode::SEE_OTHER
+    );
+    for bad in [
+        "/web/thumb/..%2f..%2fetc%2fpasswd",
+        "/web/thumb/.trash/x.jpg",
+        "/web/thumb/.beastbox-tmp/x.jpg",
+        "/web/thumb/Photos/notes.txt",
+        "/web/thumb/Photos/bad.jpg",
+        "/web/thumb/Photos/missing.jpg",
+        "/web/thumb/Photos/modern.avif",
+    ] {
+        assert_eq!(status(app, "GET", bad, &c).await, StatusCode::NOT_FOUND, "{bad}");
+    }
+
+    // Other user on the same tenant: blocked behind must_change gate (303), then 404 once active.
+    let alpha = e.state.registry.by_name("alpha").unwrap();
+    std::fs::create_dir(e.a_root.path().join("eve")).unwrap();
+    crate::fs::Root::open_dir(&e.a_root.path().join("eve"))
+        .unwrap()
+        .ensure_layout()
+        .unwrap();
+    let eve_hash = crate::auth::hash_password("pw-eve").unwrap();
+    e.state.db.user_add(&alpha, "eve", &eve_hash, false).unwrap();
+    let (es, eh, _) = call(app, "POST", "/login", &[A], "user=eve&password=pw-eve").await;
+    assert_eq!(es, StatusCode::SEE_OTHER);
+    let eve_cookie = eh["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_owned();
+    assert_eq!(
+        status(
+            app,
+            "GET",
+            "/web/thumb/Photos/big.jpg",
+            &[A, ("cookie", eve_cookie.as_str())]
+        )
+        .await,
+        StatusCode::SEE_OTHER
+    );
+    e.state
+        .db
+        .user_set_password_hash(&alpha, "eve", &eve_hash, false)
+        .unwrap();
+    let (es2, eh2, _) = call(app, "POST", "/login", &[A], "user=eve&password=pw-eve").await;
+    assert_eq!(es2, StatusCode::SEE_OTHER);
+    let eve_cookie2 = eh2["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        status(
+            app,
+            "GET",
+            "/web/thumb/Photos/big.jpg",
+            &[A, ("cookie", eve_cookie2.as_str())]
+        )
+        .await,
+        StatusCode::NOT_FOUND
+    );
+
+    // Tenant isolation: alpha's cookie on beta is refused (303 to login), and beta's user cannot see alpha's photo.
+    assert_eq!(
+        status(
+            app,
+            "GET",
+            "/web/thumb/Photos/big.jpg",
+            &[B, ("cookie", cookie.as_str())]
+        )
+        .await,
+        StatusCode::SEE_OTHER
+    );
+    let (beta_cookie, _) = login(&e, B, "pw-alice").await;
+    assert_eq!(
+        status(
+            app,
+            "GET",
+            "/web/thumb/Photos/big.jpg",
+            &[B, ("cookie", beta_cookie.as_str())]
+        )
+        .await,
+        StatusCode::NOT_FOUND
     );
 }
 
