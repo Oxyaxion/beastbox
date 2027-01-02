@@ -69,7 +69,7 @@ pub(crate) enum ConnectionRefusal {
     HeaderTimeout,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StorageSnapshot {
     pub(crate) used_bytes: u64,
     pub(crate) min_available_bytes: u64,
@@ -202,9 +202,13 @@ impl Metrics {
     }
 
     fn cached_storage(&self) -> Option<Option<StorageSnapshot>> {
+        self.cached_storage_at(Instant::now())
+    }
+
+    fn cached_storage_at(&self, now: Instant) -> Option<Option<StorageSnapshot>> {
         let guard = self.storage_cache.lock().ok()?;
         let entry = guard.as_ref()?;
-        (entry.updated.elapsed() < STORAGE_CACHE_TTL).then_some(entry.snapshot)
+        (now.saturating_duration_since(entry.updated) < STORAGE_CACHE_TTL).then_some(entry.snapshot)
     }
 
     fn store_storage(&self, snapshot: Option<StorageSnapshot>) {
@@ -558,6 +562,37 @@ mod tests {
         let out = metrics.render(Some(&partial));
         assert!(!out.contains("beastbox_storage_used_bytes"));
         assert!(!out.contains("beastbox_storage_min_available_bytes"));
+    }
+
+    #[test]
+    fn storage_cache_and_request_guard_refusal_boundaries() {
+        let metrics = Metrics::new(Instant::now());
+        assert_eq!(metrics.cached_storage(), None);
+        let snap = StorageSnapshot {
+            used_bytes: 42,
+            min_available_bytes: 99,
+        };
+        metrics.store_storage(Some(snap));
+        assert_eq!(metrics.cached_storage(), Some(Some(snap)));
+        let updated = metrics.storage_cache.lock().unwrap().as_ref().unwrap().updated;
+        assert_eq!(
+            metrics.cached_storage_at(updated + STORAGE_CACHE_TTL - Duration::from_nanos(1)),
+            Some(Some(snap))
+        );
+        assert_eq!(metrics.cached_storage_at(updated + STORAGE_CACHE_TTL), None);
+        assert_eq!(
+            metrics.cached_storage_at(updated + STORAGE_CACHE_TTL + Duration::from_secs(1)),
+            None
+        );
+
+        metrics
+            .begin(&Method::PUT, "/remote.php/dav/files/alice/a.txt")
+            .finish(StatusCode::OK);
+        assert_eq!(metrics.refusals[Refusal::InsufficientStorage as usize].load(Relaxed), 0);
+        metrics
+            .begin(&Method::PUT, "/remote.php/dav/files/alice/a.txt")
+            .finish(StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(metrics.refusals[Refusal::InsufficientStorage as usize].load(Relaxed), 1);
     }
 
     proptest::proptest! {

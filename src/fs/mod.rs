@@ -577,7 +577,10 @@ pub(crate) fn process_usage() -> io::Result<(u64, f64)> {
     // SAFETY: getrusage writes to a valid, properly aligned buffer for one rusage.
     cvt(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) })?;
     // SAFETY: getrusage succeeded and initialized the rusage.
-    let usage = unsafe { usage.assume_init() };
+    rusage_totals(&unsafe { usage.assume_init() })
+}
+
+fn rusage_totals(usage: &libc::rusage) -> io::Result<(u64, f64)> {
     let rss = u64::try_from(usage.ru_maxrss)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         .saturating_mul(1024);
@@ -1006,5 +1009,27 @@ mod tests {
         assert!(mm.is_file && mm.favorite && mt == &["overflow"] && mm.sha1.is_none());
         let (sm, _) = &by_name["sub"];
         assert!(sm.is_dir && !sm.is_file && sm.id.is_some() && sm.dir_etag.is_none());
+    }
+
+    #[test]
+    fn process_usage_and_rusage_totals_compute_bytes_and_seconds() {
+        let (rss, cpu) = process_usage().unwrap();
+        assert!(rss >= 1024 * 1024, "rss={rss}");
+        assert!((0.0..3600.0).contains(&cpu), "cpu={cpu}");
+
+        // SAFETY: libc::rusage is a plain C struct of integer fields; all-zero is valid.
+        let mut raw: libc::rusage = unsafe { std::mem::zeroed() };
+        raw.ru_maxrss = 10;
+        raw.ru_utime = libc::timeval {
+            tv_sec: 2,
+            tv_usec: 250_000,
+        };
+        raw.ru_stime = libc::timeval {
+            tv_sec: 1,
+            tv_usec: 500_000,
+        };
+        let (bytes, secs) = rusage_totals(&raw).unwrap();
+        assert_eq!(bytes, 10_240);
+        assert!((secs - 3.75).abs() < 1e-9, "secs={secs}");
     }
 }
