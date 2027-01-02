@@ -271,6 +271,22 @@ const dnd = (() => {
     });
   }
 
+  // ------------------------------------------------------------- search shortcut: `/` focuses header search
+  const headerSearch = $('.recherche-barre input[type="search"]');
+  if (headerSearch) {
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const t = e.target;
+        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+        e.preventDefault();
+        headerSearch.focus();
+        headerSearch.select();
+      } else if (e.key === "Escape" && document.activeElement === headerSearch) {
+        headerSearch.blur();
+      }
+    });
+  }
+
   // ------------------------------------------------------------- selection
   const form = $("[data-bulk]");
   const boxes = () => $$('input[name="item"]', form || document);

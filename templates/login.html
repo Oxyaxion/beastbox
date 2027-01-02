@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% block title %}{{ lang.t("Sign in") }} — Beastbox{% endblock %}
+{% block body_attr %} class="page-connexion"{% endblock %}
 {% block content %}
 <section class="carte connexion">
+  <p class="marque-connexion"><span class="marque" aria-hidden="true"></span><span>Beastbox</span></p>
   <h1>{{ lang.t("Sign in") }}</h1>
   {% if !message.is_empty() %}<p class="alerte" role="alert">{{ message }}</p>{% endif %}
   {% if pw_form %}

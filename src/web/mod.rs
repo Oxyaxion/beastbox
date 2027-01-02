@@ -125,6 +125,9 @@ fn icon_file(name: &str) -> Option<&'static str> {
         "a-check.svg" => include_str!("../../static/icons/a-check.svg"),
         "a-search.svg" => include_str!("../../static/icons/a-search.svg"),
         "a-menu.svg" => include_str!("../../static/icons/a-menu.svg"),
+        "a-star.svg" => include_str!("../../static/icons/a-star.svg"),
+        "a-link.svg" => include_str!("../../static/icons/a-link.svg"),
+        "a-folder.svg" => include_str!("../../static/icons/a-folder.svg"),
         "d-phone.svg" => include_str!("../../static/icons/d-phone.svg"),
         "d-desktop.svg" => include_str!("../../static/icons/d-desktop.svg"),
         "d-key.svg" => include_str!("../../static/icons/d-key.svg"),
@@ -407,6 +410,8 @@ pub(crate) struct Nav {
     csrf: String,
     /// Folder shown ("" = none or root): the search bar searches in it (`in=`).
     dir: String,
+    /// Top-level section in the header: "files" or "account".
+    section: &'static str,
 }
 
 fn nav(w: &WebUser) -> Nav {
@@ -414,6 +419,7 @@ fn nav(w: &WebUser) -> Nav {
         user: w.u.user().to_owned(),
         csrf: w.csrf.clone(),
         dir: String::new(),
+        section: "files",
     }
 }
 
@@ -1543,7 +1549,7 @@ async fn search(State(app): State<Arc<App>>, Extension(t): Extension<TenantCtx>,
 
 // ---------------------------------------------------------------- sidebar
 
-/// Sidebar: My files (tree), Favorites (favorite folders as an accordion), Shared links, Trash.
+/// Sidebar: My files (tree), Favorites (favorite folders as an accordion), Shared links, Trash, and quota bar.
 #[derive(Default)]
 struct Side {
     tree: Vec<Node>,
@@ -1552,6 +1558,10 @@ struct Side {
     favs_loaded: bool,
     /// Current section: "files", "favorites", "shares", "trash" or "" (none).
     active: &'static str,
+    used_bytes: u64,
+    total_bytes: u64,
+    used: String,
+    total: String,
 }
 
 fn fav_nodes(fav_hits: Vec<crate::index::Hit>, here: Option<&SafePath>, active: &'static str) -> Vec<Node> {
@@ -1599,11 +1609,22 @@ fn side_of_favs(
         Some(hits) => (true, fav_nodes(hits, here, active)),
         None => (false, Vec::new()),
     };
+    let (used_bytes, total_bytes, used, total) = match root.space() {
+        Ok(s) => {
+            let total_b = s.used.saturating_add(s.available);
+            (s.used, total_b, render::size(lang, s.used), render::size(lang, total_b))
+        }
+        Err(_) => (0, 0, String::new(), String::new()),
+    };
     Ok(Side {
         tree,
         favs,
         favs_loaded,
         active,
+        used_bytes,
+        total_bytes,
+        used,
+        total,
     })
 }
 
@@ -4202,7 +4223,10 @@ async fn account_tf(
         String::new()
     };
     let page = AccountPage {
-        nav: nav(w),
+        nav: Nav {
+            section: "account",
+            ..nav(w)
+        },
         lang,
         pw_msg: pw.map_or("", |x| lang.t(x.0)),
         pw_error: pw.is_some_and(|x| x.1),

@@ -42,6 +42,10 @@ test("no theme stored: no data-theme (the stylesheet's default, White)", () => {
 test("a stored theme is applied; Green is a choice like the others; old names renamed", () => {
   assert.equal(run({ "bb-theme": "vert" }).theme, "vert");
   assert.equal(run({ "bb-theme": "gruvbox" }).theme, "gruvbox");
+  assert.equal(run({ "bb-theme": "tokyo" }).theme, "tokyo");
+  assert.equal(run({ "bb-theme": "freebsd" }).theme, "freebsd");
+  assert.equal(run({ "bb-theme": "openbsd" }).theme, "openbsd");
+  assert.equal(run({ "bb-theme": "netbsd" }).theme, "netbsd");
   const r = run({ "bb-theme": "noir" });
   assert.equal(r.theme, "graphite");
   assert.equal(r.store.get("bb-theme"), "graphite");

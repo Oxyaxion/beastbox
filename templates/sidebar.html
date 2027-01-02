@@ -2,15 +2,21 @@
 <aside class="cote" aria-label="{{ lang.t("Navigation") }}">
   <ul class="arbre" data-arbre>{% call t::tree(side.tree, false) %}{% endcall %}</ul>
   <ul class="arbre section">
-    <li>{% if side.favs_loaded %}<details open data-loaded><summary><a class="dossier" href="/web/favorites"{% if side.active == "favorites" %} aria-current="page"{% endif %}>{{ lang.t("Starred") }}</a></summary>
+    <li>{% if side.favs_loaded %}<details open data-loaded><summary><a class="dossier" href="/web/favorites"{% if side.active == "favorites" %} aria-current="page"{% endif %}><span class="ico ico-star" aria-hidden="true"></span> {{ lang.t("Starred") }}</a></summary>
       <ul data-favs>{% call t::tree(side.favs, false) %}{% endcall %}{% if side.favs.is_empty() %}<li class="note">{{ lang.t("No starred folder") }}</li>{% endif %}</ul>
-    </details>{% else %}<details open data-src="/web/favs"><summary><a class="dossier" href="/web/favorites"{% if side.active == "favorites" %} aria-current="page"{% endif %}>{{ lang.t("Starred") }}</a></summary></details>{% endif %}</li>
+    </details>{% else %}<details open data-src="/web/favs"><summary><a class="dossier" href="/web/favorites"{% if side.active == "favorites" %} aria-current="page"{% endif %}><span class="ico ico-star" aria-hidden="true"></span> {{ lang.t("Starred") }}</a></summary></details>{% endif %}</li>
   </ul>
   <ul class="arbre section">
-    <li><div class="noeud"><a class="dossier" href="/web/shares"{% if side.active == "shares" %} aria-current="page"{% endif %}>{{ lang.t("Shared links") }}</a></div></li>
+    <li><div class="noeud"><a class="dossier" href="/web/shares"{% if side.active == "shares" %} aria-current="page"{% endif %}><span class="ico ico-link" aria-hidden="true"></span> {{ lang.t("Shared links") }}</a></div></li>
   </ul>
   <ul class="arbre section bas">
-    <li><div class="noeud"><a class="dossier" href="/web/trash"{% if side.active == "trash" %} aria-current="page"{% endif %}>{{ lang.t("Trash") }}</a></div></li>
+    <li><div class="noeud"><a class="dossier" href="/web/trash"{% if side.active == "trash" %} aria-current="page"{% endif %}><span class="ico ico-trash" aria-hidden="true"></span> {{ lang.t("Trash") }}</a></div></li>
   </ul>
+  {% if side.total_bytes > 0 %}
+  <a class="cote-quota" href="/web/account">
+    <meter min="0" max="{{ side.total_bytes }}" value="{{ side.used_bytes }}" low="{{ side.total_bytes * 7 / 10 }}" high="{{ side.total_bytes * 9 / 10 }}" optimum="0" aria-label="{{ lang.t("Used space") }}">{{ side.used }}</meter>
+    <span class="num">{{ side.used }} / {{ side.total }}</span>
+  </a>
+  {% endif %}
 </aside>
 <div class="poignee-cote js" role="separator" aria-orientation="vertical" aria-label="{{ lang.t("Resize sidebar") }}" tabindex="0" data-cote-poignee></div>
