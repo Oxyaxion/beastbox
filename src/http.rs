@@ -5073,6 +5073,7 @@ pub(crate) mod tests {
 
     #[test]
     fn body_too_slow_boundaries() {
+        assert_eq!(BODY_MIN_BYTES_PER_SEC, 4096);
         let grace = BODY_RATE_GRACE;
         // Below grace: never cut, even with 0 bytes.
         assert!(!body_too_slow(Duration::ZERO, 0));

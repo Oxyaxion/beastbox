@@ -570,9 +570,10 @@ mod tests {
         assert!(local.allowed_peers.iter().all(IpAddr::is_loopback));
         assert!(parse_metrics("[metrics]\nlisten=\"192.0.2.1:9095\"\nallowed_peers=[\"192.0.2.2\"]").is_ok());
         for invalid in [
-            "listen=\"0.0.0.0:9095\"",
-            "listen=\"[::]:9095\"",
-            "listen=\"[::ffff:0.0.0.0]:9095\"",
+            "listen=\"0.0.0.0:9095\"\nallowed_peers=[\"192.0.2.2\"]",
+            "listen=\"[::]:9095\"\nallowed_peers=[\"192.0.2.2\"]",
+            "listen=\"[::ffff:0.0.0.0]:9095\"\nallowed_peers=[\"192.0.2.2\"]",
+            "listen=\"224.0.0.1:9095\"\nallowed_peers=[\"192.0.2.2\"]",
             "listen=\"127.0.0.1:0\"",
             "listen=\"127.0.0.1:8080\"",
             "listen=\"[::ffff:127.0.0.1]:8080\"",
