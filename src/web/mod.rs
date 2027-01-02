@@ -78,6 +78,8 @@ const fn fnv1a(mut b: &[u8]) -> u64 {
     }
     a
 }
+/// Shortest side of a web grid thumbnail (2x retina for a 10rem square tile with `object-fit: cover`).
+const WEB_THUMB_SIDE: u16 = 320;
 /// A form of the edit page: the text (≤ `PREVIEW_MAX`), each byte percent-encoded at worst, and the other fields.
 const EDIT_BODY: usize = 3 * render::PREVIEW_MAX + 4096;
 
@@ -192,6 +194,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/web/view", get(view_root))
         .route("/web/view/", get(view_root))
         .route("/web/raw/{*path}", get(raw))
+        .route("/web/thumb/{*path}", get(thumb))
         .route("/web/zip", get(zip_root))
         .route("/web/zip/", get(zip_root))
         .route("/web/zip/{*path}", get(zip))
@@ -1254,7 +1257,11 @@ async fn files_at(
                 is_dir: e.meta.is_dir,
                 icon: render::icon(&e.name, e.meta.is_dir),
                 thumb: if grid && matches!(kind, render::Kind::Image(_)) {
-                    format!("/web/raw/{rel}?inline=1")
+                    if crate::nc::thumb::Format::from_name(&e.name).is_some() {
+                        format!("/web/thumb/{rel}")
+                    } else {
+                        format!("/web/raw/{rel}?inline=1")
+                    }
                 } else {
                     String::new()
                 },
@@ -2795,6 +2802,81 @@ async fn raw(
     };
     let u = w.u.clone();
     dav::serve_file(move || u.root(), path, false, &h, mode).await
+}
+
+/// Grid thumbnail (JPEG, PNG, WebP, GIF): reuses `nc::thumb` (bounded memory, bounded concurrency via `app.thumbs`),
+/// authenticated by web session and confined to the signed-in user's dataset.
+async fn thumb(
+    State(app): State<Arc<App>>,
+    Extension(t): Extension<TenantCtx>,
+    Path(raw): Path<String>,
+    h: HeaderMap,
+) -> Response {
+    let lang = lang(&app, &h);
+    let w = match need(&app, &t, &h).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    let Ok(Some(path)) = safe(&raw, lang) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(fmt) = crate::nc::thumb::Format::from_name(path.split_parent().1) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let inm = h
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    enum Lookup {
+        Decode(std::fs::File, String),
+        NotModified(String),
+    }
+    let u = w.u.clone();
+    let lookup = blocking(move || -> io::Result<Lookup> {
+        let (f, m) = u.root()?.open_file(&path)?;
+        let tag = format!("\"{}\"", crate::etag::of(&m));
+        if dav::if_none_match(inm.as_deref(), &tag) {
+            return Ok(Lookup::NotModified(tag));
+        }
+        Ok(Lookup::Decode(f, tag))
+    })
+    .await;
+    let (f, tag) = match lookup {
+        Ok(Ok(Lookup::Decode(f, tag))) => (f, tag),
+        Ok(Ok(Lookup::NotModified(tag))) => {
+            return (
+                StatusCode::NOT_MODIFIED,
+                [
+                    (header::ETAG, tag),
+                    (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),
+                ],
+            )
+                .into_response();
+        }
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => return StatusCode::NOT_FOUND.into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!(tenant = t.name(), "web thumb: {e}");
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(r) => return r,
+    };
+    let Ok(Ok(_permit)) = tokio::time::timeout(Duration::from_secs(10), app.thumbs.acquire()).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match blocking(move || crate::nc::thumb::make(f, fmt, WEB_THUMB_SIDE)).await {
+        Ok(Some(jpeg)) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/jpeg".to_owned()),
+                (header::ETAG, tag),
+                (header::CACHE_CONTROL, "private, max-age=3600".to_owned()),
+            ],
+            jpeg,
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(r) => r,
+    }
 }
 
 async fn version_download(
