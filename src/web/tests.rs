@@ -3410,7 +3410,9 @@ async fn favorites_and_sidebar() {
         "<span class=\"lieu\">From: <a href=\"/web/files/Projets/?voir=Zeta#vise\" title=\"Projets\">Projets</a>"
     ));
     assert!(page.contains("<a href=\"/web/files/Projets/?voir=aaa%2Dplan%2Epdf#vise\" title=\"Projets\">Projets</a>"));
-    assert!(page.contains("href=\"/web/favorites\" aria-current=\"page\">Starred</a>"));
+    assert!(
+        page.contains("href=\"/web/favorites\" aria-current=\"page\"><span class=\"ico ico-star\" aria-hidden=\"true\"></span> Starred</a>")
+    );
     // Sortable like a folder: by descending size, the biggest file first (folders always on top).
     send(app, "PUT", "/web/dav/Autre/zzz-gros.bin", &h, &[0u8; 64]).await;
     let (s, _, _) = call(
@@ -5385,7 +5387,7 @@ async fn phone_layout_is_pared_down() {
         page.contains("<span class=\"lieu tel-seul\">5 B · <time>"),
         "size and date under the name"
     );
-    for i in ["a-search.svg", "a-menu.svg"] {
+    for i in ["a-search.svg", "a-menu.svg", "a-folder.svg", "a-star.svg", "a-link.svg"] {
         assert_eq!(
             status(app, "GET", &format!("/static/icons/{i}"), &[A]).await,
             StatusCode::OK
@@ -5429,6 +5431,31 @@ async fn white_is_the_default_theme() {
             .starts_with("<option value=\"blanc\">")
     );
     assert!(select.contains("<option value=\"vert\">"));
+    for theme in [
+        "nord",
+        "catppuccin",
+        "gruvbox",
+        "tokyo",
+        "freebsd",
+        "openbsd",
+        "netbsd",
+        "graphite",
+    ] {
+        assert!(select.contains(&format!("<option value=\"{theme}\">")), "{theme}");
+    }
+    assert!(
+        page.contains("href=\"/web/account\" aria-current=\"page\""),
+        "account link active in header"
+    );
+    let files = call(app, "GET", "/web/files/", &[A, ("cookie", cookie.as_str())], "")
+        .await
+        .2;
+    assert!(
+        files.contains("href=\"/web/files/\" aria-current=\"page\""),
+        "files link active in header"
+    );
+    assert!(files.contains("class=\"cote-quota\""), "sidebar quota indicator");
+    assert!(files.contains("class=\"raccourci js\""), "search shortcut hint");
 }
 
 /// theme.js is loaded in <head> without `defer`, so what it sets (script mode, theme, text size) is there before the
